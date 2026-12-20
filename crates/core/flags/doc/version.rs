@@ -18,10 +18,10 @@ pub(crate) fn generate_digits() -> String {
     }
 }
 
-/// Generates a short version string of the form `ripgrep x.y.z`.
+/// Generates a short version string of the form `zrg (ZenGrep) x.y.z`.
 pub(crate) fn generate_short() -> String {
     let digits = generate_digits();
-    format!("ripgrep {digits}")
+    format!("zrg (ZenGrep / ripgrep {digits})")
 }
 
 /// Generates a longer multi-line version string.
@@ -94,6 +94,10 @@ fn runtime_cpu_features() -> Vec<String> {
         let avx2 = is_x86_feature_detected!("avx2");
         features.push(format!("{sign}AVX2", sign = sign(avx2)));
 
+        let avx512 = is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw");
+        features.push(format!("{sign}AVX-512", sign = sign(avx512)));
+
         features
     }
     #[cfg(target_arch = "aarch64")]
@@ -139,6 +143,10 @@ fn compile_cpu_features() -> Vec<String> {
 
         let avx2 = cfg!(target_feature = "avx2");
         features.push(format!("{sign}AVX2", sign = sign(avx2)));
+
+        let avx512 =
+            cfg!(all(target_feature = "avx512f", target_feature = "avx512bw"));
+        features.push(format!("{sign}AVX-512", sign = sign(avx512)));
 
         features
     }

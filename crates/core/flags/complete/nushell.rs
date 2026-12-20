@@ -2,24 +2,26 @@
 Provides completions for ripgrep's CLI for the nushell shell.
 */
 
-use crate::flags::{CompletionType, defs::FLAGS};
+use crate::flags::{CompletionType, zrg_flags::all_flags};
 
 const PRELUDE: &'static str = "\
-def \"nu-complete rg types\" [] {
-  ^rg --type-list
+def \"nu-complete zrg types\" [] {
+  ^zrg --type-list
   | lines
   | split column \": \"
   | rename value description
   | update value { str trim }
 }
+";
 
-export extern \"rg\" [
+const EXTERN_HEADER_ZRG: &'static str = "\
+export extern \"zrg\" [
   pattern?: string # The pattern to search for
   ...paths: path # The paths to search
 ";
 
 const TEMPLATE_CHOICES: &'static str =
-    "def \"nu-complete rg !LONG!\" [] { [!CHOICES!] }\n";
+    "def \"nu-complete zrg !LONG!\" [] { [!CHOICES!] }\n";
 
 /// Generate completions for Nushell.
 ///
@@ -27,7 +29,7 @@ const TEMPLATE_CHOICES: &'static str =
 pub(crate) fn generate() -> String {
     let mut helpers = String::new();
     let mut flags = String::new();
-    for flag in FLAGS.iter() {
+    for flag in all_flags() {
         let doc = flag.doc_short().replace('\n', " ");
         let short = match flag.name_short() {
             None => "".to_string(),
@@ -36,11 +38,12 @@ pub(crate) fn generate() -> String {
         let long = flag.name_long();
 
         let mut completion = format!("  --{long}{short}");
+        let mut type_annotation = String::new();
         if !flag.is_switch() {
             let value_type = match flag.completion_type() {
                 CompletionType::Filename => "path".to_string(),
                 CompletionType::Filetype => {
-                    "string@\"nu-complete rg types\"".to_string()
+                    "string@\"nu-complete zrg types\"".to_string()
                 }
                 CompletionType::Other if !flag.doc_choices().is_empty() => {
                     let choices = flag
@@ -54,24 +57,29 @@ pub(crate) fn generate() -> String {
                             .replace("!LONG!", long)
                             .replace("!CHOICES!", &choices),
                     );
-                    format!("string@\"nu-complete rg {long}\"")
+                    format!("string@\"nu-complete zrg {long}\"")
                 }
                 _ => "string".to_string(),
             };
-            completion.push_str(&format!(": {value_type}"));
+            type_annotation = format!(": {value_type}");
+            completion.push_str(&type_annotation);
         }
-        completion.push_str(&format!(" # {doc}"));
-        completion.push('\n');
+        completion.push_str(&format!(" # {doc}\n"));
         flags.push_str(&completion);
 
         if let Some(negated) = flag.name_negated() {
             flags.push_str(&format!("  --{negated} # {doc}\n"));
+        }
+        for &alias in flag.aliases() {
+            flags.push_str(&format!("  --{alias}{type_annotation} # {doc}\n"));
         }
     }
 
     let mut out = String::new();
     out.push_str(&helpers);
     out.push_str(PRELUDE);
+    out.push('\n');
+    out.push_str(EXTERN_HEADER_ZRG);
     out.push_str(&flags);
     out.push_str("]\n");
     out

@@ -2,15 +2,15 @@
 Parses command line arguments into a structured and typed representation.
 */
 
-use std::{borrow::Cow, collections::BTreeSet, ffi::OsString};
+use std::ffi::OsString;
 
 use anyhow::Context;
 
 use crate::flags::{
     Flag, FlagValue,
-    defs::FLAGS,
     hiargs::HiArgs,
     lowargs::{InputSource, LoggingMode, LowArgs, SpecialMode},
+    zrg_flags::all_flags,
 };
 
 /// The result of parsing CLI arguments.
@@ -109,6 +109,11 @@ fn parse_low() -> ParseResult<LowArgs> {
     }
     // Reset the message and logging levels, since they could have changed.
     set_log_levels(&low);
+    if low.special.take().is_some() {
+        return ParseResult::Err(anyhow::anyhow!(
+            "standalone action flags (such as --telemetry, --gain, --bench, --audit-agents, --version, or --help) cannot be placed inside RIPGREP_CONFIG_PATH; run `zrg --telemetry on` once in a terminal or set ZRG_TELEMETRY=1 instead"
+        ));
+    }
     ParseResult::Ok(low)
 }
 
@@ -135,7 +140,6 @@ fn set_log_levels(low: &LowArgs) {
 /// setup logging or read from a config file.
 ///
 /// This assumes the iterator given does *not* begin with the binary name.
-#[cfg(test)]
 pub(crate) fn parse_low_raw(
     rawargs: impl IntoIterator<Item = impl Into<OsString>>,
 ) -> anyhow::Result<LowArgs> {
@@ -181,33 +185,21 @@ impl Parser {
         // once.
         static P: OnceLock<Parser> = OnceLock::new();
         P.get_or_init(|| {
-            let mut infos = vec![];
-            for &flag in FLAGS.iter() {
-                infos.push(FlagInfo {
-                    flag,
-                    name: Ok(flag.name_long()),
-                    kind: FlagInfoKind::Standard,
-                });
-                for alias in flag.aliases() {
-                    infos.push(FlagInfo {
-                        flag,
-                        name: Ok(alias),
-                        kind: FlagInfoKind::Alias,
-                    });
+            let mut infos = Vec::with_capacity(384);
+            for flag in all_flags() {
+                infos.push(FlagInfo { flag, kind: FlagInfoKind::StandardLong });
+                for (idx, _) in flag.aliases().iter().enumerate() {
+                    let idx = u8::try_from(idx).expect("<= 255 flag aliases");
+                    infos.push(FlagInfo { flag, kind: FlagInfoKind::Alias(idx) });
                 }
                 if let Some(byte) = flag.name_short() {
                     infos.push(FlagInfo {
                         flag,
-                        name: Err(byte),
-                        kind: FlagInfoKind::Standard,
+                        kind: FlagInfoKind::StandardShort(byte),
                     });
                 }
-                if let Some(name) = flag.name_negated() {
-                    infos.push(FlagInfo {
-                        flag,
-                        name: Ok(name),
-                        kind: FlagInfoKind::Negated,
-                    });
+                if flag.name_negated().is_some() {
+                    infos.push(FlagInfo { flag, kind: FlagInfoKind::Negated });
                 }
             }
             let map = FlagMap::new(&infos);
@@ -297,8 +289,7 @@ impl Parser {
         if !ch.is_ascii() {
             return FlagLookup::UnrecognizedShort(ch);
         }
-        let byte = u8::try_from(ch).unwrap();
-        let Some(index) = self.map.find(&[byte]) else {
+        let Some(index) = self.map.find_short(ch as u8) else {
             return FlagLookup::UnrecognizedShort(ch);
         };
         FlagLookup::Match(&self.info[index])
@@ -308,7 +299,7 @@ impl Parser {
     ///
     /// This also works for aliases and negated names.
     fn find_long(&self, name: &str) -> FlagLookup<'_> {
-        let Some(index) = self.map.find(name.as_bytes()) else {
+        let Some(index) = self.map.find_long(name.as_bytes()) else {
             return FlagLookup::UnrecognizedLong(name.to_string());
         };
         FlagLookup::Match(&self.info[index])
@@ -331,32 +322,34 @@ enum FlagLookup<'a> {
 struct FlagInfo {
     /// The flag object and its associated metadata.
     flag: &'static dyn Flag,
-    /// The actual name that is stored in the Aho-Corasick automaton. When this
-    /// is a byte, it corresponds to a short single character ASCII flag. The
-    /// actual pattern that's in the Aho-Corasick automaton is just the single
-    /// byte.
-    name: Result<&'static str, u8>,
-    /// The type of flag that is stored for the corresponding Aho-Corasick
-    /// pattern.
+    /// Which spelling of `flag` this entry represents.
     kind: FlagInfoKind,
 }
 
-/// The kind of flag that is being matched.
-#[derive(Debug)]
+/// The kind of flag spelling stored at a `FlagInfo` slot (`24 B` total struct).
+#[derive(Clone, Copy, Debug)]
 enum FlagInfoKind {
-    /// A standard flag, e.g., --passthru.
-    Standard,
-    /// A negation of a standard flag, e.g., --no-multiline.
+    /// Primary long flag (`flag.name_long()`).
+    StandardLong,
+    /// Single-ASCII-byte short flag (`-x`).
+    StandardShort(u8),
+    /// Negated long flag (`flag.name_negated()`).
     Negated,
-    /// An alias for a standard flag, e.g., --passthrough.
-    Alias,
+    /// Long alias at `flag.aliases()[idx]`.
+    Alias(u8),
 }
 
 impl std::fmt::Display for FlagInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        match self.name {
-            Ok(long) => write!(f, "--{long}"),
-            Err(short) => write!(f, "-{short}", short = char::from(short)),
+        match self.kind {
+            FlagInfoKind::StandardLong => write!(f, "--{}", self.flag.name_long()),
+            FlagInfoKind::StandardShort(b) => write!(f, "-{}", char::from(b)),
+            FlagInfoKind::Negated => {
+                write!(f, "--{}", self.flag.name_negated().unwrap_or(""))
+            }
+            FlagInfoKind::Alias(i) => {
+                write!(f, "--{}", self.flag.aliases()[usize::from(i)])
+            }
         }
     }
 }
@@ -367,7 +360,8 @@ impl std::fmt::Display for FlagInfo {
 /// parser's internal state.
 #[derive(Debug)]
 struct FlagMap {
-    map: std::collections::HashMap<Vec<u8>, usize>,
+    short: [u16; 128],
+    long: Box<[(&'static [u8], u16)]>,
 }
 
 impl FlagMap {
@@ -375,26 +369,47 @@ impl FlagMap {
     ///
     /// The index of each flag info corresponds to its ID.
     fn new(infos: &[FlagInfo]) -> FlagMap {
-        let mut map = std::collections::HashMap::with_capacity(infos.len());
+        assert!(infos.len() < usize::from(u16::MAX));
+        let mut short = [u16::MAX; 128];
+        let mut long = Vec::with_capacity(infos.len());
         for (i, info) in infos.iter().enumerate() {
-            match info.name {
-                Ok(name) => {
-                    assert_eq!(None, map.insert(name.as_bytes().to_vec(), i));
+            let id = i as u16;
+            match info.kind {
+                FlagInfoKind::StandardLong => {
+                    long.push((info.flag.name_long().as_bytes(), id));
                 }
-                Err(byte) => {
-                    assert_eq!(None, map.insert(vec![byte], i));
+                FlagInfoKind::Negated => {
+                    if let Some(neg) = info.flag.name_negated() {
+                        long.push((neg.as_bytes(), id));
+                    }
+                }
+                FlagInfoKind::Alias(idx) => {
+                    let alias = info.flag.aliases()[usize::from(idx)];
+                    long.push((alias.as_bytes(), id));
+                }
+                FlagInfoKind::StandardShort(byte) => {
+                    assert!(byte < 128 && short[usize::from(byte)] == u16::MAX);
+                    short[usize::from(byte)] = id;
                 }
             }
         }
-        FlagMap { map }
+        long.sort_unstable_by_key(|&(k, _)| k);
+        assert!(long.windows(2).all(|w| w[0].0 < w[1].0));
+        FlagMap { short, long: long.into_boxed_slice() }
     }
 
-    /// Look for a match of `name` in the given Aho-Corasick automaton.
-    ///
-    /// This only returns a match if the one found has a length equivalent to
-    /// the length of the name given.
-    fn find(&self, name: &[u8]) -> Option<usize> {
-        self.map.get(name).copied()
+    #[inline]
+    fn find_short(&self, byte: u8) -> Option<usize> {
+        let id = *self.short.get(usize::from(byte))?;
+        (id != u16::MAX).then_some(usize::from(id))
+    }
+
+    #[inline]
+    fn find_long(&self, name: &[u8]) -> Option<usize> {
+        self.long
+            .binary_search_by_key(&name, |&(k, _)| k)
+            .ok()
+            .map(|idx| usize::from(self.long[idx].1))
     }
 }
 
@@ -428,7 +443,7 @@ fn find_similar_names(unrecognized: &str) -> Vec<&'static str> {
 
     let mut similar = vec![];
     let bow_given = ngrams(unrecognized);
-    for &flag in FLAGS.iter() {
+    for flag in all_flags() {
         let name = flag.name_long();
         let bow = ngrams(name);
         if jaccard_index(&bow_given, &bow) >= THRESHOLD {
@@ -450,30 +465,38 @@ fn find_similar_names(unrecognized: &str) -> Vec<&'static str> {
     similar
 }
 
-/// A "bag of words" is a set of ngrams.
-type BagOfWords<'a> = BTreeSet<Cow<'a, [u8]>>;
-
-/// Returns the jaccard index (a measure of similarity) between sets of ngrams.
-fn jaccard_index(ngrams1: &BagOfWords<'_>, ngrams2: &BagOfWords<'_>) -> f64 {
-    let union = u32::try_from(ngrams1.union(ngrams2).count())
-        .expect("fewer than u32::MAX flags");
-    let intersection = u32::try_from(ngrams1.intersection(ngrams2).count())
-        .expect("fewer than u32::MAX flags");
-    f64::from(intersection) / f64::from(union)
+/// Returns the Jaccard similarity between two sorted, deduplicated 3-gram sets.
+fn jaccard_index(a: &[[u8; 3]], b: &[[u8; 3]]) -> f64 {
+    let (mut i, mut j, mut inter) = (0usize, 0usize, 0usize);
+    while i < a.len() && j < b.len() {
+        match a[i].cmp(&b[j]) {
+            std::cmp::Ordering::Less => i += 1,
+            std::cmp::Ordering::Greater => j += 1,
+            std::cmp::Ordering::Equal => {
+                inter += 1;
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    let union = a.len() + b.len() - inter;
+    (inter as f64) / (union as f64)
 }
 
-/// Returns all 3-grams in the slice given.
-///
-/// If the slice doesn't contain a 3-gram, then one is artificially created by
-/// padding it out with a character that will never appear in a flag name.
-fn ngrams(flag_name: &str) -> BagOfWords<'_> {
-    // We only allow ASCII flag names, so we can just use bytes.
+/// Returns all sorted, deduplicated 3-grams in `flag_name` (padding short
+/// names with `'!'` so `ngrams` is always non-empty).
+fn ngrams(flag_name: &str) -> Vec<[u8; 3]> {
     let slice = flag_name.as_bytes();
-    let seq: Vec<Cow<[u8]>> = match slice.len() {
-        0 => vec![Cow::Owned(b"!!!".to_vec())],
-        1 => vec![Cow::Owned(vec![slice[0], b'!', b'!'])],
-        2 => vec![Cow::Owned(vec![slice[0], slice[1], b'!'])],
-        _ => slice.windows(3).map(Cow::Borrowed).collect(),
-    };
-    BTreeSet::from_iter(seq)
+    match slice.len() {
+        0 => vec![*b"!!!"],
+        1 => vec![[slice[0], b'!', b'!']],
+        2 => vec![[slice[0], slice[1], b'!']],
+        _ => {
+            let mut set: Vec<[u8; 3]> =
+                slice.windows(3).map(|w| [w[0], w[1], w[2]]).collect();
+            set.sort_unstable();
+            set.dedup();
+            set
+        }
+    }
 }

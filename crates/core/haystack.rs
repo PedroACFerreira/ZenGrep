@@ -9,7 +9,102 @@ Effectively, a haystack wraps a directory entry and adds some light application
 level logic around it.
 */
 
-use std::path::Path;
+use std::{path::Path, sync::OnceLock};
+
+struct GnuGlobPat {
+    raw: String,
+    chars: Vec<char>,
+    has_qmark: bool,
+}
+
+struct GnuFileGlobs {
+    default_include: bool,
+    rules: Vec<(bool, Option<GnuGlobPat>)>,
+}
+
+fn wildcard_match<T: Copy + PartialEq>(
+    pat: &[T],
+    text: &[T],
+    qmark: T,
+    star: T,
+) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+    while ti < text.len() {
+        if pi < pat.len() && (pat[pi] == qmark || pat[pi] == text[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == star {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == star {
+        pi += 1;
+    }
+    pi == pat.len()
+}
+
+fn gnu_file_globs() -> Option<&'static GnuFileGlobs> {
+    static GLOBS: OnceLock<Option<GnuFileGlobs>> = OnceLock::new();
+    GLOBS
+        .get_or_init(|| {
+            let raw = std::env::var_os("ZRG_GNU_FILE_GLOBS")?;
+            let mut rules = Vec::new();
+            for line in raw.to_str()?.split('\n').filter(|l| !l.is_empty()) {
+                let (is_inc, pat) = if let Some(rest) = line.strip_prefix('+') {
+                    (true, rest)
+                } else if let Some(rest) = line.strip_prefix('-') {
+                    (false, rest)
+                } else {
+                    continue;
+                };
+                let matcher = (!pat.contains('/')).then(|| GnuGlobPat {
+                    raw: pat.to_owned(),
+                    chars: pat.chars().collect(),
+                    has_qmark: pat.contains('?'),
+                });
+                rules.push((is_inc, matcher));
+            }
+            let first_is_inc = rules.first()?.0;
+            Some(GnuFileGlobs { default_include: !first_is_inc, rules })
+        })
+        .as_ref()
+}
+
+pub(crate) fn has_gnu_file_globs() -> bool {
+    gnu_file_globs().is_some()
+}
+
+fn gnu_file_globs_allow(path: &Path) -> bool {
+    let Some(globs) = gnu_file_globs() else { return true };
+    let Some(fname) = path.file_name() else { return true };
+    let name_bytes = fname.as_encoded_bytes();
+    let mut name_chars: Option<Vec<char>> = None;
+    let mut decision = None;
+    for (is_inc, pat_opt) in &globs.rules {
+        let Some(pat) = pat_opt else { continue };
+        let matched = if !pat.has_qmark || name_bytes.is_ascii() {
+            wildcard_match(pat.raw.as_bytes(), name_bytes, b'?', b'*')
+        } else if let Some(fname_str) = fname.to_str() {
+            let chars = name_chars.get_or_insert_with(|| fname_str.chars().collect());
+            wildcard_match(&pat.chars, chars, '?', '*')
+        } else {
+            wildcard_match(pat.raw.as_bytes(), name_bytes, b'?', b'*')
+        };
+        if matched {
+            decision = Some(*is_inc);
+        }
+    }
+    decision.unwrap_or(globs.default_include)
+}
 
 /// A builder for constructing things to search over.
 #[derive(Clone, Debug)]
@@ -24,10 +119,6 @@ impl HaystackBuilder {
     }
 
     /// Create a new haystack from a possibly missing directory entry.
-    ///
-    /// If the directory entry isn't present, then the corresponding error is
-    /// logged if messages have been configured. Otherwise, if the directory
-    /// entry is deemed searchable, then it is returned as a haystack.
     pub(crate) fn build_from_result(
         &self,
         result: Result<ignore::DirEntry, ignore::Error>,
@@ -35,37 +126,29 @@ impl HaystackBuilder {
         match result {
             Ok(dent) => self.build(dent),
             Err(err) => {
-                err_message!("{}", crate::messages::stderr_error(err));
+                if !crate::messages::try_emit_gnu_loop_warning(&err) {
+                    err_message!("{}", crate::messages::stderr_error(err));
+                }
                 None
             }
         }
     }
 
     /// Create a new haystack using this builder's configuration.
-    ///
-    /// If a directory entry could not be created or should otherwise not be
-    /// searched, then this returns `None` after emitting any relevant log
-    /// messages.
     fn build(&self, dent: ignore::DirEntry) -> Option<Haystack> {
         let hay = Haystack { dent, strip_dot_prefix: self.strip_dot_prefix };
         if let Some(err) = hay.dent.error() {
             ignore_message!("{}", crate::messages::stderr_error(err.clone()));
         }
-        // If this entry was explicitly provided by an end user, then we always
-        // want to search it.
         if hay.is_explicit() {
+            if !hay.is_stdin() && !gnu_file_globs_allow(hay.dent.path()) {
+                return None;
+            }
             return Some(hay);
         }
-        // At this point, we only want to search something if it's explicitly a
-        // file. This omits symlinks. (If ripgrep was configured to follow
-        // symlinks, then they have already been followed by the directory
-        // traversal.)
         if hay.is_file() {
-            return Some(hay);
+            return gnu_file_globs_allow(hay.dent.path()).then_some(hay);
         }
-        // We got nothing. Emit a debug message, but only if this isn't a
-        // directory. Otherwise, emitting messages for directories is just
-        // noisy.
         if !hay.is_dir() {
             log::debug!(
                 "ignoring {}: failed to pass haystack filter: \
@@ -80,20 +163,13 @@ impl HaystackBuilder {
 
     /// When enabled, if the haystack's file path starts with `./` then it is
     /// stripped.
-    ///
-    /// This is useful when implicitly searching the current working directory.
-    pub(crate) fn strip_dot_prefix(
-        &mut self,
-        yes: bool,
-    ) -> &mut HaystackBuilder {
+    pub(crate) fn strip_dot_prefix(&mut self, yes: bool) -> &mut HaystackBuilder {
         self.strip_dot_prefix = yes;
         self
     }
 }
 
 /// A haystack is a thing we want to search.
-///
-/// Generally, a haystack is either a file or stdin.
 #[derive(Clone, Debug)]
 pub(crate) struct Haystack {
     dent: ignore::DirEntry,
@@ -102,15 +178,37 @@ pub(crate) struct Haystack {
 
 impl Haystack {
     /// Return the file path corresponding to this haystack.
-    ///
-    /// If this haystack corresponds to stdin, then a special `<stdin>` path
-    /// is returned instead.
     pub(crate) fn path(&self) -> &Path {
-        if self.strip_dot_prefix && self.dent.path().starts_with("./") {
-            self.dent.path().strip_prefix("./").unwrap()
+        if self.is_stdin() && crate::messages::is_gnu_grep_compat() {
+            crate::messages::gnu_stdin_path()
+        } else if self.strip_dot_prefix
+            && let Ok(stripped) = self.dent.path().strip_prefix("./")
+        {
+            stripped
         } else {
             self.dent.path()
         }
+    }
+
+    /// Return the non-zero byte length of this haystack when already known
+    /// from directory traversal without issuing an extra `stat` syscall.
+    #[inline]
+    pub(crate) fn known_len(&self) -> Option<u64> {
+        self.dent.known_len()
+    }
+
+    /// Returns true when this haystack denotes an ordinary regular file (or a
+    /// symlink resolving to one) without opening FIFOs or device nodes.
+    #[cfg(unix)]
+    pub(crate) fn is_probably_regular_file(&self) -> bool {
+        if self.is_stdin() {
+            return false;
+        }
+        if self.dent.file_type().is_some_and(|ft| ft.is_file()) {
+            return true;
+        }
+        self.dent.path_is_symlink()
+            && std::fs::metadata(self.dent.path()).is_ok_and(|m| m.is_file())
     }
 
     /// Returns true if and only if this entry corresponds to stdin.
@@ -120,41 +218,19 @@ impl Haystack {
 
     /// Returns true if and only if this entry corresponds to a haystack to
     /// search that was explicitly supplied by an end user.
-    ///
-    /// Generally, this corresponds to either stdin or an explicit file path
-    /// argument. e.g., in `rg foo some-file ./some-dir/`, `some-file` is
-    /// an explicit haystack, but, e.g., `./some-dir/some-other-file` is not.
-    ///
-    /// However, note that ripgrep does not see through shell globbing. e.g.,
-    /// in `rg foo ./some-dir/*`, `./some-dir/some-other-file` will be treated
-    /// as an explicit haystack.
     pub(crate) fn is_explicit(&self) -> bool {
-        // stdin is obvious. When an entry has a depth of 0, that means it
-        // was explicitly provided to our directory iterator, which means it
-        // was in turn explicitly provided by the end user. The !is_dir check
-        // means that we want to search files even if their symlinks, again,
-        // because they were explicitly provided. (And we never want to try
-        // to search a directory.)
         self.is_stdin() || (self.dent.depth() == 0 && !self.is_dir())
     }
 
     /// Returns true if and only if this haystack points to a directory after
     /// following symbolic links.
     fn is_dir(&self) -> bool {
-        let ft = match self.dent.file_type() {
-            None => return false,
-            Some(ft) => ft,
-        };
-        if ft.is_dir() {
-            return true;
-        }
-        // If this is a symlink, then we want to follow it to determine
-        // whether it's a directory or not.
-        self.dent.path_is_symlink() && self.dent.path().is_dir()
+        let Some(ft) = self.dent.file_type() else { return false };
+        ft.is_dir() || (self.dent.path_is_symlink() && self.dent.path().is_dir())
     }
 
     /// Returns true if and only if this haystack points to a file.
     fn is_file(&self) -> bool {
-        self.dent.file_type().map_or(false, |ft| ft.is_file())
+        self.dent.file_type().is_some_and(|ft| ft.is_file())
     }
 }

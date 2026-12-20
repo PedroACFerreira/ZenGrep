@@ -2463,7 +2463,9 @@ The output is written to \fBstdout\fP. The list above may expand over time.
             "complete-bash" => GenerateMode::CompleteBash,
             "complete-zsh" => GenerateMode::CompleteZsh,
             "complete-fish" => GenerateMode::CompleteFish,
-            "complete-powershell" => GenerateMode::CompletePowerShell,
+            "complete-powershell" | "complete-pwsh" => {
+                GenerateMode::CompletePowerShell
+            }
             "complete-nushell" => GenerateMode::CompleteNushell,
             unk => anyhow::bail!("choice '{unk}' is unrecognized"),
         };
@@ -2491,6 +2493,9 @@ fn test_generate() {
     assert_eq!(Mode::Generate(GenerateMode::CompleteFish), args.mode);
 
     let args = parse_low_raw(["--generate", "complete-powershell"]).unwrap();
+    assert_eq!(Mode::Generate(GenerateMode::CompletePowerShell), args.mode);
+
+    let args = parse_low_raw(["--generate", "complete-pwsh"]).unwrap();
     assert_eq!(Mode::Generate(GenerateMode::CompletePowerShell), args.mode);
 
     let args = parse_low_raw(["--generate", "complete-nushell"]).unwrap();

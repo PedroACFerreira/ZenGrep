@@ -1,0 +1,1110 @@
+use std::{
+    collections::{HashMap, HashSet},
+    ffi::OsStr,
+    fs::{self, File},
+    io,
+    os::{fd::AsRawFd, unix::fs::FileTypeExt},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::{Instant, SystemTime},
+};
+
+use crate::{
+    flags::{HiArgs, SearchMode},
+    messages,
+    search::PatternMatcher,
+    telemetry::is_trusted_owner_dir,
+};
+
+use super::{
+    DIR_SLICE_MAX_FILES, DirWorkSlice, DiskFileRec, FILE_FLAG_SYMLINK, QueryScope,
+    StatStamp, build_index_for_root_opts, cache_dir, dir_rel_cptr, index_file_path,
+    inspect_zidx_header, load_index, promote_to_enclosing_git_root, rel_has_dot_component,
+    should_trigger_async_refresh, spawn_background_index_build,
+    zidx_scope::{is_rel_or_descendant, truncate_path},
+    zidx_vfs::{
+        CachedIndexedDirFd, is_zrg_cache_artifact_name,
+        openat_regular_file, openat_regular_rel_nosym, run_cloned_workers,
+        visit_ignore_err_paths,
+    },
+};
+
+const MAX_SYMLINK_DIR_FILES: usize = 4_096;
+const MAX_SYMLINK_DIR_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct SymlinkScanOutcome {
+    pub sym_dirs: Vec<(String, StatStamp)>,
+    pub sym_files: Vec<(String, StatStamp)>,
+    pub unsafe_parent_dirs: HashSet<String>,
+    pub unsafe_symlink_dirs: Vec<(String, StatStamp)>,
+    pub saw_nested_git: bool,
+}
+
+fn insert_ancestors(ancestors: &mut HashSet<String>, rel: &str, include_self: bool) {
+    ancestors.insert(String::new());
+    let mut start = 0usize;
+    while let Some(pos) = rel[start..].find('/') {
+        let end = start + pos;
+        ancestors.insert(rel[..end].to_owned());
+        start = end + 1;
+    }
+    if include_self && !rel.is_empty() {
+        ancestors.insert(rel.to_owned());
+    }
+}
+
+#[inline]
+fn rel_utf8<'p>(root: &Path, path: &'p Path) -> Option<&'p str> {
+    path.strip_prefix(root).ok().and_then(Path::to_str)
+}
+
+pub(super) fn build_repo_ignore_walk(
+    canon_root: &Path,
+    hidden: bool,
+    follow_links: bool,
+) -> ignore::WalkBuilder {
+    let mut wb = ignore::WalkBuilder::new(canon_root);
+    wb.hidden(hidden)
+        .parents(true)
+        .ignore(true)
+        .git_global(true)
+        .git_ignore(true)
+        .git_exclude(true)
+        .require_git(true)
+        .follow_links(follow_links);
+    wb.add_custom_ignore_filename(".rgignore");
+    wb
+}
+
+pub(super) fn collect_whitelisted_dot_entries<'a>(
+    canon_root: &Path,
+    dirs: &[(String, StatStamp)],
+    file_rels: impl Iterator<Item = &'a str>,
+    follow_links: bool,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut dot_ancestors = HashSet::new();
+    for (drel, _) in dirs {
+        if rel_has_dot_component(drel) {
+            insert_ancestors(&mut dot_ancestors, drel, true);
+        }
+    }
+    for frel in file_rels {
+        if rel_has_dot_component(frel) {
+            insert_ancestors(&mut dot_ancestors, frel, false);
+        }
+    }
+    if dot_ancestors.is_empty() {
+        return (HashSet::new(), HashSet::new());
+    }
+
+    let mut wb = build_repo_ignore_walk(canon_root, true, follow_links);
+    let root_flt = canon_root.to_path_buf();
+    wb.filter_entry(move |dent| {
+        if dent.depth() == 0 {
+            return true;
+        }
+        if dent.file_name() == OsStr::new(".git") {
+            return false;
+        }
+        let Some(rel_s) = rel_utf8(&root_flt, dent.path()) else { return false };
+        if dent.file_type().is_some_and(|ft| ft.is_dir()) {
+            dot_ancestors.contains(rel_s)
+        } else {
+            rel_has_dot_component(rel_s)
+        }
+    });
+
+    let (mut wl_dirs, mut wl_files) = (HashSet::new(), HashSet::new());
+    for dent in wb.build().flatten() {
+        if dent.depth() == 0 {
+            continue;
+        }
+        let Some(rel_s) = rel_utf8(canon_root, dent.path()).filter(|s| rel_has_dot_component(s)) else {
+            continue;
+        };
+        let Some(ft) = dent.file_type() else { continue };
+        if ft.is_dir() {
+            wl_dirs.insert(rel_s.to_owned());
+        } else if ft.is_file() {
+            wl_files.insert(rel_s.to_owned());
+        }
+    }
+    (wl_dirs, wl_files)
+}
+
+pub(super) fn inspect_repo_symlinks(
+    canon_root: &Path,
+    symlink_parents: &[String],
+) -> SymlinkScanOutcome {
+    let mut outcome = SymlinkScanOutcome::default();
+    if symlink_parents.is_empty() {
+        return outcome;
+    }
+
+    let mut sym_parents_set = HashSet::with_capacity(symlink_parents.len());
+    let mut ancestor_dirs = HashSet::new();
+    ancestor_dirs.insert(String::new());
+    for p in symlink_parents {
+        sym_parents_set.insert(p.clone());
+        insert_ancestors(&mut ancestor_dirs, p, true);
+    }
+
+    let root_buf = canon_root.to_path_buf();
+    let sym_parents_arc = Arc::new(sym_parents_set);
+    let sym_parents_flt = Arc::clone(&sym_parents_arc);
+    let saw_git = Arc::new(AtomicBool::new(false));
+    let saw_git_flt = Arc::clone(&saw_git);
+
+    // Only real (non-symlink) ancestor dirs, top-level symlinks under a symlink parent, and
+    // everything beneath those symlinks pass, so a parent outside `ancestor_dirs` means the
+    // entry lies under a top-level symlink.
+    let mut wb = build_repo_ignore_walk(canon_root, false, true);
+    wb.filter_entry(move |dent| {
+        if dent.depth() == 0 {
+            return true;
+        }
+        let Some(rel_s) = rel_utf8(&root_buf, dent.path()) else { return false };
+        let par = rel_s.rsplit_once('/').map_or("", |(p, _)| p);
+        let is_git = dent.file_name() == OsStr::new(".git");
+        if !ancestor_dirs.contains(par) {
+            saw_git_flt.fetch_or(is_git, Ordering::Relaxed);
+            return !is_git;
+        }
+        !is_git
+            && if dent.path_is_symlink() { sym_parents_flt.contains(par) } else { ancestor_dirs.contains(rel_s) }
+    });
+
+    #[derive(Default)]
+    struct ParentAcc {
+        dirs: Vec<(String, StatStamp)>,
+        files: Vec<(String, StatStamp)>,
+        top_sym_dirs: Vec<(String, StatStamp)>,
+        total_bytes: u64,
+        had_err: bool,
+        exceeded_cap: bool,
+    }
+    let mut per_parent: HashMap<String, ParentAcc> = HashMap::new();
+    let mut roots: Vec<String> = Vec::new();
+    let find_parent = |rel_s: &str, roots: &[String]| -> Option<String> {
+        if let Some(sr) = roots.iter().find(|sr| is_rel_or_descendant(rel_s, sr)) {
+            return Some(sr.rsplit_once('/').map_or("", |(p, _)| p).to_owned());
+        }
+        let mut cur = rel_s;
+        while let Some((par, _)) = cur.rsplit_once('/') {
+            if sym_parents_arc.contains(par) {
+                return Some(par.to_owned());
+            }
+            cur = par;
+        }
+        sym_parents_arc.contains("").then(String::new)
+    };
+
+    for res in wb.build() {
+        let dent = match res {
+            Ok(d) => d,
+            Err(err) => {
+                let mut err_path = None;
+                visit_ignore_err_paths(&err, &mut |p| {
+                    if err_path.is_none() {
+                        err_path = Some(p.to_path_buf());
+                    }
+                });
+                if let Some(ep) = err_path
+                    .and_then(|p| p.strip_prefix(canon_root).ok()?.to_str().map(str::to_owned))
+                    .and_then(|rs| find_parent(&rs, &roots))
+                {
+                    per_parent.entry(ep).or_default().had_err = true;
+                } else {
+                    outcome.unsafe_parent_dirs.extend(symlink_parents.iter().cloned());
+                }
+                continue;
+            }
+        };
+        if dent.depth() == 0 {
+            continue;
+        }
+        let Ok(rel) = dent.path().strip_prefix(canon_root) else { continue };
+        let Some(rel_s) = rel.to_str() else {
+            outcome.unsafe_parent_dirs.extend(symlink_parents.iter().cloned());
+            continue;
+        };
+        if dent.path_is_symlink()
+            && sym_parents_arc.contains(rel_s.rsplit_once('/').map_or("", |(p, _)| p))
+            && !roots.iter().any(|r| r == rel_s)
+        {
+            roots.push(rel_s.to_owned());
+        }
+        let Some(top_sym) = roots.iter().find(|sr| is_rel_or_descendant(rel_s, sr)) else {
+            continue;
+        };
+        let parent_rel = top_sym.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
+        let acc = per_parent.entry(parent_rel).or_default();
+        if acc.had_err || acc.exceeded_cap {
+            continue;
+        }
+        let Some(ft) = dent.file_type() else { continue };
+        let Ok(meta) = fs::metadata(dent.path()) else {
+            acc.had_err = true;
+            continue;
+        };
+        let stamp = StatStamp::from_meta(&meta);
+        if ft.is_dir() {
+            if rel_s == top_sym.as_str() {
+                acc.top_sym_dirs.push((rel_s.to_owned(), stamp));
+            }
+            acc.dirs.push((rel_s.to_owned(), stamp));
+        } else if ft.is_file() {
+            acc.total_bytes = acc.total_bytes.saturating_add(stamp.size);
+            acc.files.push((rel_s.to_owned(), stamp));
+            acc.exceeded_cap =
+                acc.files.len() > MAX_SYMLINK_DIR_FILES || acc.total_bytes > MAX_SYMLINK_DIR_BYTES;
+        }
+    }
+
+    outcome.saw_nested_git = saw_git.load(Ordering::Relaxed);
+    for (parent_rel, acc) in per_parent {
+        if acc.had_err {
+            outcome.unsafe_parent_dirs.insert(parent_rel);
+        } else if acc.exceeded_cap {
+            if acc.top_sym_dirs.is_empty() {
+                outcome.unsafe_parent_dirs.insert(parent_rel);
+            } else {
+                outcome.unsafe_symlink_dirs.extend(acc.top_sym_dirs);
+            }
+        } else {
+            outcome.sym_dirs.extend(acc.dirs);
+            outcome.sym_files.extend(acc.files);
+        }
+    }
+    outcome
+}
+
+pub(super) fn verify_genuinely_ignored_candidates(
+    canon_root: &Path,
+    cand_dirs: Vec<String>,
+    cand_files: Vec<String>,
+    follow_only_dirs: &HashSet<String>,
+) -> (Vec<String>, Vec<String>, HashSet<String>) {
+    if cand_dirs.is_empty() && cand_files.is_empty() {
+        return (cand_dirs, cand_files, HashSet::new());
+    }
+    let mut targets = HashSet::with_capacity(cand_dirs.len() + cand_files.len());
+    let mut ancestors = HashSet::new();
+    ancestors.insert(String::new());
+    for rel in cand_dirs.iter().chain(cand_files.iter()) {
+        targets.insert(rel.clone());
+        insert_ancestors(&mut ancestors, rel, false);
+    }
+
+    let root_buf = canon_root.to_path_buf();
+    let targets_arc = Arc::new(targets);
+    let targets_flt = Arc::clone(&targets_arc);
+    let follow_arc = Arc::new(follow_only_dirs.clone());
+    let has_follow_dirs = !follow_only_dirs.is_empty();
+    let mut wb = build_repo_ignore_walk(canon_root, false, has_follow_dirs);
+    wb.filter_entry(move |dent| {
+        if dent.depth() >= 1 && dent.file_name() == OsStr::new(".git") {
+            return false;
+        }
+        let Some(rel_str) = rel_utf8(&root_buf, dent.path()) else { return false };
+        if has_follow_dirs && dent.path_is_symlink() && !follow_arc.contains(rel_str) {
+            return false;
+        }
+        ancestors.contains(rel_str) || targets_flt.contains(rel_str)
+    });
+
+    let mut non_ignored = HashSet::new();
+    for dent in wb.build().flatten() {
+        if let Some(rel_str) = rel_utf8(canon_root, dent.path()).filter(|s| targets_arc.contains(*s)) {
+            non_ignored.insert(rel_str.to_owned());
+        }
+    }
+
+    let late_parents =
+        non_ignored.iter().map(|rel| rel.rsplit_once('/').map_or("", |(p, _)| p).to_owned()).collect();
+    let kept_dirs = cand_dirs.into_iter().filter(|d| !non_ignored.contains(d.as_str())).collect();
+    let kept_files = cand_files.into_iter().filter(|f| !non_ignored.contains(f.as_str())).collect();
+    (kept_dirs, kept_files, late_parents)
+}
+
+pub(super) fn build_glob_pass_bits(qsc: &QueryScope<'_>) -> Vec<u64> {
+    let mut pass_bits = vec![0u64; qsc.idx.num_files().div_ceil(64)];
+    let fid_chunks = qsc.eval_parallel_glob_slice_chunks(
+        4_096,
+        false,
+        false,
+        false,
+        |_di, drec| matches!(qsc.scoped_dir_rels(drec, false), Ok(Some(_))),
+        |fid, _, _, _, out: &mut Vec<u32>| out.push(fid as u32),
+    );
+    for chunk in fid_chunks {
+        for fid in chunk {
+            let f = fid as usize;
+            pass_bits[f >> 6] |= 1u64 << (f & 63);
+        }
+    }
+    pass_bits
+}
+
+#[inline]
+pub(super) fn slice_has_unexcluded_file(
+    file_start: u32,
+    file_end: u32,
+    excluded_bits: Option<&[u64]>,
+) -> bool {
+    let Some(hex) = excluded_bits else { return file_start < file_end };
+    ((file_start as usize)..(file_end as usize)).any(|fid| (hex[fid >> 6] & (1u64 << (fid & 63))) == 0)
+}
+
+#[inline]
+fn is_transient_implicit_err(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::NotFound
+        || matches!(err.raw_os_error(), Some(libc::EISDIR | libc::ELOOP | libc::ENOTDIR))
+}
+
+fn flush_worker_buffer(
+    bufwtr: &termcolor::BufferWriter,
+    worker: &mut crate::search::SearchWorker<termcolor::Buffer>,
+    path: Option<&Path>,
+    can_batch_writes: bool,
+    force_drain: bool,
+) -> bool {
+    let cur_len = worker.printer().get_mut().as_slice().len();
+    if cur_len == 0 || (!force_drain && can_batch_writes && cur_len < crate::search::BATCH_FLUSH_BYTES) {
+        return true;
+    }
+    let res = crate::search::flush_buffer_writer(bufwtr, worker.printer().get_mut());
+    if let Err(err) = res {
+        let is_pipe = err.kind() == io::ErrorKind::BrokenPipe;
+        crate::handle_stdout_error(err, path);
+        if is_pipe || messages::is_gnu_grep_compat() {
+            return false;
+        }
+    }
+    true
+}
+
+fn emit_direct_stats<W: termcolor::WriteColor + Send + 'static>(
+    mode: SearchMode,
+    mut stats: grep::printer::Stats,
+    pruned_searches: u64,
+    pruned_bytes: u64,
+    started_at: Instant,
+    worker: &mut crate::search::SearchWorker<W>,
+) {
+    stats.add_searches(pruned_searches);
+    stats.add_bytes_searched(pruned_bytes);
+    if let Err(err) = crate::print_stats(mode, &stats, started_at, worker.printer().get_mut())
+        && err.kind() == io::ErrorKind::BrokenPipe
+    {
+        crate::note_broken_pipe();
+    }
+}
+
+fn emit_buffered_stats(
+    mode: SearchMode,
+    stats: grep::printer::Stats,
+    pruned_searches: u64,
+    pruned_bytes: u64,
+    started_at: Instant,
+    mut worker: crate::search::SearchWorker<termcolor::Buffer>,
+    bufwtr: &termcolor::BufferWriter,
+) {
+    emit_direct_stats(mode, stats, pruned_searches, pruned_bytes, started_at, &mut worker);
+    let _ = flush_worker_buffer(bufwtr, &mut worker, None, true, true);
+}
+
+struct FusedWorkerState {
+    matched: bool,
+    muts: usize,
+    eligible: u64,
+    pruned_searches: u64,
+    pruned_bytes: u64,
+    frec_buf: Vec<DiskFileRec>,
+    pool_win: Vec<u8>,
+    disp_buf: PathBuf,
+    fst: std::mem::MaybeUninit<libc::stat>,
+    dir_cache: CachedIndexedDirFd,
+}
+
+impl FusedWorkerState {
+    fn new() -> Self {
+        Self {
+            matched: false,
+            muts: 0,
+            eligible: 0,
+            pruned_searches: 0,
+            pruned_bytes: 0,
+            frec_buf: Vec::with_capacity(DIR_SLICE_MAX_FILES as usize),
+            pool_win: Vec::with_capacity(8_192),
+            disp_buf: PathBuf::with_capacity(256),
+            fst: std::mem::MaybeUninit::uninit(),
+            dir_cache: CachedIndexedDirFd::new(),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_one_candidate(
+        &mut self,
+        dir_fd: libc::c_int,
+        name_cptr: *const libc::c_char,
+        is_sym: bool,
+        frec_size: u64,
+        max_fs: Option<u64>,
+        can_batch_writes: bool,
+        bufwtr: &termcolor::BufferWriter,
+        worker: &mut crate::search::SearchWorker<termcolor::Buffer>,
+        stats: &Option<Mutex<grep::printer::Stats>>,
+        stop: &AtomicBool,
+    ) -> bool {
+        let (file, fmeta) = match openat_regular_file(dir_fd, name_cptr, is_sym) {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                self.muts += 1;
+                return true;
+            }
+            Err(open_err) => {
+                if open_err.kind() != io::ErrorKind::NotFound
+                    && open_err.raw_os_error() != Some(libc::EISDIR)
+                {
+                    err_message!("{}: {}", messages::stderr_path(&self.disp_buf).display(), open_err);
+                }
+                self.muts += 1;
+                return true;
+            }
+        };
+        if let Some(limit) = max_fs
+            && fmeta.len() > limit
+        {
+            if frec_size <= limit {
+                self.muts += 1;
+            }
+            return true;
+        }
+        if !can_batch_writes && !worker.printer().get_mut().as_slice().is_empty() {
+            worker.printer().get_mut().clear();
+        }
+        match worker.search_open_implicit_file(&self.disp_buf, &file, Some(fmeta.len())) {
+            Ok(res) => {
+                self.eligible += 1;
+                self.matched |= res.has_match();
+                if let Some(locked) = stats {
+                    *locked.lock().unwrap() += res.stats().unwrap();
+                }
+            }
+            Err(err) if err.raw_os_error() == Some(libc::EISDIR) => {
+                self.muts += 1;
+                return true;
+            }
+            Err(err) => {
+                self.eligible += 1;
+                if err.kind() == io::ErrorKind::BrokenPipe {
+                    crate::note_broken_pipe();
+                    stop.store(true, Ordering::Relaxed);
+                    return false;
+                }
+                err_message!("{}: {}", messages::stderr_path(&self.disp_buf).display(), err);
+            }
+        }
+        drop(file);
+        if !flush_worker_buffer(bufwtr, worker, Some(&self.disp_buf), can_batch_writes, false) {
+            stop.store(true, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_slice(
+        &mut self,
+        qsc: &QueryScope<'_>,
+        root_fd: libc::c_int,
+        sl: DirWorkSlice,
+        candidate_bits: &[u64],
+        hidden_excluded_bits: Option<&[u64]>,
+        bufwtr: &termcolor::BufferWriter,
+        worker: &mut crate::search::SearchWorker<termcolor::Buffer>,
+        stats: &Option<Mutex<grep::printer::Stats>>,
+        reported_bad_dirs: &Mutex<HashSet<u32>>,
+        stop: &AtomicBool,
+    ) {
+        let (args, idx) = (qsc.args, qsc.idx);
+        let drec = &idx.dirs()[sl.dir_idx as usize];
+        let (dir_rel, local_dir_rel) = match qsc.scoped_dir_rels(drec, !args.hidden() && !qsc.has_whitelist_globs()) {
+            Ok(Some(rels)) if slice_has_unexcluded_file(sl.file_start, sl.file_end, hidden_excluded_bits) => rels,
+            Ok(_) => return,
+            Err(()) => {
+                self.dir_cache.reset();
+                return;
+            }
+        };
+        let Some(dir_cptr) = dir_rel_cptr(idx, drec) else {
+            self.dir_cache.reset();
+            return;
+        };
+        let dir_fd = match self.dir_cache.open_dir(root_fd, sl.dir_idx, dir_cptr, dir_rel, drec.is_follow_only()) {
+            Ok(fd) => fd,
+            Err(first_err) => {
+                if let Some(open_err) = first_err
+                    && open_err.kind() != io::ErrorKind::NotFound
+                    && !matches!(open_err.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))
+                    && reported_bad_dirs.lock().unwrap().insert(sl.dir_idx)
+                {
+                    let disp_dir = qsc.display_path(local_dir_rel);
+                    err_message!("{}: {}", messages::stderr_path(&disp_dir).display(), open_err);
+                }
+                self.muts += (sl.file_end - sl.file_start) as usize;
+                return;
+            }
+        };
+
+        let mut dir_base_len: Option<usize> = None;
+
+        let cached = idx.cached_slice_files(sl.file_start, sl.file_end);
+        let (rec_count, win_base) = if let Some(s) = cached {
+            (s.len(), idx.load_recs_pool_window(s, &mut self.pool_win))
+        } else {
+            if !idx.read_slice_files(sl.file_start, sl.file_end, &mut self.frec_buf) {
+                self.muts += (sl.file_end - sl.file_start) as usize;
+                return;
+            }
+            (self.frec_buf.len(), idx.load_recs_pool_window(&self.frec_buf, &mut self.pool_win))
+        };
+        let (max_fs, can_batch, sl_base) =
+            (args.max_filesize(), args.can_batch_buffer_writes(), sl.file_start as usize);
+
+        for off_i in 0..rec_count {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let fid = sl_base + off_i;
+            if hidden_excluded_bits.is_some_and(|hex| (hex[fid >> 6] & (1u64 << (fid & 63))) != 0) {
+                continue;
+            }
+            let frec = cached.map_or_else(|| self.frec_buf[off_i], |s| s[off_i]);
+            let is_sym = (frec.flags & FILE_FLAG_SYMLINK) != 0;
+            let Some(name_cptr) = idx.rec_safe_basename_cstr(&frec, win_base, &self.pool_win) else {
+                continue;
+            };
+            if (candidate_bits[fid >> 6] & (1u64 << (fid & 63))) == 0 {
+                let flags = if is_sym { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+                if unsafe { libc::fstatat(dir_fd, name_cptr, self.fst.as_mut_ptr(), flags) } != 0 {
+                    self.muts += 1;
+                    continue;
+                }
+                let st_ref = unsafe { self.fst.assume_init_ref() };
+                if (st_ref.st_mode & libc::S_IFMT) != libc::S_IFREG {
+                    self.muts += 1;
+                    continue;
+                }
+                if frec.matches_libc_file(st_ref) {
+                    if (stats.is_some() || self.eligible == 0)
+                        && max_fs.is_none_or(|lim| frec.size <= lim)
+                    {
+                        self.eligible += 1;
+                        self.pruned_searches += 1;
+                        self.pruned_bytes += args.max_bytes().map_or(frec.size, |mb| frec.size.min(mb));
+                    }
+                    continue;
+                }
+                self.muts += 1;
+                if max_fs.is_some_and(|lim| (st_ref.st_size.max(0) as u64) > lim) {
+                    continue;
+                }
+            }
+
+            let Some(name_str) = idx.rec_name_str(&frec, win_base, &self.pool_win) else { continue };
+            let base_len = *dir_base_len.get_or_insert_with(|| {
+                qsc.push_dir_base(local_dir_rel, &mut self.disp_buf);
+                self.disp_buf.as_os_str().len()
+            });
+            self.disp_buf.push(name_str);
+
+            let keep_going = self.search_one_candidate(
+                dir_fd,
+                name_cptr,
+                is_sym,
+                frec.size,
+                max_fs,
+                can_batch,
+                bufwtr,
+                worker,
+                stats,
+                stop,
+            );
+            truncate_path(&mut self.disp_buf, base_len);
+            if !keep_going {
+                break;
+            }
+        }
+    }
+}
+
+pub(super) fn execute_fused_dirfd_search(
+    qsc: &QueryScope<'_>,
+    mode: SearchMode,
+    matcher: PatternMatcher,
+    root_fd: libc::c_int,
+    slices: &[DirWorkSlice],
+    candidate_bits: &[u64],
+    hidden_excluded_bits: Option<&[u64]>,
+) -> anyhow::Result<bool> {
+    let (args, idx) = (qsc.args, qsc.idx);
+    let started_at = Instant::now();
+    let bufwtr = args.buffer_writer();
+    let stats = args.stats().map(Mutex::new);
+    let fused_counters = Mutex::new((0u64, 0u64, 0u64));
+    let reported_bad_dirs: Mutex<HashSet<u32>> = Mutex::new(HashSet::new());
+    let (matched, stop) = (AtomicBool::new(false), AtomicBool::new(false));
+    let (total_muts, next_slice) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let worker_template =
+        args.search_worker(matcher, args.searcher()?, args.printer(mode, bufwtr.buffer()))?;
+    let cap_threads = if idx.num_files() > 40_000 { 16 } else { 8 };
+    let nthreads = args.threads().min(cap_threads).min(slices.len().max(1));
+
+    run_cloned_workers(nthreads, 512 * 1024, &worker_template, |mut worker| {
+        let mut st = FusedWorkerState::new();
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let base = next_slice.fetch_add(4, Ordering::Relaxed);
+            if base >= slices.len() {
+                break;
+            }
+            for &sl in &slices[base..(base + 4).min(slices.len())] {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                st.process_slice(
+                    qsc,
+                    root_fd,
+                    sl,
+                    candidate_bits,
+                    hidden_excluded_bits,
+                    &bufwtr,
+                    &mut worker,
+                    &stats,
+                    &reported_bad_dirs,
+                    &stop,
+                );
+            }
+        }
+        let _ = flush_worker_buffer(&bufwtr, &mut worker, None, true, true);
+        if st.matched {
+            matched.store(true, Ordering::Relaxed);
+        }
+        if st.muts > 0 {
+            total_muts.fetch_add(st.muts, Ordering::Relaxed);
+        }
+        if st.eligible > 0 || st.pruned_searches > 0 || st.pruned_bytes > 0 {
+            let mut c = fused_counters.lock().unwrap();
+            c.0 += st.eligible;
+            c.1 += st.pruned_searches;
+            c.2 += st.pruned_bytes;
+        }
+    });
+
+    if should_trigger_async_refresh(qsc.idx_root, idx.num_files(), total_muts.load(Ordering::Relaxed), 0) {
+        spawn_background_index_build(qsc.idx_root);
+    }
+
+    let (total_eligible, total_pruned_searches, total_pruned_bytes) = *fused_counters.lock().unwrap();
+    if args.has_implicit_path() && total_eligible == 0 {
+        crate::eprint_nothing_searched();
+    }
+    if let Some(locked) = stats {
+        emit_buffered_stats(
+            mode,
+            locked.into_inner().unwrap(),
+            total_pruned_searches,
+            total_pruned_bytes,
+            started_at,
+            worker_template,
+            &bufwtr,
+        );
+    }
+    Ok(matched.load(Ordering::Relaxed))
+}
+
+pub(super) type CandidatePathEntry = (PathBuf, Option<(Arc<File>, String)>, bool);
+
+fn search_candidate_entry<W: termcolor::WriteColor + Send + 'static>(
+    worker: &mut crate::search::SearchWorker<W>,
+    path: &Path,
+    nofollow_target: &Option<(Arc<File>, String)>,
+    is_explicit: bool,
+    on_stats: impl FnOnce(&grep::printer::Stats),
+) -> Option<bool> {
+    let res = if is_explicit {
+        worker.search_explicit_path(path)
+    } else if let Some((ref root_dir_f, ref rel)) = *nofollow_target {
+        openat_regular_rel_nosym(root_dir_f.as_raw_fd(), rel)
+            .and_then(|(file, len)| worker.search_open_implicit_file(path, &file, Some(len)))
+    } else {
+        worker.search_implicit_path(path)
+    };
+    match res {
+        Ok(sr) => {
+            if let Some(st) = sr.stats() {
+                on_stats(st);
+            }
+            Some(sr.has_match())
+        }
+        Err(err) if err.kind() == io::ErrorKind::BrokenPipe => {
+            crate::note_broken_pipe();
+            None
+        }
+        Err(err) if !is_explicit && is_transient_implicit_err(&err) => Some(false),
+        Err(err) => {
+            err_message!("{}: {}", messages::stderr_path(path).display(), err);
+            Some(false)
+        }
+    }
+}
+
+pub(super) fn execute_candidate_search(
+    args: &HiArgs,
+    mode: SearchMode,
+    matcher: PatternMatcher,
+    display_paths: &[CandidatePathEntry],
+    pruned_searches: u64,
+    pruned_bytes: u64,
+) -> anyhow::Result<bool> {
+    let started_at = Instant::now();
+    let single_thread = display_paths.is_empty()
+        || args.threads() == 1
+        || (display_paths.len() <= 24 && (!args.has_file_separator() || display_paths.len() == 1));
+    if single_thread {
+        let mut matched = false;
+        let mut stats = args.stats();
+        if display_paths.is_empty() && stats.is_none() {
+            return Ok(false);
+        }
+        let mut worker =
+            args.search_worker(matcher, args.searcher()?, args.printer(mode, args.stdout()))?;
+        for &(ref path, ref nofollow_target, is_explicit) in display_paths {
+            let Some(hit) =
+                search_candidate_entry(&mut worker, path, nofollow_target, is_explicit, |s| {
+                    if let Some(ref mut st) = stats {
+                        *st += s;
+                    }
+                })
+            else {
+                break;
+            };
+            matched |= hit;
+            if matched && args.quit_after_match() {
+                break;
+            }
+        }
+        if let Some(st) = stats {
+            emit_direct_stats(mode, st, pruned_searches, pruned_bytes, started_at, &mut worker);
+        }
+        if let Err(err) = io::Write::flush(worker.printer().get_mut()) {
+            let _ = worker.printer().get_mut().take_write_error_flag();
+            crate::handle_stdout_error(err, None);
+        }
+        return Ok(matched);
+    }
+
+    let bufwtr = args.buffer_writer();
+    let can_batch_writes = args.can_batch_buffer_writes();
+    let stats = args.stats().map(Mutex::new);
+    let (matched, stop, next) =
+        (AtomicBool::new(false), AtomicBool::new(false), AtomicUsize::new(0));
+    let worker_template =
+        args.search_worker(matcher, args.searcher()?, args.printer(mode, bufwtr.buffer()))?;
+    let thread_cap = if display_paths.len() >= 256 { 16 } else { 8 };
+    let scaled_threads = if args.has_file_separator() {
+        display_paths.len()
+    } else {
+        display_paths.len().div_ceil(8).max(2)
+    };
+    let nthreads = args.threads().min(thread_cap).min(scaled_threads).min(display_paths.len());
+
+    run_cloned_workers(nthreads, 512 * 1024, &worker_template, |mut worker| {
+        let mut local_matched = false;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            let rem = display_paths.len().saturating_sub(next.load(Ordering::Relaxed));
+            if rem == 0 {
+                break;
+            }
+            let step = if args.quit_after_match() {
+                (rem / nthreads.saturating_mul(2).max(1)).clamp(1, 4)
+            } else {
+                (rem / nthreads.saturating_mul(4).max(1)).clamp(1, 8)
+            };
+            let base = next.fetch_add(step, Ordering::Relaxed);
+            if base >= display_paths.len() {
+                break;
+            }
+            for &(ref path, ref nofollow_target, is_explicit) in
+                &display_paths[base..(base + step).min(display_paths.len())]
+            {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                if !can_batch_writes && !worker.printer().get_mut().as_slice().is_empty() {
+                    worker.printer().get_mut().clear();
+                }
+                let Some(hit) =
+                    search_candidate_entry(&mut worker, path, nofollow_target, is_explicit, |s| {
+                        if let Some(ref locked) = stats {
+                            *locked.lock().unwrap() += s;
+                        }
+                    })
+                else {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+                ;
+                if hit {
+                    local_matched = true;
+                    if args.quit_after_match() {
+                        matched.store(true, Ordering::Relaxed);
+                        stop.store(true, Ordering::Relaxed);
+                    }
+                }
+                if !flush_worker_buffer(&bufwtr, &mut worker, Some(path), can_batch_writes, false) {
+                    stop.store(true, Ordering::Relaxed);
+                    break;
+                }
+            }
+        }
+        let _ = flush_worker_buffer(&bufwtr, &mut worker, None, true, true);
+        if local_matched {
+            matched.store(true, Ordering::Relaxed);
+        }
+    });
+
+    if let Some(locked) = stats {
+        emit_buffered_stats(
+            mode,
+            locked.into_inner().unwrap(),
+            pruned_searches,
+            pruned_bytes,
+            started_at,
+            worker_template,
+            &bufwtr,
+        );
+    }
+    Ok(matched.load(Ordering::Relaxed))
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn clear_cache() -> anyhow::Result<String> {
+    let dir = cache_dir();
+    if !is_trusted_owner_dir(&dir) {
+        return Ok(format!("ZenGrep cache is already empty ({})", dir.display()));
+    }
+    super::watch_daemon::stop_all_watchers_in_dir(&dir);
+    let (mut removed, mut bytes) = (0usize, 0u64);
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let fname = entry.file_name();
+        let Some(name_str) = fname.to_str() else { continue };
+        if !is_zrg_cache_artifact_name(name_str) {
+            continue;
+        }
+        let Ok(ft) = entry.file_type() else { continue };
+        if !ft.is_file() && !ft.is_socket() {
+            continue;
+        }
+        let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        if fs::remove_file(entry.path()).is_ok() {
+            bytes += len;
+            removed += 1;
+        }
+    }
+    Ok(format!(
+        "Cleared {removed} cached index file(s) ({:.2} MiB) from {}",
+        bytes as f64 / (1024.0 * 1024.0),
+        dir.display()
+    ))
+}
+
+fn format_relative_age(modified: Option<SystemTime>) -> String {
+    let Some(ts) = modified else { return "unknown age".to_owned() };
+    let Ok(dur) = SystemTime::now().duration_since(ts) else { return "just now".to_owned() };
+    let secs = dur.as_secs();
+    if secs < 60 {
+        "just now".to_owned()
+    } else if secs < 3600 {
+        format!("{}m ago", secs / 60)
+    } else if secs < 86_400 {
+        format!("{}h ago", secs / 3600)
+    } else {
+        format!("{}d ago", secs / 86_400)
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn status_report(target_root: Option<&Path>) -> anyhow::Result<String> {
+    status_report_inner(target_root, false)
+}
+
+pub(crate) fn doctor_status_report(target_root: Option<&Path>) -> anyhow::Result<String> {
+    status_report_inner(target_root, true)
+}
+
+#[inline]
+fn format_report_path(path: &Path, redact_home: bool) -> String {
+    if redact_home {
+        crate::doctor::redact_home_path(path)
+    } else {
+        crate::messages::sanitize_display_path(path)
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn status_report_inner(target_root: Option<&Path>, redact_for_doctor: bool) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
+    let dir = cache_dir();
+    let mut out = String::new();
+    writeln!(out, "ZenGrep (zrg) cache directory: {}", format_report_path(&dir, redact_for_doctor))?;
+    if !is_trusted_owner_dir(&dir) {
+        writeln!(out, "Cached indexes: 0 (0.00 MiB)")?;
+    } else {
+        struct EntryRow {
+            name: String,
+            root: String,
+            num_files: u32,
+            bytes: u64,
+            age: String,
+            missing_root: bool,
+        }
+        let mut rows = Vec::new();
+        let (mut invalid_files, mut total_bytes) = (0usize, 0u64);
+        for entry in fs::read_dir(&dir)? {
+            let p = entry?.path();
+            if p.extension() != Some(OsStr::new("zidx")) {
+                continue;
+            }
+            match inspect_zidx_header(&p, false) {
+                Some(sum) => {
+                    let rp = Path::new(&sum.root);
+                    let name = rp.file_name().and_then(OsStr::to_str).unwrap_or(&sum.root).to_owned();
+                    total_bytes += sum.file_len;
+                    rows.push(EntryRow {
+                        name,
+                        missing_root: !rp.exists(),
+                        root: sum.root,
+                        num_files: sum.hdr.num_files,
+                        bytes: sum.file_len,
+                        age: format_relative_age(sum.modified),
+                    });
+                }
+                None => invalid_files += 1,
+            }
+        }
+        rows.sort_by(|a, b| b.bytes.cmp(&a.bytes).then_with(|| a.name.cmp(&b.name)));
+        let mib = total_bytes as f64 / (1024.0 * 1024.0);
+        if invalid_files > 0 {
+            writeln!(out, "Cached indexes: {} ({mib:.2} MiB; {invalid_files} outdated/unrecognized)", rows.len())?;
+        } else {
+            writeln!(out, "Cached indexes: {} ({mib:.2} MiB)", rows.len())?;
+        }
+        let active_watchers = super::watch_daemon::count_active_watchers_in_dir(&dir);
+        writeln!(out, "Active ephemeral OS watchers: {active_watchers} (15m idle auto-exit)")?;
+        if redact_for_doctor {
+            if !rows.is_empty() {
+                writeln!(
+                    out,
+                    "  (per-project paths omitted in --doctor for privacy; run `zrg --zrg-status` to list cached roots)"
+                )?;
+            }
+        } else {
+            for r in &rows {
+                let suffix = if r.missing_root { " [unmounted/missing]" } else { "" };
+                writeln!(
+                    out,
+                    "  - {:<18} {:>8} files   {:>6.2} MiB   {:<10} ({}{})",
+                    crate::messages::sanitize_display_str(&r.name),
+                    r.num_files,
+                    r.bytes as f64 / (1024.0 * 1024.0),
+                    r.age,
+                    crate::messages::sanitize_display_str(&r.root),
+                    suffix
+                )?;
+            }
+        }
+    }
+
+    if let Some(canon) = target_root.and_then(|r| fs::canonicalize(r).ok()) {
+        let build_root = promote_to_enclosing_git_root(&canon);
+        let disp_root = format_report_path(&build_root, redact_for_doctor);
+        let idx_path = index_file_path(&build_root);
+        if idx_path.exists() {
+            if let Some(idx) = load_index(&build_root).filter(|i| i.verify_all_meta_blocks()) {
+                let sz = fs::metadata(&idx_path).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+                writeln!(
+                    out,
+                    "Target root: {disp_root} -> INDEXED ({} files, {} chunks, {} trigrams, {sz:.2} MiB at {})",
+                    idx.hdr.num_files,
+                    idx.hdr.num_chunks,
+                    idx.hdr.num_tris,
+                    format_report_path(&idx_path, redact_for_doctor),
+                )?;
+            } else {
+                writeln!(out, "Target root: {disp_root} -> index corrupt/outdated, will rebuild automatically")?;
+            }
+        } else {
+            writeln!(
+                out,
+                "Target root: {disp_root} -> not yet indexed (run `zrg --zrg-warm` to build immediately)"
+            )?;
+        }
+    }
+    Ok(out)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn warm_roots_report(roots: &[PathBuf], threads: usize) -> anyhow::Result<String> {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    let mut seen = HashSet::new();
+    for raw_root in roots {
+        let canon = fs::canonicalize(raw_root)?;
+        if crate::safety_guard::is_umbrella_dir(&canon) {
+            crate::safety_guard::check_bounded_discovery(std::slice::from_ref(&canon), &canon, None)?;
+        }
+        let target = promote_to_enclosing_git_root(&canon);
+        if !seen.insert(target.clone()) {
+            continue;
+        }
+        let t0 = Instant::now();
+        build_index_for_root_opts(&target, threads.clamp(1, 16), true)?;
+        let elapsed = t0.elapsed().as_secs_f64();
+        let sz_mib = fs::metadata(index_file_path(&target)).map(|m| m.len()).unwrap_or(0) as f64 / (1024.0 * 1024.0);
+        let (n_files, n_chunks) =
+            load_index(&target).map(|idx| (idx.hdr.num_files, idx.hdr.num_chunks)).unwrap_or((0, 0));
+        let disp_proj = target
+            .file_name()
+            .map(|s| crate::messages::sanitize_display_path(Path::new(s)))
+            .unwrap_or_else(|| "root".to_owned());
+        let disp_target = crate::messages::sanitize_display_path(&target);
+        if crate::telemetry::env_bool_flag("ZRG_WATCH") != Some(false) {
+            super::watch_daemon::spawn_background_watcher(&target);
+        }
+        writeln!(
+            out,
+            "Warmed {disp_proj} ({disp_target}) -> {n_files} files, {n_chunks} chunks, {sz_mib:.2} MiB in {elapsed:.2}s"
+        )?;
+    }
+    if out.is_empty() {
+        writeln!(out, "No eligible directories found to warm.")?;
+    }
+    Ok(out)
+}

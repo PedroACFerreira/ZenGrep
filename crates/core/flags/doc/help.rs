@@ -8,7 +8,7 @@ is used when the `--help` flag is given.
 
 use std::{collections::BTreeMap, fmt::Write};
 
-use crate::flags::{Category, Flag, defs::FLAGS, doc::version};
+use crate::flags::{Category, Flag, doc::version, zrg_flags::all_flags};
 
 const TEMPLATE_SHORT: &'static str = include_str!("template.short.help");
 const TEMPLATE_LONG: &'static str = include_str!("template.long.help");
@@ -25,7 +25,7 @@ pub(crate) fn generate_short() -> String {
     let mut cats: BTreeMap<Category, (Vec<String>, Vec<String>)> =
         BTreeMap::new();
     let (mut maxcol1, mut maxcol2) = (0, 0);
-    for flag in FLAGS.iter().copied() {
+    for flag in all_flags() {
         let columns =
             cats.entry(flag.doc_category()).or_insert((vec![], vec![]));
         let (col1, col2) = generate_short_flag(flag);
@@ -110,7 +110,7 @@ fn format_short_columns(
 /// Generate long documentation, i.e., for `--help`.
 pub(crate) fn generate_long() -> String {
     let mut cats = BTreeMap::new();
-    for flag in FLAGS.iter().copied() {
+    for flag in all_flags() {
         let mut cat = cats.entry(flag.doc_category()).or_insert(String::new());
         if !cat.is_empty() {
             write!(cat, "\n\n");

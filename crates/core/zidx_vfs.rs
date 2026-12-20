@@ -1,0 +1,1608 @@
+use std::{
+    collections::HashSet,
+    ffi::OsStr,
+    fs::{self, File},
+    io::{self, BufWriter, Read, Seek, SeekFrom, Write},
+    os::{
+        fd::{AsRawFd, FromRawFd, OwnedFd},
+        unix::{
+            ffi::OsStrExt,
+            fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            process::CommandExt,
+        },
+    },
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    sync::{
+        Mutex, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
+
+use super::{
+    DiskDirRec, DiskFileRec, DiskHeader, DiskIgnoreRec, DiskStrSpan, DiskTriEntry,
+    FILE_FLAG_ALWAYS_SCAN, HDR_FLAG_FOLLOW_READY, HDR_FLAG_HAD_WALK_ERRORS,
+    HDR_FLAG_HAS_NESTED_GIT, HDR_FLAG_HAS_NON_UTF8, HDR_FLAG_IDENTITY_CHUNKS,
+    HDR_FLAG_NO_ALWAYS_SCAN, HDR_FLAG_NO_MULTI_HARDLINK, HEADER_HASHED_PREFIX_BYTES,
+    LoadedIndex, MAGIC, META_CSUM_BLOCK_BYTES, POST_FLAG_BITMAP, REQUIRED_V8_FLAGS,
+    StatStamp, align8_len, compute_header_and_core_checksum, compute_meta_block_csum32,
+    compute_posting_csum32, inspect_zidx_header, push_cstr, zidx_codec,
+};
+
+/// True for paths strictly inside the canonical `$TMPDIR` (ignored when it is an umbrella dir).
+pub(super) fn is_under_tmpdir(p: &Path) -> bool {
+    static TMPDIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    TMPDIR
+        .get_or_init(|| {
+            crate::telemetry::env_non_empty_path("TMPDIR")
+                .filter(|t| t.is_absolute())
+                .and_then(|t| fs::canonicalize(t).ok())
+                .filter(|t| !crate::safety_guard::is_umbrella_dir(t))
+        })
+        .as_deref()
+        .is_some_and(|t| p != t && p.starts_with(t))
+}
+
+#[inline]
+pub(super) fn is_valid_basename(name: &str) -> bool {
+    !name.is_empty() && name != "." && name != ".." && !name.contains('/')
+}
+
+#[inline]
+pub(super) fn join_rel(base: &Path, rel: &str) -> PathBuf {
+    if rel.is_empty() { base.to_path_buf() } else { base.join(rel) }
+}
+
+#[inline]
+pub(super) fn run_scoped_workers<F: Fn() + Sync>(
+    n_workers: usize,
+    stack_size: usize,
+    worker_fn: F,
+) {
+    run_cloned_workers(n_workers, stack_size, &(), |()| worker_fn());
+}
+
+pub(super) fn run_cloned_workers<S: Clone + Send, F: Fn(S) + Sync>(
+    n_workers: usize,
+    stack_size: usize,
+    seed: &S,
+    worker_fn: F,
+) {
+    if n_workers <= 1 {
+        worker_fn(seed.clone());
+        return;
+    }
+    std::thread::scope(|s| {
+        for _ in 1..n_workers {
+            let local_seed = seed.clone();
+            let wf = &worker_fn;
+            let _ = std::thread::Builder::new()
+                .stack_size(stack_size)
+                .spawn_scoped(s, move || wf(local_seed));
+        }
+        worker_fn(seed.clone());
+    });
+}
+
+/// Optional owned directory descriptor exposing `-1` when empty for `*at` syscalls.
+#[derive(Debug)]
+pub(super) struct OwnedDirFd(Option<OwnedFd>);
+
+impl OwnedDirFd {
+    #[inline]
+    pub(super) const fn empty() -> Self { Self(None) }
+
+    /// Takes ownership of `fd` (negative means empty).
+    #[inline]
+    pub(super) fn from_raw(fd: libc::c_int) -> Self { Self((fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })) }
+
+    #[inline]
+    pub(super) fn raw(&self) -> libc::c_int { self.0.as_ref().map_or(-1, AsRawFd::as_raw_fd) }
+
+    #[inline]
+    pub(super) fn replace(&mut self, new_fd: libc::c_int) { *self = Self::from_raw(new_fd); }
+}
+
+/// Per-worker single-slot `openat(O_DIRECTORY)` cache across contiguous directory slices.
+pub(super) struct CachedIndexedDirFd {
+    dir_idx: u32,
+    fd: OwnedDirFd,
+    last_errno: libc::c_int,
+}
+
+impl CachedIndexedDirFd {
+    #[inline]
+    pub(super) const fn new() -> Self {
+        Self { dir_idx: u32::MAX, fd: OwnedDirFd::empty(), last_errno: 0 }
+    }
+
+    #[inline]
+    pub(super) fn reset(&mut self) {
+        self.dir_idx = u32::MAX;
+        self.fd.replace(-1);
+        self.last_errno = 0;
+    }
+
+    #[inline]
+    pub(super) fn last_errno(&self) -> libc::c_int {
+        self.last_errno
+    }
+
+    pub(super) fn open_dir(
+        &mut self,
+        root_fd: libc::c_int,
+        dir_idx: u32,
+        dir_cptr: *const libc::c_char,
+        drel: &str,
+        follow_only: bool,
+    ) -> Result<libc::c_int, Option<io::Error>> {
+        if self.dir_idx != dir_idx {
+            self.dir_idx = dir_idx;
+            let fd = openat_indexed_dir(root_fd, dir_cptr, drel, follow_only);
+            self.fd.replace(fd);
+            if fd < 0 {
+                let err = io::Error::last_os_error();
+                self.last_errno = err.raw_os_error().unwrap_or(libc::EIO);
+                return Err(Some(err));
+            }
+            self.last_errno = 0;
+        }
+        let fd = self.fd.raw();
+        if fd >= 0 { Ok(fd) } else { Err(None) }
+    }
+}
+
+/// Single-slot parent directory `openat(O_DIRECTORY)` cache for relative/absolute paths.
+#[derive(Debug)]
+pub(crate) struct ParentDirFd {
+    base_fd: libc::c_int,
+    parent_bytes: Vec<u8>,
+    dir_fd: OwnedDirFd,
+    cstr_buf: Vec<u8>,
+}
+
+impl Default for ParentDirFd {
+    fn default() -> Self {
+        Self::new(libc::AT_FDCWD)
+    }
+}
+
+impl Clone for ParentDirFd {
+    fn clone(&self) -> Self {
+        Self::new(self.base_fd)
+    }
+}
+
+impl ParentDirFd {
+    pub(crate) fn new(base_fd: libc::c_int) -> Self {
+        Self {
+            base_fd,
+            parent_bytes: Vec::with_capacity(192),
+            dir_fd: OwnedDirFd::empty(),
+            cstr_buf: Vec::with_capacity(192),
+        }
+    }
+
+    #[inline]
+    fn resolve_base(&mut self, path: &Path, require_slash: bool) -> Option<(libc::c_int, *const libc::c_char)> {
+        let bytes = path.as_os_str().as_bytes();
+        if bytes.is_empty() || memchr::memchr(0, bytes).is_some() {
+            return None;
+        }
+        let (dfd, base) = match memchr::memrchr(b'/', bytes) {
+            None => {
+                if require_slash || bytes == b"." || bytes == b".." || self.base_fd == -1 {
+                    return None;
+                }
+                (self.base_fd, bytes)
+            }
+            Some(slash) => {
+                let parent = if slash == 0 { &b"/"[..] } else { &bytes[..slash] };
+                let base = &bytes[slash + 1..];
+                if base.is_empty() || base == b"." || base == b".." {
+                    return None;
+                }
+                if self.dir_fd.raw() < 0 || self.parent_bytes.as_slice() != parent {
+                    self.dir_fd.replace(-1);
+                    self.parent_bytes.clear();
+                    let root = if parent[0] == b'/' { libc::AT_FDCWD } else { self.base_fd };
+                    if root == -1 {
+                        return None;
+                    }
+                    self.cstr_buf.clear();
+                    self.cstr_buf.extend_from_slice(parent);
+                    self.cstr_buf.push(0);
+                    let fd = unsafe {
+                        libc::openat(
+                            root,
+                            self.cstr_buf.as_ptr().cast(),
+                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                        )
+                    };
+                    if fd < 0 {
+                        return None;
+                    }
+                    self.dir_fd.replace(fd);
+                    self.parent_bytes.extend_from_slice(parent);
+                }
+                (self.dir_fd.raw(), base)
+            }
+        };
+        self.cstr_buf.clear();
+        self.cstr_buf.extend_from_slice(base);
+        self.cstr_buf.push(0);
+        Some((dfd, self.cstr_buf.as_ptr().cast()))
+    }
+
+    #[inline]
+    pub(crate) fn fstatat(&mut self, path: &Path) -> Option<libc::stat> {
+        let (dfd, base_cptr) = self.resolve_base(path, false)?;
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        (unsafe { libc::fstatat(dfd, base_cptr, st.as_mut_ptr(), 0) } == 0)
+            .then(|| unsafe { st.assume_init() })
+    }
+
+    #[inline]
+    pub(crate) fn open_child(&mut self, path: &Path) -> Option<File> {
+        let (dfd, base_cptr) = self.resolve_base(path, true)?;
+        let ffd = unsafe { libc::openat(dfd, base_cptr, libc::O_RDONLY | libc::O_CLOEXEC) };
+        (ffd >= 0).then(|| unsafe { File::from_raw_fd(ffd) })
+    }
+}
+
+fn compute_cache_dir() -> PathBuf {
+    for (var, suffix) in [
+        ("ZRG_CACHE_DIR", ""),
+        ("XDG_CACHE_HOME", "zrg/v2"),
+        ("HOME", ".cache/zrg/v2"),
+    ] {
+        if let Some(pb) = std::env::var_os(var)
+            .and_then(|v| crate::proc_shared::normalize_safe_non_tmp_abs_path(Path::new(&v)))
+        {
+            return join_rel(&pb, suffix);
+        }
+    }
+    crate::proc_shared::trusted_var_tmp_base().join("v2")
+}
+
+/// Resolve the `.zidx` cache directory (`~/.cache/zrg/v2`), never RAM `tmpfs` and never relative.
+pub(crate) fn cache_dir() -> PathBuf {
+    static CACHED: OnceLock<(Option<std::ffi::OsString>, PathBuf)> = OnceLock::new();
+    let cur_zrg = std::env::var_os("ZRG_CACHE_DIR");
+    let (init_zrg, init_dir) = CACHED.get_or_init(|| (cur_zrg.clone(), compute_cache_dir()));
+    if *init_zrg == cur_zrg { init_dir.clone() } else { compute_cache_dir() }
+}
+
+/// Create `dir` (and any `zrg` parent folder) with `0700` owner-only permissions.
+pub(super) fn ensure_private_cache_dir(dir: &Path) -> io::Result<()> {
+    if let Some(parent) = dir.parent().filter(|p| p.file_name() == Some(OsStr::new("zrg"))) {
+        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
+        crate::telemetry::lock_down_owned_dir(parent);
+    }
+    fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    if !crate::telemetry::lock_down_owned_dir(dir) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "unsafe or non-owner .zidx cache directory",
+        ));
+    }
+    Ok(())
+}
+
+/// Open/create a `0600` regular file owned by `geteuid()` without following symlinks.
+pub(super) fn open_private_rw_file(path: &Path, truncate: bool) -> io::Result<File> {
+    let f = fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(truncate)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let md = f.metadata()?;
+    if !md.is_file() || md.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing non-regular or non-owner cache file",
+        ));
+    }
+    let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
+    Ok(f)
+}
+
+/// Acquires `flock(LOCK_EX | LOCK_NB)` on `lock_path` and passes an open dup'd descriptor
+/// across `exec` (`ZRG_LOCK_FD`) so there is zero unlock gap or duplicate-spawn race.
+pub(super) fn spawn_holding_flock(lock_path: &Path, internal_flag: &str, canon_root: &Path) {
+    let Ok(exe) = std::env::current_exe() else { return };
+    let _ = ensure_private_cache_dir(&cache_dir());
+    let Ok(lf) = open_private_rw_file(lock_path, false) else { return };
+    if unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return;
+    }
+    let dup_raw = unsafe { libc::fcntl(lf.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if dup_raw < 0 {
+        return;
+    }
+    let _dup_guard = unsafe { OwnedFd::from_raw_fd(dup_raw) };
+    let mut cmd = Command::new(exe);
+    cmd.arg(internal_flag)
+        .arg(canon_root)
+        .env("ZRG_LOCK_FD", dup_raw.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0);
+    unsafe {
+        cmd.pre_exec(move || {
+            let fl = libc::fcntl(dup_raw, libc::F_GETFD);
+            if fl < 0 || libc::fcntl(dup_raw, libc::F_SETFD, fl & !libc::FD_CLOEXEC) < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let _ = cmd.spawn();
+}
+
+/// Adopts an inherited `ZRG_LOCK_FD` after verifying `(st_dev, st_ino)` matches `lock_path`,
+/// falling back to opening + `flock` directly for synchronous or manual invocations.
+pub(super) fn acquire_or_adopt_flock(lock_path: &Path, wait_lock: bool) -> io::Result<Option<File>> {
+    static ADOPTED_LOCK_FD: AtomicBool = AtomicBool::new(false);
+    let lock_file = open_private_rw_file(lock_path, false)?;
+    let flock_op = if wait_lock { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
+    if !ADOPTED_LOCK_FD.swap(true, Ordering::AcqRel) {
+        if let Some(raw_fd) = std::env::var("ZRG_LOCK_FD")
+            .ok()
+            .and_then(|s| s.trim().parse::<libc::c_int>().ok())
+            .filter(|&fd| fd >= 3 && fd != lock_file.as_raw_fd())
+        {
+            if let Ok(lm) = lock_file.metadata() {
+                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+                if unsafe { libc::fstat(raw_fd, st.as_mut_ptr()) } == 0 {
+                    let st_ref = unsafe { st.assume_init_ref() };
+                    if (st_ref.st_dev as u64, st_ref.st_ino as u64) == (lm.dev(), lm.ino()) {
+                        unsafe {
+                            let fl = libc::fcntl(raw_fd, libc::F_GETFD);
+                            if fl >= 0 {
+                                let _ = libc::fcntl(raw_fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
+                            }
+                        }
+                        let adopted = unsafe { File::from_raw_fd(raw_fd) };
+                        drop(lock_file);
+                        return Ok(
+                            (unsafe { libc::flock(adopted.as_raw_fd(), flock_op) } == 0)
+                                .then_some(adopted),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    Ok((unsafe { libc::flock(lock_file.as_raw_fd(), flock_op) } == 0).then_some(lock_file))
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct HashStem([u8; 32]);
+
+impl HashStem {
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        // SAFETY: `hash_root` fills all 32 bytes from `b"0123456789abcdef"`.
+        unsafe { std::str::from_utf8_unchecked(&self.0) }
+    }
+}
+
+impl std::ops::Deref for HashStem {
+    type Target = str;
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl std::fmt::Display for HashStem {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+pub(super) fn hash_root(canon_root: &Path) -> HashStem {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = canon_root.as_os_str().as_encoded_bytes();
+    let mut h2 = 0x84222325cbf29ce4u64;
+    for (i, &b) in bytes.iter().enumerate() {
+        h2 ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
+        h2 = h2.rotate_left(13).wrapping_mul(0xff51afd7ed558ccd);
+    }
+    let h1 = if let Some(sym_salt) = ignore::gitignore::symlink_pwd_cache_salt(canon_root) {
+        let salt_bytes = sym_salt.as_os_str().as_encoded_bytes();
+        let mut full = Vec::with_capacity(bytes.len() + 9 + salt_bytes.len());
+        full.extend_from_slice(bytes);
+        full.extend_from_slice(b"\0sym_pwd\0");
+        full.extend_from_slice(salt_bytes);
+        for &b in &full[bytes.len()..] {
+            h2 = h2.rotate_left(13).wrapping_mul(0xff51afd7ed558ccd) ^ (b as u64);
+        }
+        ignore::gitignore::fnv64_bytes(&full)
+    } else {
+        ignore::gitignore::fnv64_bytes(bytes)
+    };
+    let mut out = [0u8; 32];
+    for (i, val) in [(0usize, h1), (16usize, h2)] {
+        for j in 0..16 {
+            out[i + j] = HEX[((val >> ((15 - j) * 4)) & 0xf) as usize];
+        }
+    }
+    HashStem(out)
+}
+
+#[inline]
+pub(super) fn cache_artifact_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let dir_bytes = dir.as_os_str().as_bytes();
+    let need_sep = !dir_bytes.ends_with(b"/");
+    let mut raw = Vec::with_capacity(dir_bytes.len() + usize::from(need_sep) + stem.len() + 1 + ext.len());
+    raw.extend_from_slice(dir_bytes);
+    if need_sep {
+        raw.push(b'/');
+    }
+    raw.extend_from_slice(stem.as_bytes());
+    raw.push(b'.');
+    raw.extend_from_slice(ext.as_bytes());
+    use std::os::unix::ffi::OsStringExt;
+    PathBuf::from(std::ffi::OsString::from_vec(raw))
+}
+
+#[inline]
+pub(super) fn tmp_artifact_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    dir.join(format!("{stem}.{ext}.tmp.{}", std::process::id()))
+}
+
+pub(super) fn index_file_path(canon_root: &Path) -> PathBuf {
+    cache_artifact_path(&cache_dir(), &hash_root(canon_root), "zidx")
+}
+
+pub(super) fn lock_file_path(canon_root: &Path) -> PathBuf {
+    cache_artifact_path(&cache_dir(), &hash_root(canon_root), "lock")
+}
+
+#[inline]
+pub(super) fn is_hex32_stem(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+#[inline]
+pub(super) fn has_hex32_ext(name: &str, suffix: &str) -> bool {
+    name.strip_suffix(suffix).is_some_and(is_hex32_stem)
+}
+
+pub(super) fn is_zrg_cache_artifact_name(name: &str) -> bool {
+    if [".zidx", ".lock", ".wlock", ".wsock", ".wfail", ".err_dirs"]
+        .into_iter()
+        .any(|ext| has_hex32_ext(name, ext))
+    {
+        return true;
+    }
+    [".zidx.tmp.", ".err_dirs.tmp.", ".wsock.t"]
+        .into_iter()
+        .find_map(|sep| name.split_once(sep))
+        .is_some_and(|(stem, pid)| {
+            is_hex32_stem(stem) && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+        })
+}
+
+/// Open a regular file owned by `geteuid()` without following symlinks or blocking on FIFOs.
+fn open_verified_owner_regular(path: &Path) -> Option<(File, fs::Metadata)> {
+    let f = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .ok()?;
+    let m = f.metadata().ok()?;
+    (m.is_file() && m.uid() == unsafe { libc::geteuid() }).then_some((f, m))
+}
+
+pub(super) fn open_verified_zidx_file(idx_path: &Path) -> Option<(File, u64)> {
+    let (f, m) = open_verified_owner_regular(idx_path)?;
+    Some((f, m.len()))
+}
+
+fn read_bounded_owner_regular_raw(
+    path: &Path,
+    max_bytes: u64,
+    require_exact_len: bool,
+) -> Option<(Vec<u8>, fs::Metadata)> {
+    let (mut f, m) = open_verified_owner_regular(path)?;
+    if m.len() == 0 || m.len() > max_bytes {
+        return None;
+    }
+    let expected = m.len() as usize;
+    let limit = if require_exact_len { (expected as u64) + 1 } else { max_bytes + 1 };
+    let mut buf = Vec::with_capacity(expected);
+    (&mut f).take(limit).read_to_end(&mut buf).ok()?;
+    let len_ok = if require_exact_len {
+        buf.len() == expected
+    } else {
+        !buf.is_empty() && (buf.len() as u64) <= max_bytes
+    };
+    len_ok.then_some((buf, m))
+}
+
+pub(super) fn read_bounded_owner_regular_bytes(
+    path: &Path,
+    max_bytes: u64,
+) -> Option<(Vec<u8>, StatStamp)> {
+    let (buf, m) = read_bounded_owner_regular_raw(path, max_bytes, true)?;
+    Some((buf, StatStamp::from_meta(&m)))
+}
+
+pub(super) fn read_bounded_owner_regular_string(
+    path: &Path,
+    max_bytes: u64,
+) -> Option<(String, u64, u64)> {
+    let (buf, m) = read_bounded_owner_regular_raw(path, max_bytes, false)?;
+    Some((String::from_utf8(buf).ok()?, m.dev(), m.ino()))
+}
+
+pub(super) fn pread_pod_vec<T: Copy>(file: &File, abs_off: u64, count: usize) -> Option<Vec<T>> {
+    if count == 0 {
+        return Some(Vec::new());
+    }
+    let byte_len = count.checked_mul(std::mem::size_of::<T>())?;
+    let mut out: Vec<T> = Vec::with_capacity(count);
+    unsafe {
+        let raw = std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_len);
+        file.read_exact_at(raw, abs_off).ok()?;
+        out.set_len(count);
+    }
+    Some(out)
+}
+
+pub(crate) fn read_at_full(file: &File, dst: &mut [u8], abs_off: u64) -> io::Result<usize> {
+    let mut filled = 0usize;
+    while filled < dst.len() {
+        match file.read_at(&mut dst[filled..], abs_off + filled as u64) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(filled)
+}
+
+#[inline]
+unsafe fn errno_ptr() -> *mut libc::c_int {
+    #[cfg(target_os = "linux")]
+    unsafe { libc::__errno_location() }
+    #[cfg(target_os = "macos")]
+    unsafe { libc::__error() }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    unsafe { libc::__errno() }
+}
+
+/// WHY: Rejects symlinks in EVERY path component (`openat2(RESOLVE_NO_SYMLINKS)` on Linux;
+/// component-by-component `O_NOFOLLOW` fallback elsewhere) to prevent mid-query symlink swaps.
+pub(super) fn openat_no_symlinks(
+    dfd: libc::c_int,
+    rel_cptr: *const libc::c_char,
+    rel_str: &str,
+    flags: libc::c_int,
+) -> libc::c_int {
+    let flags_nf = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    if rel_str.is_empty() || rel_str == "." {
+        return unsafe { libc::openat(dfd, c".".as_ptr(), flags_nf) };
+    }
+    #[cfg(target_os = "linux")]
+    {
+        #[repr(C)]
+        struct OpenHow {
+            flags: u64,
+            mode: u64,
+            resolve: u64,
+        }
+        let how = OpenHow {
+            flags: u64::from(flags_nf as libc::c_uint),
+            mode: 0,
+            resolve: 0x04 | 0x08, // RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH
+        };
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dfd,
+                rel_cptr,
+                &how as *const OpenHow,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if rc >= 0 {
+            return rc as libc::c_int;
+        }
+        if !matches!(io::Error::last_os_error().raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
+            return -1;
+        }
+    }
+    if !rel_str.contains('/') {
+        return unsafe { libc::openat(dfd, rel_cptr, flags_nf) };
+    }
+    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let (mut cur_fd, mut owns_cur) = (dfd, false);
+    let mut seg_buf = Vec::with_capacity(128);
+    let mut parts = rel_str.split('/').peekable();
+    while let Some(seg) = parts.next() {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." || seg.as_bytes().contains(&0) {
+            if owns_cur {
+                unsafe { libc::close(cur_fd) };
+            }
+            unsafe { *errno_ptr() = libc::EACCES };
+            return -1;
+        }
+        seg_buf.clear();
+        seg_buf.extend_from_slice(seg.as_bytes());
+        seg_buf.push(0);
+        let is_last = parts.peek().is_none();
+        let next_fd = unsafe {
+            libc::openat(cur_fd, seg_buf.as_ptr().cast(), if is_last { flags_nf } else { dir_flags })
+        };
+        let saved_errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT);
+        if owns_cur {
+            unsafe { libc::close(cur_fd) };
+        }
+        if next_fd < 0 {
+            unsafe { *errno_ptr() = saved_errno };
+            return -1;
+        }
+        if is_last {
+            return next_fd;
+        }
+        cur_fd = next_fd;
+        owns_cur = true;
+    }
+    if owns_cur { cur_fd } else { unsafe { libc::openat(dfd, c".".as_ptr(), flags_nf) } }
+}
+
+fn openat_no_symlinks_str(
+    dfd: libc::c_int,
+    rel_str: &str,
+    flags: libc::c_int,
+) -> libc::c_int {
+    let bytes = rel_str.as_bytes();
+    if memchr::memchr(0, bytes).is_some() {
+        unsafe { *errno_ptr() = libc::EINVAL };
+        return -1;
+    }
+    if bytes.len() < 512 {
+        let mut sbuf = [0u8; 512];
+        sbuf[..bytes.len()].copy_from_slice(bytes);
+        openat_no_symlinks(dfd, sbuf.as_ptr().cast(), rel_str, flags)
+    } else {
+        let mut cbuf = Vec::with_capacity(bytes.len() + 1);
+        cbuf.extend_from_slice(bytes);
+        cbuf.push(0);
+        openat_no_symlinks(dfd, cbuf.as_ptr().cast(), rel_str, flags)
+    }
+}
+
+#[inline]
+pub(super) fn dir_rel_cptr(idx: &LoadedIndex, drec: &DiskDirRec) -> Option<*const libc::c_char> {
+    if drec.rel_len() == 0 {
+        Some(c".".as_ptr())
+    } else {
+        idx.str_at(drec.rel_off, drec.rel_len()).map(|s| s.as_ptr().cast())
+    }
+}
+
+#[inline]
+pub(super) fn openat_indexed_dir(
+    root_fd: libc::c_int,
+    dir_cptr: *const libc::c_char,
+    drel: &str,
+    follow_only: bool,
+) -> libc::c_int {
+    if follow_only {
+        unsafe { libc::openat(root_fd, dir_cptr, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) }
+    } else {
+        openat_no_symlinks(
+            root_fd,
+            dir_cptr,
+            drel,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    }
+}
+
+#[inline]
+pub(super) fn open_indexed_dir_guard(
+    idx: &LoadedIndex,
+    root_fd: libc::c_int,
+    drec: &DiskDirRec,
+) -> Option<OwnedDirFd> {
+    let drel = idx.str_at(drec.rel_off, drec.rel_len())?;
+    let dir_cptr = dir_rel_cptr(idx, drec)?;
+    let fd = OwnedDirFd::from_raw(openat_indexed_dir(root_fd, dir_cptr, drel, drec.is_follow_only()));
+    fd.0.is_some().then_some(fd)
+}
+
+#[inline]
+pub(super) fn fstatat_dir(
+    root_fd: libc::c_int,
+    dir_cptr: *const libc::c_char,
+    follow_only: bool,
+) -> io::Result<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let flags = if follow_only { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+    if unsafe { libc::fstatat(root_fd, dir_cptr, st.as_mut_ptr(), flags) } == 0 {
+        Ok(unsafe { st.assume_init() })
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirEntryKind {
+    Regular,
+    Dir,
+    Symlink,
+    Other,
+}
+
+#[inline]
+pub(super) fn fstatat_entry(
+    dir_fd: libc::c_int,
+    cname: &std::ffi::CStr,
+    follow_symlink: bool,
+) -> Option<libc::stat> {
+    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+    let flags = if follow_symlink { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
+    (unsafe { libc::fstatat(dir_fd, cname.as_ptr(), st.as_mut_ptr(), flags) } == 0)
+        .then(|| unsafe { st.assume_init() })
+}
+
+/// Iterates an already-verified directory descriptor via `fdopendir` + `readdir` without
+/// re-resolving path strings (closing TOCTOU symlink windows and per-entry `ReadDir` allocs).
+pub(super) fn for_each_dir_entry_fd<R>(
+    dir_fd: libc::c_int,
+    mut on_entry: impl FnMut(&std::ffi::CStr, DirEntryKind) -> std::ops::ControlFlow<R>,
+) -> io::Result<Option<R>> {
+    struct DirGuard(*mut libc::DIR);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            unsafe { libc::closedir(self.0) };
+        }
+    }
+    let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    if dup_fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let dirp = unsafe { libc::fdopendir(dup_fd) };
+    if dirp.is_null() {
+        let err = io::Error::last_os_error();
+        unsafe { libc::close(dup_fd) };
+        return Err(err);
+    }
+    let _guard = DirGuard(dirp);
+    unsafe { libc::rewinddir(dirp) };
+    loop {
+        unsafe { *errno_ptr() = 0 };
+        let ent = unsafe { libc::readdir(dirp) };
+        if ent.is_null() {
+            let err = unsafe { *errno_ptr() };
+            return if err == 0 { Ok(None) } else { Err(io::Error::from_raw_os_error(err)) };
+        }
+        let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        if matches!(cname.to_bytes(), b"." | b"..") {
+            continue;
+        }
+        let kind = match unsafe { (*ent).d_type } {
+            libc::DT_REG => DirEntryKind::Regular,
+            libc::DT_DIR => DirEntryKind::Dir,
+            libc::DT_LNK => DirEntryKind::Symlink,
+            libc::DT_UNKNOWN => match fstatat_entry(dir_fd, cname, false) {
+                Some(st) => match st.st_mode & libc::S_IFMT {
+                    libc::S_IFREG => DirEntryKind::Regular,
+                    libc::S_IFDIR => DirEntryKind::Dir,
+                    libc::S_IFLNK => DirEntryKind::Symlink,
+                    _ => DirEntryKind::Other,
+                },
+                None => return Err(io::Error::last_os_error()),
+            },
+            _ => DirEntryKind::Other,
+        };
+        if let std::ops::ControlFlow::Break(val) = on_entry(cname, kind) {
+            return Ok(Some(val));
+        }
+    }
+}
+
+/// WHY: Fast-paths owner `0o500` bits when owned by our effective UID and falls back to
+/// `faccessat(AT_EACCESS)` for foreign-owned, group/other, or ACL-governed directories.
+#[inline]
+pub(super) fn dir_stat_is_rx(
+    root_fd: libc::c_int,
+    dir_cptr: *const libc::c_char,
+    st: &libc::stat,
+) -> bool {
+    (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
+        && ((st.st_uid == unsafe { libc::geteuid() } && (st.st_mode & 0o500) == 0o500)
+            || unsafe {
+                libc::faccessat(root_fd, dir_cptr, libc::R_OK | libc::X_OK, libc::AT_EACCESS)
+            } == 0)
+}
+
+#[inline]
+fn clear_fresh_rdonly_nonblock(fd: libc::c_int) {
+    // `fd` was just opened read-only with `O_NONBLOCK | O_CLOEXEC`; `F_SETFL`
+    // never alters `FD_CLOEXEC` or access mode, so a single syscall clears `O_NONBLOCK`.
+    unsafe {
+        let _ = libc::fcntl(fd, libc::F_SETFL, 0);
+    }
+}
+
+/// WHY: Opens with `O_NONBLOCK` so replaced FIFOs/devices never hang workers, verifies `is_file()`
+/// via `fstat` on the open descriptor, then clears `O_NONBLOCK` before regular reads.
+#[inline]
+pub(super) fn openat_regular_file(
+    dir_fd: libc::c_int,
+    name_cptr: *const libc::c_char,
+    follow_symlink: bool,
+) -> Result<Option<(File, fs::Metadata)>, io::Error> {
+    let base = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let flags = if follow_symlink { base } else { base | libc::O_NOFOLLOW };
+    let fd = unsafe { libc::openat(dir_fd, name_cptr, flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let Ok(meta) = file.metadata() else { return Ok(None) };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    clear_fresh_rdonly_nonblock(file.as_raw_fd());
+    Ok(Some((file, meta)))
+}
+
+#[inline]
+pub(super) fn openat_regular_rel_nosym(root_fd: libc::c_int, rel: &str) -> io::Result<(File, u64)> {
+    let fd = openat_no_symlinks_str(
+        root_fd,
+        rel,
+        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+    );
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let file = unsafe { File::from_raw_fd(fd) };
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::from_raw_os_error(libc::EISDIR));
+    }
+    clear_fresh_rdonly_nonblock(file.as_raw_fd());
+    Ok((file, meta.len()))
+}
+
+fn stat_err_probe_tuple(p: &Path) -> [i64; 6] {
+    match fs::symlink_metadata(p) {
+        Ok(m) => [1, i64::from(m.mode()), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec()],
+        Err(_) => [0; 6],
+    }
+}
+
+fn sync_walk_error_stamp_file(
+    dir: &Path,
+    canon_root: &Path,
+    had_errors: bool,
+    err_paths: &[PathBuf],
+) {
+    let stem = hash_root(canon_root);
+    let err_file = cache_artifact_path(dir, &stem, "err_dirs");
+    if !had_errors {
+        let _ = fs::remove_file(&err_file);
+        return;
+    }
+    use std::fmt::Write as _;
+    let mut body = String::new();
+    let mut seen = HashSet::new();
+    let fallback = [canon_root.to_path_buf()];
+    for p in if err_paths.is_empty() { &fallback[..] } else { err_paths } {
+        let Some(ps) = p.to_str() else { continue };
+        if ps.contains(['\n', '\r', '\t']) || !seen.insert(ps) {
+            continue;
+        }
+        let [ex, mode, cs, cns, ms, mns] = stat_err_probe_tuple(p);
+        let _ = writeln!(body, "{ex}:{mode}:{cs}:{cns}:{ms}:{mns}\t{ps}");
+        if seen.len() >= 64 {
+            break;
+        }
+    }
+    let tmp_err = tmp_artifact_path(dir, &stem, "err_dirs");
+    if let Ok(mut f) = open_private_rw_file(&tmp_err, true) {
+        if f.write_all(body.as_bytes()).is_ok() && f.flush().is_ok() {
+            let _ = fs::rename(&tmp_err, &err_file);
+            return;
+        }
+    }
+    let _ = fs::remove_file(&tmp_err);
+}
+
+pub(crate) fn should_retry_walk_error_index(canon_root: &Path, idx_file: &File) -> bool {
+    let age = idx_file
+        .metadata()
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok());
+    if age.is_some_and(|a| a < Duration::from_millis(250)) {
+        return false;
+    }
+    let err_file = cache_artifact_path(&cache_dir(), &hash_root(canon_root), "err_dirs");
+    if let Some((mut f, len)) =
+        open_verified_zidx_file(&err_file).filter(|&(_, l)| l > 0 && l <= 65_536)
+    {
+        let mut txt = String::with_capacity(len as usize);
+        if (&mut f).take(65_537).read_to_string(&mut txt).is_ok() {
+            let mut checked_any = false;
+            for (stamp_s, path_s) in txt.lines().filter_map(|l| l.split_once('\t')) {
+                let mut saved = [0i64; 6];
+                let mut parts = stamp_s.split(':');
+                if saved.iter_mut().all(|slot| {
+                    parts.next().and_then(|x| x.parse().ok()).map(|v| *slot = v).is_some()
+                }) && parts.next().is_none()
+                {
+                    checked_any = true;
+                    if stat_err_probe_tuple(Path::new(path_s)) != saved {
+                        return true;
+                    }
+                }
+            }
+            if checked_any {
+                return false;
+            }
+        }
+    }
+    age.is_none_or(|a| a >= Duration::from_secs(60))
+}
+
+/// Sequential 128 KiB `read_at` buffered reader over `.zidx` postings.
+pub(super) struct SeqPostingsReader<'a> {
+    file: &'a File,
+    base: u64,
+    buf_off: u64,
+    buf_len: usize,
+    buf: Vec<u8>,
+}
+
+impl<'a> SeqPostingsReader<'a> {
+    pub(super) fn new(file: &'a File, base: u64) -> Self {
+        Self { file, base, buf_off: 0, buf_len: 0, buf: vec![0u8; 128 << 10] }
+    }
+
+    pub(super) fn read_slice(&mut self, rel_off: u64, len: usize) -> io::Result<&[u8]> {
+        if len == 0 {
+            return Ok(&[]);
+        }
+        if rel_off >= self.buf_off {
+            let start = (rel_off - self.buf_off) as usize;
+            if start.checked_add(len).is_some_and(|end| end <= self.buf_len) {
+                return Ok(&self.buf[start..start + len]);
+            }
+        }
+        let cap = len.max(128 << 10);
+        if self.buf.len() < cap {
+            self.buf.resize(cap, 0);
+        }
+        let filled = read_at_full(self.file, &mut self.buf[..cap], self.base + rel_off)?;
+        if filled < len {
+            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated zidx postings"));
+        }
+        self.buf_off = rel_off;
+        self.buf_len = filled;
+        Ok(&self.buf[..len])
+    }
+}
+
+#[inline]
+pub(super) fn current_vfs_coarse_time() -> Option<(i64, i64)> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
+        if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, ts.as_mut_ptr()) } == 0 {
+            let ts = unsafe { ts.assume_init() };
+            return Some((i64::from(ts.tv_sec), i64::from(ts.tv_nsec)));
+        }
+    }
+    let dur = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some((dur.as_secs() as i64, dur.subsec_nanos() as i64))
+}
+
+pub(super) fn push_bounded_err_path(mu: &Mutex<Vec<PathBuf>>, p: &Path) {
+    let mut g = mu.lock().unwrap();
+    if g.len() < 64 && !g.iter().any(|x| x == p) {
+        g.push(p.to_path_buf());
+    }
+}
+
+pub(super) fn visit_ignore_err_paths(err: &ignore::Error, on_path: &mut impl FnMut(&Path)) {
+    match err {
+        ignore::Error::WithPath { path, .. } => on_path(path),
+        ignore::Error::Loop { child, .. } => on_path(child),
+        ignore::Error::WithLineNumber { err: inner, .. }
+        | ignore::Error::WithDepth { err: inner, .. } => visit_ignore_err_paths(inner, on_path),
+        ignore::Error::Partial(errs) => errs.iter().for_each(|e| visit_ignore_err_paths(e, on_path)),
+        _ => {}
+    }
+}
+
+pub(super) fn record_ignore_err_path(mu: &Mutex<Vec<PathBuf>>, err: &ignore::Error) {
+    visit_ignore_err_paths(err, &mut |path| {
+        push_bounded_err_path(mu, path);
+        if let Some(par) = path.parent() {
+            push_bounded_err_path(mu, par);
+        }
+    });
+}
+
+fn prune_superseded_and_orphaned_indexes(dir: &Path, canon_root: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let self_hash = hash_root(canon_root);
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.extension() != Some(OsStr::new("zidx")) {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+        if stem == self_hash.as_str() {
+            continue;
+        }
+        let Some(sum) = inspect_zidx_header(&p, false) else { continue };
+        let sp = Path::new(&sum.root);
+        let is_orphan =
+            (sum.root.starts_with("/tmp/") || sum.root.starts_with("/var/tmp/") || is_under_tmpdir(sp)) && !sp.exists();
+        let is_sub = sp != canon_root && sp.starts_with(canon_root) && !sp.join(".git").exists();
+        if is_orphan || is_sub {
+            for ext in ["zidx", "lock", "wfail", "err_dirs"] {
+                let _ = fs::remove_file(cache_artifact_path(dir, stem, ext));
+            }
+        }
+    }
+}
+
+pub(super) fn finalize_published_index(
+    tmp_path: &Path,
+    final_path: &Path,
+    dir: &Path,
+    canon_root: &Path,
+    saw_walk_errors: bool,
+    err_paths: &[PathBuf],
+) -> io::Result<()> {
+    fs::rename(tmp_path, final_path)?;
+    if let Ok(df) = File::open(dir) {
+        let _ = df.sync_all();
+    }
+    sync_walk_error_stamp_file(dir, canon_root, saw_walk_errors, err_paths);
+    let _ = fs::remove_file(cache_artifact_path(dir, &hash_root(canon_root), "wfail"));
+    prune_superseded_and_orphaned_indexes(dir, canon_root);
+    Ok(())
+}
+
+pub(super) fn append_aux_pools(
+    str_pool: &mut Vec<u8>,
+    ignore_files: &[(String, bool, StatStamp)],
+    skipped_dirs: &[String],
+    skipped_files: &[String],
+) -> (Vec<DiskIgnoreRec>, Vec<DiskStrSpan>, Vec<DiskStrSpan>) {
+    let push_spans = |pool: &mut Vec<u8>, items: &[String]| -> Vec<DiskStrSpan> {
+        items
+            .iter()
+            .map(|s| {
+                let (off, len) = push_cstr(pool, s);
+                DiskStrSpan { off, len }
+            })
+            .collect()
+    };
+    let disk_ig = ignore_files
+        .iter()
+        .map(|(rel, existed, st)| {
+            let (rel_off, rel_len) = push_cstr(str_pool, rel);
+            DiskIgnoreRec {
+                rel_off,
+                rel_len,
+                existed: u32::from(*existed),
+                _pad: 0,
+                mtime_sec: st.mtime_sec,
+                mtime_nsec: st.mtime_nsec,
+                ctime_sec: st.ctime_sec,
+                ctime_nsec: st.ctime_nsec,
+                size: st.size,
+                ino: st.ino,
+            }
+        })
+        .collect();
+    let disk_sd = push_spans(str_pool, skipped_dirs);
+    let disk_sf = push_spans(str_pool, skipped_files);
+    if str_pool.last() != Some(&0) {
+        str_pool.push(0);
+    }
+    (disk_ig, disk_sd, disk_sf)
+}
+
+struct MetaBlockWriter<'a> {
+    f: &'a mut File,
+    buf: Vec<u8>,
+    cur_off: usize,
+    block_idx: usize,
+    block_csums: Vec<u32>,
+}
+
+impl<'a> MetaBlockWriter<'a> {
+    fn new(f: &'a mut File, est_blocks: usize) -> Self {
+        Self {
+            f,
+            buf: Vec::with_capacity(META_CSUM_BLOCK_BYTES),
+            cur_off: 0,
+            block_idx: 0,
+            block_csums: Vec::with_capacity(est_blocks),
+        }
+    }
+
+    fn write_bytes(&mut self, mut src: &[u8]) -> io::Result<()> {
+        while !src.is_empty() {
+            let take = src.len().min(META_CSUM_BLOCK_BYTES - self.buf.len());
+            self.buf.extend_from_slice(&src[..take]);
+            self.cur_off += take;
+            src = &src[take..];
+            if self.buf.len() == META_CSUM_BLOCK_BYTES {
+                self.block_csums.push(compute_meta_block_csum32(self.block_idx, &self.buf));
+                self.f.write_all(&self.buf)?;
+                self.buf.clear();
+                self.block_idx += 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn pad8(&mut self) -> io::Result<()> {
+        let rem = self.cur_off & 7;
+        if rem != 0 {
+            self.write_bytes(&[0u8; 8][..8 - rem])?;
+        }
+        Ok(())
+    }
+
+    fn push_pod_slice<T: Copy>(&mut self, slice: &[T]) -> io::Result<u32> {
+        self.pad8()?;
+        let off = u32::try_from(self.cur_off)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zidx meta > 4 GiB"))?;
+        let byte_len = std::mem::size_of_val(slice);
+        if byte_len > 0 {
+            let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+            self.write_bytes(raw)?;
+        }
+        Ok(off)
+    }
+
+    fn finish_body(&mut self) -> io::Result<usize> {
+        self.pad8()?;
+        if !self.buf.is_empty() {
+            self.block_csums.push(compute_meta_block_csum32(self.block_idx, &self.buf));
+            self.f.write_all(&self.buf)?;
+            self.buf.clear();
+            self.block_idx += 1;
+        }
+        Ok(self.cur_off)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct BuildFlags {
+    pub follow_ready: bool,
+    pub saw_nested_git: bool,
+    pub saw_non_utf8: bool,
+    pub saw_walk_errors: bool,
+    pub no_multi_hardlink: bool,
+    pub ext_ignore_hash: u64,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct PostingsTable<'a> {
+    pub fbi: &'a [u32; 257],
+    pub entries: &'a [DiskTriEntry],
+    pub csums: &'a [u32],
+    pub bytes: u64,
+}
+
+pub(super) struct BuildMetaCtx<'a> {
+    pub canon_root: &'a Path,
+    pub tmp_path: &'a Path,
+    pub dirs: &'a [(String, StatStamp)],
+    pub disk_dirs: &'a mut [DiskDirRec],
+    pub disk_ig: &'a [DiskIgnoreRec],
+    pub disk_sd: &'a [DiskStrSpan],
+    pub disk_sf: &'a [DiskStrSpan],
+    pub str_pool: &'a mut Vec<u8>,
+    pub root_off: u32,
+    pub root_len: u32,
+    pub flags: BuildFlags,
+}
+
+impl BuildMetaCtx<'_> {
+    pub(super) fn open_postings_file(
+        &mut self,
+        disk_files: &[DiskFileRec],
+        chunk_to_file: &[u32],
+        max_tris: usize,
+    ) -> io::Result<(File, usize)> {
+        if self.str_pool.last() != Some(&0) {
+            self.str_pool.push(0);
+        }
+        let mut body_len = 0usize;
+        for slice_bytes in [
+            std::mem::size_of_val(self.disk_dirs),
+            std::mem::size_of_val(disk_files),
+            std::mem::size_of_val(self.disk_ig),
+            std::mem::size_of_val(self.disk_sd),
+            std::mem::size_of_val(self.disk_sf),
+            std::mem::size_of_val(chunk_to_file),
+            257 * 4,
+            max_tris * std::mem::size_of::<DiskTriEntry>(),
+            max_tris * 4,
+            self.str_pool.len(),
+        ] {
+            body_len = align8_len(body_len) + slice_bytes;
+        }
+        body_len = align8_len(body_len);
+        let reserved = align8_len(body_len + body_len.div_ceil(META_CSUM_BLOCK_BYTES) * 4);
+        let mut f = open_private_rw_file(self.tmp_path, true)?;
+        f.seek(SeekFrom::Start((std::mem::size_of::<DiskHeader>() + reserved) as u64))?;
+        Ok((f, reserved))
+    }
+
+    pub(super) fn write_index_with_postings(
+        &mut self,
+        disk_files: &[DiskFileRec],
+        chunk_to_file: &[u32],
+        max_tris: usize,
+        emit_fn: impl FnOnce(&mut PostingsWriter<'_>) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let (mut f, reserved_meta_len) =
+            self.open_postings_file(disk_files, chunk_to_file, max_tris)?;
+        let (fbi, entries, csums, bytes) = {
+            let mut pw = PostingsWriter::new(&mut f, chunk_to_file.len(), max_tris);
+            emit_fn(&mut pw)?;
+            pw.finish()?
+        };
+        self.commit_index(
+            f,
+            reserved_meta_len,
+            disk_files,
+            chunk_to_file,
+            PostingsTable { fbi: &fbi, entries: &entries, csums: &csums, bytes },
+        )
+    }
+
+    pub(super) fn commit_index(
+        &mut self,
+        mut f: File,
+        reserved_meta_len: usize,
+        disk_files: &[DiskFileRec],
+        chunk_to_file: &[u32],
+        post: PostingsTable<'_>,
+    ) -> anyhow::Result<()> {
+        for (di, (drel, walk_stamp)) in self.dirs.iter().enumerate() {
+            let Some(slot) = self.disk_dirs.get_mut(di) else { continue };
+            let abs_dir = join_rel(self.canon_root, drel);
+            let cur_meta = if slot.is_follow_only() {
+                fs::metadata(&abs_dir)
+            } else {
+                fs::symlink_metadata(&abs_dir)
+            };
+            if walk_stamp.ino == 0
+                || slot.ino == 0
+                || !cur_meta.is_ok_and(|m| StatStamp::from_meta(&m) == *walk_stamp)
+            {
+                slot.mtime_sec = 0;
+                slot.mtime_nsec = 0;
+                slot.ctime_sec = 0;
+                slot.ctime_nsec = 0;
+                slot.ino = 0;
+            }
+        }
+
+        anyhow::ensure!(post.entries.len() == post.csums.len(), "tri_entries / tri_csums mismatch");
+        f.seek(SeekFrom::Start(std::mem::size_of::<DiskHeader>() as u64))?;
+        let mut mw = MetaBlockWriter::new(&mut f, reserved_meta_len.div_ceil(META_CSUM_BLOCK_BYTES) + 1);
+        let dirs_off = mw.push_pod_slice(self.disk_dirs)?;
+        let files_off = mw.push_pod_slice(disk_files)?;
+        let ig_off = mw.push_pod_slice(self.disk_ig)?;
+        let sd_off = mw.push_pod_slice(self.disk_sd)?;
+        let sf_off = mw.push_pod_slice(self.disk_sf)?;
+        let chunks_off = mw.push_pod_slice(chunk_to_file)?;
+        let fbi_off = mw.push_pod_slice(post.fbi)?;
+        let tris_off = mw.push_pod_slice(post.entries)?;
+        let tri_csums_off = mw.push_pod_slice(post.csums)?;
+        let str_pool_off = mw.push_pod_slice(self.str_pool)?;
+        let body_len = mw.finish_body()?;
+        let block_csums = mw.block_csums;
+
+        let block_csums_bytes = unsafe {
+            std::slice::from_raw_parts(
+                block_csums.as_ptr().cast::<u8>(),
+                std::mem::size_of_val(block_csums.as_slice()),
+            )
+        };
+        if !block_csums_bytes.is_empty() {
+            f.write_all(block_csums_bytes)?;
+        }
+        let written_meta = body_len + block_csums_bytes.len();
+        anyhow::ensure!(align8_len(written_meta) <= reserved_meta_len, "zidx meta overflow");
+        let mut pad_rem = reserved_meta_len - written_meta;
+        let zeros = [0u8; 4096];
+        while pad_rem > 0 {
+            let step = pad_rem.min(zeros.len());
+            f.write_all(&zeros[..step])?;
+            pad_rem -= step;
+        }
+
+        let no_always_scan = disk_files.iter().all(|fl| (fl.flags & FILE_FLAG_ALWAYS_SCAN) == 0);
+        let identity_chunks = no_always_scan
+            && chunk_to_file.len() == disk_files.len()
+            && chunk_to_file
+                .iter()
+                .enumerate()
+                .all(|(i, &v)| v == zidx_codec::pack_chunk_span(i as u32, 1));
+        let fl = self.flags;
+        let mut hdr = DiskHeader {
+            magic: *MAGIC,
+            meta_len: reserved_meta_len as u64,
+            postings_len: post.bytes,
+            root_off: self.root_off,
+            root_len: self.root_len,
+            dirs_off,
+            num_dirs: self.disk_dirs.len() as u32,
+            files_off,
+            num_files: disk_files.len() as u32,
+            ig_off,
+            num_ig: self.disk_ig.len() as u32,
+            sd_off,
+            num_sd: self.disk_sd.len() as u32,
+            sf_off,
+            num_sf: self.disk_sf.len() as u32,
+            chunks_off,
+            num_chunks: chunk_to_file.len() as u32,
+            fbi_off,
+            tris_off,
+            tri_csums_off,
+            num_tris: post.entries.len() as u32,
+            str_pool_off,
+            str_pool_len: self.str_pool.len() as u32,
+            meta_block_csums_off: body_len as u32,
+            num_meta_blocks: block_csums.len() as u32,
+            flags: REQUIRED_V8_FLAGS
+                | if fl.follow_ready { HDR_FLAG_FOLLOW_READY } else { 0 }
+                | if fl.saw_nested_git { HDR_FLAG_HAS_NESTED_GIT } else { 0 }
+                | if fl.saw_non_utf8 { HDR_FLAG_HAS_NON_UTF8 } else { 0 }
+                | if fl.saw_walk_errors { HDR_FLAG_HAD_WALK_ERRORS } else { 0 }
+                | if no_always_scan { HDR_FLAG_NO_ALWAYS_SCAN } else { 0 }
+                | if fl.no_multi_hardlink { HDR_FLAG_NO_MULTI_HARDLINK } else { 0 }
+                | if identity_chunks { HDR_FLAG_IDENTITY_CHUNKS } else { 0 },
+            _pad: 0,
+            ext_ignore_hash: fl.ext_ignore_hash,
+            header_checksum: 0,
+        };
+        let hdr_prefix = unsafe {
+            std::slice::from_raw_parts(
+                (&hdr as *const DiskHeader).cast::<u8>(),
+                HEADER_HASHED_PREFIX_BYTES,
+            )
+        };
+        hdr.header_checksum = compute_header_and_core_checksum(hdr_prefix, block_csums_bytes);
+        let hdr_bytes = unsafe {
+            std::slice::from_raw_parts(
+                (&hdr as *const DiskHeader).cast::<u8>(),
+                std::mem::size_of::<DiskHeader>(),
+            )
+        };
+        f.seek(SeekFrom::Start(0))?;
+        f.write_all(hdr_bytes)?;
+        f.flush()?;
+        f.sync_data()?;
+        Ok(())
+    }
+}
+
+/// Copies raw postings in 128 KiB buffers when `chunk_remap` is identity and `delta_inverted`
+/// is empty, verifying per-posting checksums without decoding or re-encoding trigrams.
+pub(super) fn write_identity_incremental(
+    ctx: &mut BuildMetaCtx<'_>,
+    old_idx: &LoadedIndex,
+    disk_files: &[DiskFileRec],
+    chunk_to_file: &[u32],
+) -> anyhow::Result<()> {
+    let old_tris = old_idx
+        .try_tri_entries()
+        .ok_or_else(|| anyhow::anyhow!("corrupt old tri_entries"))?;
+    let old_tri_csums = old_idx
+        .try_tri_csums()
+        .ok_or_else(|| anyhow::anyhow!("corrupt old tri_csums"))?;
+    anyhow::ensure!(old_tris.len() == old_tri_csums.len(), "old tri_entries / tri_csums mismatch");
+    let (mut f, reserved_meta_len) =
+        ctx.open_postings_file(disk_files, chunk_to_file, old_tris.len())?;
+
+    {
+        let mut reader = SeqPostingsReader::new(&old_idx.idx_file, old_idx.postings_base);
+        let mut post_wtr = BufWriter::with_capacity(128 << 10, &mut f);
+        let mut written = 0u64;
+        for (ei, e) in old_tris.iter().enumerate() {
+            let byte_len = (e.post_len & !POST_FLAG_BITMAP) as usize;
+            anyhow::ensure!(e.post_offset as u64 == written, "non-contiguous old posting offset");
+            let raw = reader.read_slice(e.post_offset as u64, byte_len)?;
+            anyhow::ensure!(
+                old_tri_csums[ei] == compute_posting_csum32(e.tri, raw),
+                "old posting checksum mismatch"
+            );
+            if byte_len > 0 {
+                post_wtr.write_all(raw)?;
+                written += byte_len as u64;
+            }
+        }
+        anyhow::ensure!(written == old_idx.hdr.postings_len, "old postings length mismatch");
+        post_wtr.flush()?;
+    }
+
+    let fbi_copy: [u32; 257] = old_idx
+        .first_byte_index()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("old first_byte_index len != 257"))?;
+    ctx.commit_index(
+        f,
+        reserved_meta_len,
+        disk_files,
+        chunk_to_file,
+        PostingsTable {
+            fbi: &fbi_copy,
+            entries: old_tris,
+            csums: old_tri_csums,
+            bytes: old_idx.hdr.postings_len,
+        },
+    )
+}
+
+pub(super) struct PostingsWriter<'a> {
+    wtr: BufWriter<&'a mut File>,
+    pub total_chunks: usize,
+    pub exact_bitmap_words: usize,
+    pub exact_bitmap_bytes: usize,
+    first_byte_index: [u32; 257],
+    tri_entries: Vec<DiskTriEntry>,
+    tri_csums: Vec<u32>,
+    post_bytes_written: u64,
+    cur_b0: usize,
+}
+
+impl<'a> PostingsWriter<'a> {
+    pub(super) fn new(f: &'a mut File, total_chunks: usize, cap: usize) -> Self {
+        let exact_bitmap_words = total_chunks.div_ceil(64);
+        Self {
+            wtr: BufWriter::with_capacity(128 << 10, f),
+            total_chunks,
+            exact_bitmap_words,
+            exact_bitmap_bytes: exact_bitmap_words * 8,
+            first_byte_index: [0u32; 257],
+            tri_entries: Vec::with_capacity(cap),
+            tri_csums: Vec::with_capacity(cap),
+            post_bytes_written: 0,
+            cur_b0: 0,
+        }
+    }
+
+    #[inline]
+    fn emit_raw(&mut self, tri: u32, doc_freq: u32, flag: u32, payload: &[u8]) -> anyhow::Result<()> {
+        let entry_idx = self.tri_entries.len() as u32;
+        let b0 = ((tri >> 16) & 0xff) as usize;
+        while self.cur_b0 <= b0 {
+            self.first_byte_index[self.cur_b0] = entry_idx;
+            self.cur_b0 += 1;
+        }
+        let post_offset = u32::try_from(self.post_bytes_written)
+            .map_err(|_| anyhow::anyhow!("postings exceed 4 GiB"))?;
+        let csum = compute_posting_csum32(tri, payload);
+        if !payload.is_empty() {
+            self.wtr.write_all(payload)?;
+            self.post_bytes_written += payload.len() as u64;
+        }
+        self.tri_entries.push(DiskTriEntry {
+            tri,
+            post_offset,
+            post_len: (payload.len() as u32) | flag,
+            doc_freq,
+        });
+        self.tri_csums.push(csum);
+        Ok(())
+    }
+
+    #[inline]
+    pub(super) fn try_emit_stop_or_all(&mut self, tri: u32, doc_freq: u32) -> anyhow::Result<bool> {
+        if self.total_chunks > 0
+            && ((doc_freq as usize) == self.total_chunks
+                || zidx_codec::is_stop_trigram(doc_freq as usize, self.total_chunks))
+        {
+            self.emit_raw(tri, self.total_chunks as u32, 0, &[])?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    #[inline]
+    pub(super) fn emit_bitmap(&mut self, tri: u32, doc_freq: u32, bits: &[u64]) -> anyhow::Result<()> {
+        assert_eq!(bits.len(), self.exact_bitmap_words);
+        let raw = unsafe { std::slice::from_raw_parts(bits.as_ptr().cast::<u8>(), self.exact_bitmap_bytes) };
+        self.emit_raw(tri, doc_freq, POST_FLAG_BITMAP, raw)
+    }
+
+    #[inline]
+    pub(super) fn emit_stream(&mut self, tri: u32, doc_freq: u32, bytes: &[u8]) -> anyhow::Result<()> {
+        self.emit_raw(tri, doc_freq, 0, bytes)
+    }
+
+    pub(super) fn emit_finished_stream(
+        &mut self,
+        tri: u32,
+        doc_freq: u32,
+        stream_bytes: &[u8],
+        scratch_bits: &mut Vec<u64>,
+    ) -> anyhow::Result<()> {
+        if doc_freq == 0 || self.try_emit_stop_or_all(tri, doc_freq)? {
+            return Ok(());
+        }
+        if self.exact_bitmap_bytes > 0 && stream_bytes.len() > self.exact_bitmap_bytes {
+            scratch_bits.clear();
+            scratch_bits.resize(self.exact_bitmap_words, 0);
+            if zidx_codec::decode_nibrle_to_bits(
+                stream_bytes,
+                doc_freq as usize,
+                self.total_chunks,
+                scratch_bits,
+            ) {
+                return self.emit_bitmap(tri, doc_freq, scratch_bits);
+            }
+        }
+        self.emit_stream(tri, doc_freq, stream_bytes)
+    }
+
+    pub(super) fn emit_bits_auto(
+        &mut self,
+        tri: u32,
+        bits: &[u64],
+        enc: &mut zidx_codec::PostingStreamEncoder,
+        enc_buf: &mut Vec<u8>,
+    ) -> anyhow::Result<()> {
+        let doc_freq: u32 = bits.iter().map(|w| w.count_ones()).sum();
+        if doc_freq == 0 || self.try_emit_stop_or_all(tri, doc_freq)? {
+            return Ok(());
+        }
+        enc_buf.clear();
+        enc.reset();
+        for (w_idx, &word) in bits.iter().enumerate() {
+            let (mut m, c_base) = (word, (w_idx * 64) as u32);
+            while m != 0 {
+                enc.push(c_base + m.trailing_zeros(), enc_buf);
+                m &= m - 1;
+            }
+        }
+        enc.finish(enc_buf);
+        if self.exact_bitmap_bytes > 0 && enc_buf.len() > self.exact_bitmap_bytes {
+            return self.emit_bitmap(tri, doc_freq, bits);
+        }
+        self.emit_stream(tri, doc_freq, enc_buf)
+    }
+
+    fn finish(mut self) -> io::Result<([u32; 257], Vec<DiskTriEntry>, Vec<u32>, u64)> {
+        while self.cur_b0 <= 256 {
+            self.first_byte_index[self.cur_b0] = self.tri_entries.len() as u32;
+            self.cur_b0 += 1;
+        }
+        self.wtr.flush()?;
+        Ok((self.first_byte_index, self.tri_entries, self.tri_csums, self.post_bytes_written))
+    }
+}

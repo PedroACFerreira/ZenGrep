@@ -1,3 +1,5 @@
+#![cfg_attr(not(unix), allow(unused_imports))]
+
 /*!
 Defines ripgrep's command line interface.
 
@@ -35,10 +37,20 @@ pub(crate) use crate::flags::{
             generate_short as generate_version_short,
         },
     },
-    hiargs::HiArgs,
-    lowargs::{GenerateMode, Mode, SearchMode, SpecialMode},
-    parse::{ParseResult, parse},
+    hiargs::{
+        HiArgs, IndexTarget, cmp_optional_time, cmp_ts_only,
+        extract_sort_timestamp,
+    },
+    lowargs::{
+        GenerateMode, IndexMode, InputSource, Mode, PatternSource, SearchMode,
+        SortModeKind, SpecialMode,
+    },
+    parse::{ParseResult, parse, parse_low_raw},
 };
+#[cfg(unix)]
+pub(crate) use crate::flags::hiargs::{PosDirSpec, expand_clean_rel_dir_prefixes};
+#[cfg(target_os = "linux")]
+pub(crate) use crate::flags::hiargs::WatcherFilterSpec;
 
 mod complete;
 mod config;
@@ -47,6 +59,7 @@ mod doc;
 mod hiargs;
 mod lowargs;
 mod parse;
+mod zrg_flags;
 
 /// A trait that encapsulates the definition of an optional flag for ripgrep.
 ///

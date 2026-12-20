@@ -2,11 +2,11 @@
 Provides completions for ripgrep's CLI for the bash shell.
 */
 
-use crate::flags::defs::FLAGS;
+use crate::flags::zrg_flags::all_flags;
 
 const TEMPLATE_FULL: &'static str = "
-_rg() {
-  local i cur prev opts cmds
+_zrg() {
+  local i cur prev opts cmd
   COMPREPLY=()
   cur=\"${COMP_WORDS[COMP_CWORD]}\"
   prev=\"${COMP_WORDS[COMP_CWORD-1]}\"
@@ -15,8 +15,8 @@ _rg() {
 
   for i in ${COMP_WORDS[@]}; do
     case \"${i}\" in
-      rg)
-        cmd=\"rg\"
+      zrg|*/zrg|rg|*/rg)
+        cmd=\"zrg\"
         ;;
       *)
         ;;
@@ -24,7 +24,7 @@ _rg() {
   done
 
   case \"${cmd}\" in
-    rg)
+    zrg)
       opts=\"!OPTS!\"
       if [[ ${cur} == -* || ${COMP_CWORD} -eq 1 ]] ; then
         COMPREPLY=($(compgen -W \"${opts}\" -- \"${cur}\"))
@@ -39,7 +39,10 @@ _rg() {
   esac
 }
 
-complete -F _rg -o bashdefault -o default rg
+complete -F _zrg -o bashdefault -o default zrg
+if [[ \"${BASH_SOURCE[0]##*/}\" == \"rg\" ]]; then
+  complete -F _zrg -o bashdefault -o default rg
+fi
 ";
 
 const TEMPLATE_CASE: &'static str = "
@@ -62,7 +65,7 @@ const TEMPLATE_CASE_CHOICES: &'static str = "
 /// using Clap 2.x. Improvements on this are welcome.
 pub(crate) fn generate() -> String {
     let mut opts = String::new();
-    for flag in FLAGS.iter() {
+    for flag in all_flags() {
         opts.push_str("--");
         opts.push_str(flag.name_long());
         opts.push(' ');
@@ -76,11 +79,16 @@ pub(crate) fn generate() -> String {
             opts.push_str(name);
             opts.push(' ');
         }
+        for &alias in flag.aliases() {
+            opts.push_str("--");
+            opts.push_str(alias);
+            opts.push(' ');
+        }
     }
     opts.push_str("<PATTERN> <PATH>...");
 
     let mut cases = String::new();
-    for flag in FLAGS.iter() {
+    for flag in all_flags() {
         let template = if !flag.doc_choices().is_empty() {
             let choices = flag.doc_choices().join(" ");
             TEMPLATE_CASE_CHOICES.trim_end().replace("!CHOICES!", &choices)
@@ -95,6 +103,10 @@ pub(crate) fn generate() -> String {
         }
         if let Some(negated) = flag.name_negated() {
             let name = format!("--{negated}");
+            cases.push_str(&template.replace("!FLAG!", &name));
+        }
+        for &alias in flag.aliases() {
+            let name = format!("--{alias}");
             cases.push_str(&template.replace("!FLAG!", &name));
         }
     }

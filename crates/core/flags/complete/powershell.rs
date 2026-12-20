@@ -2,13 +2,13 @@
 Provides completions for ripgrep's CLI for PowerShell.
 */
 
-use crate::flags::defs::FLAGS;
+use crate::flags::zrg_flags::all_flags;
 
 const TEMPLATE: &'static str = "
 using namespace System.Management.Automation
 using namespace System.Management.Automation.Language
 
-Register-ArgumentCompleter -Native -CommandName 'rg' -ScriptBlock {
+Register-ArgumentCompleter -Native -CommandName 'zrg' -ScriptBlock {
   param($wordToComplete, $commandAst, $cursorPosition)
   $commandElements = $commandAst.CommandElements
   $command = @(
@@ -42,7 +42,7 @@ const TEMPLATE_FLAG: &'static str = "[CompletionResult]::new('!DASH_NAME!', '!NA
 /// using Clap 2.x. Improvements on this are welcome.
 pub(crate) fn generate() -> String {
     let mut flags = String::new();
-    for (i, flag) in FLAGS.iter().enumerate() {
+    for (i, flag) in all_flags().enumerate() {
         let doc = flag.doc_short().replace("'", "''");
 
         let dash_name = format!("--{}", flag.name_long());
@@ -77,6 +77,17 @@ pub(crate) fn generate() -> String {
                 &TEMPLATE_FLAG
                     .replace("!DASH_NAME!", &dash_name)
                     .replace("!NAME!", &negated)
+                    .replace("!DOC!", &doc),
+            );
+        }
+
+        for &alias in flag.aliases() {
+            let dash_name = format!("--{alias}");
+            flags.push_str("\n      ");
+            flags.push_str(
+                &TEMPLATE_FLAG
+                    .replace("!DASH_NAME!", &dash_name)
+                    .replace("!NAME!", alias)
                     .replace("!DOC!", &doc),
             );
         }

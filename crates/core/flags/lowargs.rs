@@ -53,6 +53,7 @@ pub(crate) struct LowArgs {
     pub(crate) engine: EngineChoice,
     pub(crate) field_context_separator: FieldContextSeparator,
     pub(crate) field_match_separator: FieldMatchSeparator,
+    pub(crate) fix: bool,
     pub(crate) fixed_strings: bool,
     pub(crate) follow: bool,
     pub(crate) glob_case_insensitive: bool,
@@ -65,6 +66,7 @@ pub(crate) struct LowArgs {
     pub(crate) ignore_file: Vec<PathBuf>,
     pub(crate) ignore_file_case_insensitive: bool,
     pub(crate) include_zero: bool,
+    pub(crate) index: IndexMode,
     pub(crate) invert_match: bool,
     pub(crate) line_number: Option<bool>,
     pub(crate) logging: Option<LoggingMode>,
@@ -107,6 +109,7 @@ pub(crate) struct LowArgs {
     pub(crate) type_changes: Vec<TypeChange>,
     pub(crate) unrestricted: usize,
     pub(crate) vimgrep: bool,
+    pub(crate) watch: Option<bool>,
     pub(crate) with_filename: Option<bool>,
 }
 
@@ -136,6 +139,43 @@ pub(crate) enum SpecialMode {
     /// Show PCRE2's version information, or an error if this version of
     /// ripgrep wasn't compiled with PCRE2 support.
     VersionPCRE2,
+    /// Clear ZenGrep's persistent cache directory (`~/.cache/zrg`).
+    ZrgClearCache,
+    /// Run ZenGrep's hardware, PATH, shim, safety, and cache diagnostic report.
+    ZrgDoctor,
+    /// Render ZenGrep's local search latency & RAM savings scorecard.
+    ZrgGain,
+    /// Render ZenGrep's local search latency & RAM savings scorecard as JSON.
+    ZrgGainJson,
+    /// Audit whether coding agents bypass PATH with private/builtin `rg` copies.
+    ZrgAuditAgents,
+    /// Benchmark `zrg` vs stock `ripgrep` on a local repository (`zrg --bench [DIR]`).
+    ZrgBench,
+    /// Toggle or inspect opt-in local timing (`zrg --telemetry on|off|status`).
+    ZrgTelemetry(TelemetryToggle),
+    /// Verify output + exit-code parity vs stock `ripgrep` (`zrg --verify`).
+    ZrgVerify,
+}
+
+/// Action for `zrg --telemetry <on|off|status|scrub>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TelemetryToggle {
+    On,
+    Off,
+    Status,
+    Scrub,
+}
+
+/// Controls ZenGrep's automatic self-verifying trigram index cache.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum IndexMode {
+    /// Automatically maintain and query `~/.cache/zrg` on large eligible repos.
+    #[default]
+    Auto,
+    /// Force synchronous creation/use of `~/.cache/zrg` even on small repos.
+    Force,
+    /// Bypass the trigram index completely (`--no-index`).
+    Disabled,
 }
 
 /// The overall mode that ripgrep should operate in.
@@ -162,6 +202,10 @@ pub(crate) enum Mode {
     Types,
     /// Generate various things like the man page and completion files.
     Generate(GenerateMode),
+    /// Show ZenGrep (`zrg`) index cache status.
+    ZrgStatus,
+    /// Synchronously build or refresh ZenGrep (`zrg`) `.zidx` catalogs for target directories.
+    ZrgWarm,
 }
 
 impl Default for Mode {
@@ -722,7 +766,7 @@ pub(crate) struct SortMode {
 }
 
 /// The criteria to use for sorting.
-#[derive(Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum SortModeKind {
     /// Sort by path.
     Path,

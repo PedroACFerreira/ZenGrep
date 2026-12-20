@@ -1,10 +1,10 @@
-#compdef rg
+#compdef zrg rg
 
 ##
-# zsh completion function for ripgrep
+# zsh completion function for ZenGrep (zrg)
 #
 # Run ci/test-complete after building to ensure that the options supported by
-# this function stay in synch with the `rg` binary.
+# this function stay in synch with the `zrg` binary.
 #
 # For convenience, a completion reference guide is included at the bottom of
 # this file.
@@ -12,7 +12,7 @@
 # Originally based on code from the zsh-users project — see copyright notice
 # below.
 
-_rg() {
+_zrg() {
   local no='!'
   local -a args
 
@@ -86,7 +86,7 @@ _rg() {
     $no"--no-include-zero[don't include files with zero matches in summary]"
 
     + '(encoding)'
-    {-E+,--encoding=}'[specify text encoding of files to search]: :_rg_encodings'
+    {-E+,--encoding=}'[specify text encoding of files to search]: :_zrg_encodings'
     $no'--no-encoding[use default text encoding]'
 
     + '(engine)'
@@ -293,12 +293,12 @@ _rg() {
     $no"--no-trim[don't trim ASCII whitespace prefix from each line]"
 
     + type
-    '*'{-t+,--type=}'[only search files matching specified type]: :_rg_types'
-    '*--type-add=[add new glob for specified file type]: :_rg_type_specs'
-    '*--type-clear=[clear globs previously defined for specified file type]: :_rg_types'
+    '*'{-t+,--type=}'[only search files matching specified type]: :_zrg_types'
+    '*--type-add=[add new glob for specified file type]: :_zrg_type_specs'
+    '*--type-clear=[clear globs previously defined for specified file type]: :_zrg_types'
     # This should actually be exclusive with everything but other type options
     '(: *)--type-list[show all supported file types and their associated globs]'
-    '*'{-T+,--type-not=}"[don't search files matching specified file type]: :_rg_types"
+    '*'{-T+,--type-not=}"[don't search files matching specified file type]: :_zrg_types"
 
     + '(word-line)'
     {-w,--word-regexp}'[only show matches surrounded by word boundaries]'
@@ -319,7 +319,7 @@ _rg() {
       always\:"always use colors"
       ansi\:"always use ANSI colors (even on Windows)"
     ))'
-    '*--colors=[specify color and style settings]: :_rg_color_specs'
+    '*--colors=[specify color and style settings]: :_zrg_color_specs'
     '--debug[show debug messages]'
     '--field-context-separator=[set string to delimit fields in context lines]:separator'
     '--field-match-separator=[set string to delimit fields in matching lines]:separator'
@@ -328,10 +328,12 @@ _rg() {
       complete-bash\:"shell completions for bash"
       complete-zsh\:"shell completions for zsh"
       complete-fish\:"shell completions for fish"
+      complete-nushell\:"shell completions for nushell"
       complete-powershell\:"shell completions for PowerShell"
+      complete-pwsh\:"alias for complete-powershell"
     ))'
     '--hostname-bin=[specify executable for getting system hostname]:hostname executable:_command_names -e'
-    '--hyperlink-format=[specify pattern for hyperlinks]: :_rg_hyperlink_formats'
+    '--hyperlink-format=[specify pattern for hyperlinks]: :_zrg_hyperlink_formats'
     '--trace[show more verbose debug messages]'
     '--dfa-size-limit=[specify upper size limit of generated DFA]: :\
       _numbers -ubytes "max DFA size" K M G
@@ -361,6 +363,35 @@ _rg() {
     '*'{-u,--unrestricted}'[reduce level of "smart" searching]'
     '--stop-on-nonmatch[stop on first non-matching line after a matching one]'
 
+    + '(zrg-index)'
+    '--index[force creation and use of ZenGrep trigram index cache]'
+    $no"--no-index[bypass ZenGrep trigram index cache]"
+    '--zrg-index[alias for --index]'
+    + '(zrg-watch)'
+    '--watch[enable ZenGrep ephemeral OS file-change watcher]'
+    $no"--no-watch[disable ZenGrep ephemeral OS file-change watcher]"
+    '--zrg-watch[alias for --watch]'
+    '(: *)--zrg-status[print persistent trigram index cache status]'
+    '(: *)--zrg-warm[pre-warm or refresh .zidx catalog for target folders]'
+    '(: *)--warm-index[alias for --zrg-warm]'
+    '(: *)--zrg-clear-cache[clear cached .zidx trigram indexes]'
+    '(: *)--zrg-doctor[run ZenGrep hardware, SIMD, shim, and cache diagnostics]'
+    '(: *)--doctor[alias for --zrg-doctor]'
+    '(: *)--zrg-gain[show local search latency and memory savings scorecard]'
+    '(: *)--gain[alias for --zrg-gain]'
+    '(: *)--zrg-gain-json[emit local search savings scorecard as JSON]'
+    '(: *)--gain-json[alias for --zrg-gain-json]'
+    '--zrg-audit-agents[audit coding-agent rg routing]'
+    '--audit-agents[alias for --zrg-audit-agents]'
+    '--fix[with --audit-agents, back up unwired agent rg binaries and route to zrg]'
+    '--zrg-fix[alias for --fix]'
+    '(: *)--zrg-bench[benchmark zrg vs stock ripgrep on a local repo]'
+    '(: *)--bench[alias for --zrg-bench]'
+    '(: *)--zrg-telemetry=[toggle or inspect opt-in local timing]:mode:(on off status scrub)'
+    '(: *)--telemetry=[alias for --zrg-telemetry]:mode:(on off status scrub)'
+    '(: *)--zrg-verify[verify output parity vs stock ripgrep]'
+    '(: *)--verify[alias for --zrg-verify]'
+
     + operand
     '(--files --type-list file regexp)1: :_guard "^-*" "search pattern"'
     '(--type-list)*:file or directory to search:_files'
@@ -377,8 +408,8 @@ _rg() {
 }
 
 # Complete colour specs
-(( $+functions[_rg_color_specs] )) ||
-_rg_color_specs() {
+(( $+functions[_zrg_color_specs] )) ||
+_zrg_color_specs() {
   local tag=color-specs
 
   if compset -P '[^:]##:(bg|fg):'; then
@@ -413,13 +444,13 @@ _rg_color_specs() {
 }
 
 # Complete type specs
-(( $+functions[_rg_type_specs] )) ||
-_rg_type_specs() {
+(( $+functions[_zrg_type_specs] )) ||
+_zrg_type_specs() {
   local ret=1
   local -a expl
 
   if compset -P '[^:]##:include:'; then
-    _sequence -s , _rg_types && ret=0
+    _sequence -s , _zrg_types && ret=0
 
   elif compset -P '[^:]##:'; then
     _describe -t type-specs-include 'include directive' '(
@@ -429,15 +460,15 @@ _rg_type_specs() {
 
   else
     _wanted type-specs-name expl 'file type (or new name)' \
-      _rg_types -r: -S: && ret=0
+      _zrg_types -r: -S: && ret=0
   fi
 
   return ret
 }
 
 # Complete encodings
-(( $+functions[_rg_encodings] )) ||
-_rg_encodings() {
+(( $+functions[_zrg_encodings] )) ||
+_zrg_encodings() {
   local -aU encodings=(
 !ENCODINGS!
   )
@@ -446,8 +477,8 @@ _rg_encodings() {
 }
 
 # Complete file types
-(( $+functions[_rg_types] )) ||
-_rg_types() {
+(( $+functions[_zrg_types] )) ||
+_zrg_types() {
   local -aU types=(
     # this assumes none of the patterns contain colons
     ${(@)${(f)"$( _call_program types $words[1] --type-list )"}//:[[:space:]]##/:}
@@ -460,16 +491,16 @@ _rg_types() {
 }
 
 # Complete hyperlink format-string aliases
-(( $+functions[_rg_hyperlink_format_aliases] )) ||
-_rg_hyperlink_format_aliases() {
+(( $+functions[_zrg_hyperlink_format_aliases] )) ||
+_zrg_hyperlink_format_aliases() {
   _describe -t format-aliases 'hyperlink format alias' '(
 !HYPERLINK_ALIASES!
   )' "$@"
 }
 
 # Complete custom hyperlink format strings
-(( $+functions[_rg_hyperlink_format_strings] )) ||
-_rg_hyperlink_format_strings() {
+(( $+functions[_zrg_hyperlink_format_strings] )) ||
+_zrg_hyperlink_format_strings() {
   local bs
   local -a pfx sfx rmv
 
@@ -495,21 +526,21 @@ _rg_hyperlink_format_strings() {
 }
 
 # Complete hyperlink formats
-(( $+functions[_rg_hyperlink_formats] )) ||
-_rg_hyperlink_formats() {
+(( $+functions[_zrg_hyperlink_formats] )) ||
+_zrg_hyperlink_formats() {
   _alternative \
-    'format-string-aliases: :_rg_hyperlink_format_aliases' \
-    'format-strings: :_rg_hyperlink_format_strings'
+    'format-string-aliases: :_zrg_hyperlink_format_aliases' \
+    'format-strings: :_zrg_hyperlink_format_strings'
 }
 
 # Don't run the completion function when being sourced by itself.
 #
 # See https://github.com/BurntSushi/ripgrep/issues/2956
 # See https://github.com/BurntSushi/ripgrep/pull/2957
-if [[ $funcstack[1] == _rg ]] || (( ! $+functions[compdef] )); then
-  _rg "$@"
+if [[ $funcstack[1] == (_zrg|_rg) ]] || (( ! $+functions[compdef] )); then
+  _zrg "$@"
 else
-  compdef _rg rg
+  compdef _zrg zrg rg
 fi
 
 ################################################################################

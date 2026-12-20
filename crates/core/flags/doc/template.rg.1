@@ -1,8 +1,8 @@
-.TH RG 1 2026-11-22 "!!VERSION!!" "User Commands"
+.TH ZRG 1 2026-12-21 "!!VERSION!!" "User Commands"
 .
 .
 .SH NAME
-rg \- recursively search the current directory for lines matching a pattern
+zrg \- SIMD-accelerated, trigram-indexed recursive pattern search (drop-in ripgrep evolution)
 .
 .
 .SH SYNOPSIS
@@ -10,68 +10,74 @@ rg \- recursively search the current directory for lines matching a pattern
 .\" looks like they aren't portable. Specifically, they don't appear to be in
 .\" BSD's mdoc used on macOS.
 .sp
-\fBrg\fP [\fIOPTIONS\fP] \fIPATTERN\fP [\fIPATH\fP...]
+\fBzrg\fP [\fIOPTIONS\fP] \fIPATTERN\fP [\fIPATH\fP...]
 .sp
-\fBrg\fP [\fIOPTIONS\fP] \fB\-e\fP \fIPATTERN\fP... [\fIPATH\fP...]
+\fBzrg\fP [\fIOPTIONS\fP] \fB\-e\fP \fIPATTERN\fP... [\fIPATH\fP...]
 .sp
-\fBrg\fP [\fIOPTIONS\fP] \fB\-f\fP \fIPATTERNFILE\fP... [\fIPATH\fP...]
+\fBzrg\fP [\fIOPTIONS\fP] \fB\-f\fP \fIPATTERNFILE\fP... [\fIPATH\fP...]
 .sp
-\fBrg\fP [\fIOPTIONS\fP] \fB\-\-files\fP [\fIPATH\fP...]
+\fBzrg\fP [\fIOPTIONS\fP] \fB\-\-files\fP [\fIPATH\fP...]
 .sp
-\fBrg\fP [\fIOPTIONS\fP] \fB\-\-generate\fP \fIKIND\fP
+\fBzrg\fP [\fIOPTIONS\fP] \fB\-\-generate\fP \fIKIND\fP
 .sp
-\fBrg\fP [\fIOPTIONS\fP] \fB\-\-type\-list\fP
+\fBzrg\fP [\fIOPTIONS\fP] \fB\-\-type\-list\fP
 .sp
-\fIcommand\fP | \fBrg\fP [\fIOPTIONS\fP] \fIPATTERN\fP
+\fBzrg\fP \fB\-\-zrg\-warm\fP [\fIPATH\fP...]
 .sp
-\fBrg\fP [\fIOPTIONS\fP] \fB\-\-help\fP
+\fBzrg\fP \fB\-\-doctor\fP
 .sp
-\fBrg\fP [\fIOPTIONS\fP] \fB\-\-version\fP
+\fIcommand\fP | \fBzrg\fP [\fIOPTIONS\fP] \fIPATTERN\fP
+.sp
+\fBzrg\fP [\fIOPTIONS\fP] \fB\-\-help\fP
+.sp
+\fBzrg\fP [\fIOPTIONS\fP] \fB\-\-version\fP
 .
 .
 .SH DESCRIPTION
-ripgrep (rg) recursively searches the current directory for a regex pattern.
-By default, ripgrep will respect your \fB.gitignore\fP and automatically skip
+ZenGrep (\fBzrg\fP) recursively searches the current directory for a regex pattern,
+built directly on \fBripgrep 16.0.0\fP with hardware-probed SIMD prefiltering and a
+persistent per-repo zero-copy \fB.zidx\fP trigram and file catalog on Unix.
+By default, \fBzrg\fP respects your \fB.gitignore\fP and automatically skips
 hidden files/directories and binary files.
 .sp
-ripgrep's default regex engine uses finite automata and guarantees linear
+\fBzrg\fP's default regex engine uses finite automata and guarantees linear
 time searching. Because of this, features like backreferences and arbitrary
-look-around are not supported. However, if ripgrep is built with PCRE2,
+look-around are not supported. However, if \fBzrg\fP is built with PCRE2,
 then the \fB\-P/\-\-pcre2\fP flag can be used to enable backreferences and
 look-around.
 .sp
-ripgrep supports configuration files. Set \fBRIPGREP_CONFIG_PATH\fP to a
+\fBzrg\fP supports configuration files. Set \fBRIPGREP_CONFIG_PATH\fP to a
 configuration file. The file can specify one shell argument per line. Lines
 starting with \fB#\fP are ignored. For more details, see \fBCONFIGURATION
 FILES\fP below.
 .sp
-ripgrep will automatically detect if stdin is a readable file and search stdin
-for a regex pattern, e.g. \fBls | rg foo\fP. In some environments, stdin may
+\fBzrg\fP will automatically detect if stdin is a readable file and search stdin
+for a regex pattern, e.g. \fBls | zrg foo\fP. In some environments, stdin may
 exist when it shouldn't. To turn off stdin detection, one can explicitly
-specify the directory to search, e.g. \fBrg foo ./\fP.
+specify the directory to search, e.g. \fBzrg foo ./\fP.
 .sp
-Like other tools such as \fBls\fP, ripgrep will alter its output depending on
-whether stdout is connected to a tty. By default, when printing a tty, ripgrep
+Like other tools such as \fBls\fP, \fBzrg\fP will alter its output depending on
+whether stdout is connected to a tty. By default, when printing a tty, \fBzrg\fP
 will enable colors, line numbers and a heading format that lists each matching
 file path once instead of once per matching line.
 .sp
-Tip: to disable all smart filtering and make ripgrep behave a bit more like
-classical grep, use \fBrg -uuu\fP.
+Tip: to disable all smart filtering and make \fBzrg\fP behave a bit more like
+classical grep, use \fBzrg -uuu\fP.
 .
 .
 .SH REGEX SYNTAX
-ripgrep uses Rust's regex engine by default, which documents its syntax:
+\fBzrg\fP uses Rust's regex engine by default, which documents its syntax:
 \fIhttps://docs.rs/regex/1.*/regex/#syntax\fP
 .sp
-ripgrep uses byte-oriented regexes, which has some additional documentation:
+\fBzrg\fP uses byte-oriented regexes, which has some additional documentation:
 \fIhttps://docs.rs/regex/1.*/regex/bytes/index.html#syntax\fP
 .sp
-To a first approximation, ripgrep uses Perl-like regexes without look-around or
+To a first approximation, \fBzrg\fP uses Perl-like regexes without look-around or
 backreferences. This makes them very similar to the "extended" (ERE) regular
 expressions supported by *egrep*, but with a few additional features like
 Unicode character classes.
 .sp
-If you're using ripgrep with the \fB\-P/\-\-pcre2\fP flag, then please consult
+If you're using \fBzrg\fP with the \fB\-P/\-\-pcre2\fP flag, then please consult
 \fIhttps://www.pcre.org\fP or the PCRE2 man pages for documentation on the
 supported syntax.
 .
@@ -146,7 +152,7 @@ unable to read a file).
 ripgrep does a fair bit of automatic filtering by default. This section
 describes that filtering and how to control it.
 .sp
-\fBTIP\fP: To disable automatic filtering, use \fBrg -uuu\fP.
+\fBTIP\fP: To disable automatic filtering, use \fBzrg -uuu\fP.
 .sp
 ripgrep's automatic "smart" filtering is one of the most apparent
 differentiating features between ripgrep and other tools like \fBgrep\fP. As
@@ -253,7 +259,7 @@ Each additional time incrementally decreases filtering:
 .IP \(bu 3n
 \fB\-uuu\fP is equivalent to \fB\-\-no\-ignore \-\-hidden \-\-binary\fP.
 .PP
-In particular, \fBrg -uuu\fP should search the same exact content as \fBgrep
+In particular, \fBzrg -uuu\fP should search the same exact content as \fBgrep
 -r\fP.
 .
 .
@@ -371,34 +377,58 @@ in which case, the \fB\-\-case\-sensitive\fP flag would override the
 .
 .
 .SH ENVIRONMENT VARIABLES
-ripgrep uses environment variables in some cases to alter its runtime behavior:
+ZenGrep (\fBzrg\fP) uses environment variables in some cases to alter its runtime behavior:
 .sp
-\fBRIPGREP_CONFIG_PATH\fP is used to specify a single path to ripgrep's
-configuration file, as documented in the previous section.
+\fBRIPGREP_CONFIG_PATH\fP specifies a single path to \fBzrg\fP's configuration file,
+as documented in the previous section.
 .sp
-\fBRIPGREP_THREADS\fP will set the default thread count for use by ripgrep.
-This might be useful in multi-user systems to limit resource usage by
-default. Any \fB-j/--threads\fP setting on the command line, including in a
-configuration file, overrides this environment variable.
+\fBRIPGREP_THREADS\fP sets the default thread count for use by \fBzrg\fP.
+Any \fB-j/--threads\fP setting on the command line, including in a configuration file,
+overrides this environment variable.
+.sp
+\fBZRG_CACHE_DIR\fP overrides the directory where per-repository \fB.zidx\fP catalogs
+are stored (defaults to \fB$XDG_CACHE_HOME/zrg/v2\fP or \fB$HOME/.cache/zrg/v2\fP; paths
+inside \fB/tmp\fP are ignored).
+.sp
+\fBZRG_SIMD_TIER\fP overrides automatic CPU feature detection (\fBauto\fP, \fBavx512\fP,
+\fBavx2\fP, \fBneon\fP, or \fBscalar\fP).
+.sp
+\fBZRG_TELEMETRY\fP (\fB1\fP/\fB0\fP) and \fBZRG_TELEMETRY_DIR\fP opt in or configure
+local-only TSV latency telemetry (disabled by default).
+.sp
+\fBZRG_ALLOW_UMBRELLA\fP (\fB1\fP) bypasses the recursive umbrella-directory safety guard
+for intentional system-wide walks. \fBZRG_EXTRA_UMBRELLA_DIRS\fP accepts a colon-separated
+list of additional broad parent directories to protect against accidental recursive walks.
 .
 .
 .SH SHELL COMPLETION
-Shell completion files are included in the release tarball for Bash, Fish, Zsh
-and PowerShell.
+Shell completion files are included in the release archive (and generated via
+\fBzrg \-\-generate complete\-<shell>\fP) for Bash, Fish, Zsh, Nushell, and PowerShell.
 .sp
-For \fBbash\fP, move \fBrg.bash\fP to \fB$XDG_CONFIG_HOME/bash_completion\fP or
-\fB/etc/bash_completion.d/\fP.
+For \fBbash\fP, move \fBzrg.bash\fP to
+\fB${XDG_DATA_HOME:\-$HOME/.local/share}/bash\-completion/completions/zrg\fP
+(or \fB/etc/bash_completion.d/\fP); symlink \fBrg\fP to \fBzrg\fP in the same
+directory when \fBrg\fP points to \fBzrg\fP.
 .sp
-For \fBfish\fP, move \fBrg.fish\fP to \fB$HOME/.config/fish/completions\fP.
+For \fBfish\fP, move \fBzrg.fish\fP to \fB$HOME/.config/fish/completions/\fP
+(and write \fBcomplete \-c rg \-w zrg\fP to \fBrg.fish\fP when \fBrg\fP points to \fBzrg\fP).
 .sp
-For \fBzsh\fP, move \fB_rg\fP to one of your \fB$fpath\fP directories.
+For \fBzsh\fP, move \fB_zrg\fP to one of your \fB$fpath\fP directories before \fBcompinit\fP
+(\fB_zrg\fP declares \fB#compdef zrg rg\fP).
+.sp
+For \fBnushell\fP, save \fBzrg.nu\fP to \fB${XDG_CONFIG_HOME:\-$HOME/.config}/nushell/autoload/zrg.nu\fP
+(or \fB$HOME/Library/Application Support/nushell/autoload/zrg.nu\fP on macOS).
 .
 .
 .SH CAVEATS
-ripgrep may abort unexpectedly when using default settings if it searches a
-file that is simultaneously truncated. This behavior can be avoided by passing
-the \fB\-\-no\-mmap\fP flag which will forcefully disable the use of memory
-maps in all cases.
+In automatic memory mode, \fBzrg\fP keeps resident memory bounded across workloads:
+standalone regular files (\(>= 512 KiB on Unix, excluding pseudo-filesystems such as
+\fB/proc\fP) are scanned through reusable 256 KiB\(en1 MiB \fBpread\fP buffers without mapping
+the whole file into memory, tiny explicit regular files (\(<= 128 KiB) may use bounded \fBmmap\fP
+(pass \fB\-\-no\-mmap\fP to disable file \fBmmap\fP), directory walks read files via bounded
+\fBLineBuffer\fP / \fBpread\fP streams without mapping \fB/proc\fP, and cached \fB.zidx\fP
+postings are read through bounded \fBpread\fP slices. Whenever a memory-mapped file is
+concurrently truncated while being searched, the OS may raise \fBSIGBUS\fP.
 .sp
 ripgrep may use a large amount of memory depending on a few factors. Firstly,
 if ripgrep uses parallelism for search (the default), then the entire
@@ -421,18 +451,14 @@ system will generally handle this for you.
 .
 .
 .SH HOMEPAGE
-\fIhttps://github.com/BurntSushi/ripgrep\fP
+\fIhttps://github.com/PedroACFerreira/ZenGrep\fP
 .sp
-Please report bugs and feature requests to the issue tracker. Please do your
-best to provide a reproducible test case for bugs. This should include the
-corpus being searched, the \fBrg\fP command, the actual output and the expected
-output. Please also include the output of running the same \fBrg\fP command but
-with the \fB\-\-debug\fP flag.
-.sp
-If you have questions that don't obviously fall into the "bug" or "feature
-request" category, then they are welcome in the Discussions section of the
-issue tracker: \fIhttps://github.com/BurntSushi/ripgrep/discussions\fP.
+Built directly on Andrew Gallant's \fBripgrep 16.0.0\fP (\fIhttps://github.com/BurntSushi/ripgrep\fP).
+Please report ZenGrep bugs and feature requests to the ZenGrep issue tracker,
+including the command run with \fB\-\-debug\fP and \fBzrg \-\-doctor\fP output.
 .
 .
 .SH AUTHORS
-Andrew Gallant <\fIjamslam@gmail.com\fP>
+ZenGrep Contributors
+.br
+Andrew Gallant <\fIjamslam@gmail.com\fP> (original \fBripgrep\fP author)
