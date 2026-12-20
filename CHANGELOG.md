@@ -1,5 +1,41 @@
-16.0.0 (2026-11-22)
-===================
+ZenGrep 16.0.0 (2026-12-21)
+===========================
+The first release of ZenGrep (`zrg`). It is ripgrep 16.0.0 with the same flags
+and output, plus the additions below. Benchmarks and methodology are in
+`docs/BENCHMARKS.md`.
+
+Added:
+
+* A repository index. The first search in a repo builds a small trigram index
+  under `~/.cache/zrg`; later searches use it and take about a millisecond on a
+  50,000-file repo (at ~5.7 MiB RSS). The index never lives inside your repo, is
+  checked against file timestamps before use, and can be bypassed with
+  `--no-index`.
+* A file watcher on Linux that keeps the index current while you edit and
+  exits after 15 idle minutes. Disable it with `--no-watch` or `ZRG_WATCH=0`.
+* Faster searches of large files. Big files are split across several threads
+  and read through small reusable buffers, and a SIMD filter (AVX-512, AVX2 or
+  NEON) checks up to 16 case-insensitive words in one pass. A 1 GiB log
+  searched for eight words takes 26.3 ms instead of 1,291 ms, in 8.4 MiB of
+  memory instead of 1,030 MiB.
+* Bounded memory for multiline (`-U`) searches over binary files.
+* `zrg --audit-agents [--fix]`, which finds the private ripgrep copies bundled
+  with Claude Code, Codex, Cursor's agent, Antigravity, Grok CLI and OpenCode, and points
+  them at `zrg` while keeping backups.
+* `zrg --bench`, which compares `zrg` against the ripgrep on your machine, and
+  `zrg --verify`, which checks that any command gives the same output as
+  ripgrep.
+* `zrg-grep-shim`, an optional `grep`/`egrep`/`fgrep` adapter that hands
+  recursive directory searches to `zrg` and passes everything else to your
+  system `grep`.
+* A safety guard that refuses recursive searches of `/`, your home folder and
+  similar top-level folders unless you pass `--max-depth 2` or set
+  `ZRG_ALLOW_UMBRELLA=1`.
+* Local diagnostics (`zrg --doctor`) and opt-in, local-only timing statistics.
+  Nothing is ever sent over the network.
+
+Upstream ripgrep 16.0.0 (2026-11-22)
+====================================
 ripgrep 16 is a new major version release of ripgrep that mostly has bug fixes,
 some minor performance improvements and a small number of new features. Here
 are some highlights:

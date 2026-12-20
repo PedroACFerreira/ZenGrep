@@ -1,8 +1,10 @@
 ## User Guide
 
-This guide is intended to give an elementary description of ripgrep and an
-overview of its capabilities. This guide assumes that ripgrep is
-[installed](README.md#installation)
+This guide is intended to give an elementary description of ZenGrep (`zrg`) /
+ripgrep (`rg`) and an overview of its capabilities. Every `rg` command and
+flag shown below works identically with `zrg` (and directly as `rg` when
+installed via `./scripts/install.sh --mode full` or `--mode rg-alias`). This guide assumes that
+ZenGrep is [installed](README.md#install)
 and that readers have passing familiarity with using command line tools. This
 also assumes a Unix-like system, although most commands are probably easily
 translatable to any command line shell environment.
@@ -21,30 +23,30 @@ translatable to any command line shell environment.
 * [Binary data](#binary-data)
 * [Preprocessor](#preprocessor)
 * [Common options](#common-options)
+* [ZenGrep options and environment](#zengrep-options-and-environment)
 
 
 ### Basics
 
-ripgrep is a command line tool that searches your files for patterns that
-you give it. ripgrep behaves as if reading each file line by line. If a line
-matches the pattern provided to ripgrep, then that line will be printed. If a
-line does not match the pattern, then the line is not printed.
+ZenGrep (`zrg`) is a drop-in evolution of `ripgrep 16.0.0` that searches your
+files for patterns line by line. Throughout this guide you can run either `zrg`
+directly or `rg` (when wired via `./scripts/install.sh --mode rg-alias` or
+`--mode full`).
 
-The best way to see how this works is with an example. To show an example, we
-need something to search. Let's try searching ripgrep's source code. First
-grab a ripgrep source archive from
-https://github.com/BurntSushi/ripgrep/archive/15.1.0.zip
-and extract it:
+To walk through the examples below against a fixed reference corpus with exact
+line numbers, download and extract the upstream `BurntSushi/ripgrep 16.0.0`
+reference archive (note that the walkthrough searches upstream's pinned
+`ripgrep-16.0.0/README.md` rather than a ZenGrep checkout so line numbers never
+drift):
 
 ```
-$ curl -LO https://github.com/BurntSushi/ripgrep/archive/15.1.0.zip
-$ unzip 15.1.0.zip
-$ cd ripgrep-15.1.0
+$ curl -LO https://github.com/BurntSushi/ripgrep/archive/16.0.0.zip
+$ unzip 16.0.0.zip
+$ cd ripgrep-16.0.0
 $ ls
-CHANGELOG.md    Cargo.lock    FAQ.md          GUIDE.md    HomebrewFormula
-COPYING         Cargo.toml    LICENSE-MIT     README.md   RELEASE-CHECKLIST.md
-UNLICENSE       benchsuite    build.rs        ci          crates
-fuzz            pkg           rustfmt.toml    scripts     tests
+AI_POLICY.md     COPYING     FAQ.md           LICENSE-MIT           UNLICENSE   ci          fuzz     scripts
+CHANGELOG.md     Cargo.lock  GUIDE.md         README.md             benchsuite  cliff.toml  pkg      tests
+CONTRIBUTING.md  Cargo.toml  HomebrewFormula  RELEASE-CHECKLIST.md  build.rs    crates      rustfmt.toml
 ```
 
 Let's try our first search by looking for all occurrences of the word `fast`
@@ -208,7 +210,7 @@ binary files. This is useful when you're using ripgrep and you aren't sure
 whether its filtering is hiding results from you. Tacking on a couple `-u`
 flags is a quick way to find out. (Use the `--debug` flag if you're still
 perplexed, and if that doesn't help,
-[file an issue](https://github.com/BurntSushi/ripgrep/issues/new).)
+[file an issue](https://github.com/PedroACFerreira/ZenGrep/issues/new).)
 
 ripgrep's `.gitignore` handling actually goes a bit beyond just `.gitignore`
 files. ripgrep will also respect repository specific rules found in
@@ -769,8 +771,12 @@ Unfortunately, there is one additional complexity in ripgrep that can make it
 difficult to reason about binary files. That is, the way binary detection works
 depends on the way that ripgrep searches your files. Specifically:
 
-* When ripgrep uses memory maps, then binary detection is only performed on the
-  first few kilobytes of the file in addition to every matching line.
+* When ripgrep uses memory maps on small single-threaded files, binary detection
+  is performed on the first few kilobytes of the file in addition to every
+  matching line. (Note: on multi-megabyte files sliced by ZenGrep's parallel
+  intra-file engine, every slice is checked consistently for NUL bytes just
+  like streaming mode, while streaming through reusable `256 KiB` / `1 MiB`
+  chunked `pread` buffers.)
 * When ripgrep doesn't use memory maps, then binary detection is performed on
   all bytes searched.
 
@@ -1029,3 +1035,32 @@ used options that will likely impact how you use ripgrep on a regular basis.
 * `--debug`: Shows ripgrep's debug output. This is useful for understanding
   why a particular file might be ignored from search, or what kinds of
   configuration ripgrep is loading from the environment.
+
+
+### ZenGrep options and environment
+
+ZenGrep adds several optional diagnostics, catalog controls, and safety
+environment variables on top of standard `ripgrep 16.0.0`:
+
+* `--index` / `--no-index`: Force (even outside default repository/file-count
+  eligibility heuristics) or bypass the out-of-repo `ZRGIDX08` trigram and file
+  catalog stored under `$XDG_CACHE_HOME/zrg/v2` (default `~/.cache/zrg/v2` on
+  Unix; automatic eligibility-gated reuse is the default).
+* `--zrg-warm [PATH]`: Synchronously build or incrementally refresh the `.zidx`
+  catalog for `PATH` (default `.`).
+* `--zrg-status [PATH]`: Inspect cached `.zidx` catalogs, target index state,
+  and opt-in local telemetry summary (when `~/.cache/zrg/telemetry/events.tsv`
+  is present) for `PATH` (default `.`).
+* `--doctor`: Run a local health check reporting active SIMD tier (`AVX-512`,
+  `AVX2`, `NEON`), PCRE2 status, `.zidx` cache permissions, and `zrg-grep-shim`
+  loop-free fallback resolution.
+* `ZRG_CACHE_DIR`: Override the `.zidx` cache directory (must be an absolute
+  path outside `/tmp`).
+* `ZRG_SIMD_TIER`: Override runtime SIMD prefilter selection (`avx512`, `avx2`,
+  `neon`, or `scalar`) for benchmarking or parity testing.
+* `ZRG_TELEMETRY`: Set to `1` to opt into local-only TSV latency/RSS logging.
+* `ZRG_ALLOW_UMBRELLA` / `ZRG_EXTRA_UMBRELLA_DIRS`: Bypass (`1`) or extend (colon-separated paths on Unix, `;` on Windows) the
+  umbrella-directory guard against accidental unbounded crawls of `~`, `/`,
+  `/home`, `/Users`, `/Volumes`, `/mnt`, `/media`, `/run`, `~/.cache`,
+  `~/.local/share`, `~/Library`, or `~/AppData`.
+

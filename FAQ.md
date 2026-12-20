@@ -1,5 +1,6 @@
 ## FAQ
 
+* [How does ZenGrep (`zrg`) relate to upstream ripgrep (`rg`)?](#zengrep-compat)
 * [Does ripgrep support configuration files?](#config)
 * [What's changed in ripgrep recently?](#changelog)
 * [When is the next release?](#release)
@@ -28,6 +29,39 @@
 * [Can ripgrep replace grep?](#posix4ever)
 * [What does the "rip" in ripgrep mean?](#intentcountsforsomething)
 * [How can I donate to ripgrep or its maintainers?](#donations)
+
+
+<h3 name="zengrep-compat">
+How does ZenGrep (<code>zrg</code>) relate to upstream ripgrep (<code>rg</code>)?
+</h3>
+
+ZenGrep is ripgrep 16.0.0 with an index, a faster engine for large files, and
+tools for coding agents added on top. The flags, `.gitignore` handling, exit
+codes and output are ripgrep's, so the rest of this FAQ applies to `zrg` as
+written. You can check any command yourself with `zrg --verify -- <args>`.
+
+A few things behave differently, on purpose:
+
+1. **It won't crawl your whole disk.** Recursive searches of `/`, your home
+   folder and similar top-level folders exit with an error, so a runaway agent
+   can't scan everything. Pass `--max-depth 2` or set `ZRG_ALLOW_UMBRELLA=1`
+   to search them anyway.
+2. **A hint for regex typos.** When you run `zrg` directly in a terminal and a
+   pattern fails to parse as a regex, it suggests `-F` for a literal search.
+   The hint is hidden when output is piped, or when `zrg` runs as `rg` or
+   through the `grep` shim, so scripts see exactly what ripgrep would print.
+   Error messages keep ripgrep's `rg:` prefix, so editor integrations that
+   read them keep working.
+3. **An index in your cache folder.** On Linux and macOS, `zrg` keeps a small
+   index of each repo in `~/.cache/zrg` (or `$XDG_CACHE_HOME/zrg`) and checks
+   it against file timestamps before trusting it. On Linux, a file watcher
+   keeps it current and exits after 15 idle minutes. Use `--no-index` to skip
+   the index for one search, or `--no-watch` / `ZRG_WATCH=0` to turn the
+   watcher off. With the index, `--sort modified` breaks timestamp ties by
+   path, so the order is always the same. Windows doesn't have the index yet.
+4. **An optional `grep` shim.** Installing with `--mode full` adds a
+   `grep`/`egrep`/`fgrep` adapter that hands recursive directory searches to
+   `zrg` and passes everything else, including pipes, to your system `grep`.
 
 
 <h3 name="config">
@@ -62,64 +96,70 @@ patch release out with a fix. However, no promises are made.
 Does ripgrep have a man page?
 </h3>
 
-Yes. If you installed ripgrep through a package manager on a Unix system, then
-it would have ideally been installed for you in the proper location. In which
-case, `man rg` should just work.
+Yes. `./scripts/install.sh`, the Homebrew formula, the Nix flake, and release
+archives install `zrg.1` automatically (`~/.local/share/man/man1/zrg.1` for user
+installs, plus `rg.1 -> zrg.1` in `rg-alias`/`full` mode when no system `rg.1`
+already occupies that user path), so `man zrg` works out of the box when
+`~/.local/share/man` is on your `MANPATH` (default on modern Linux `man-db` and
+macOS `mandoc`; if you pass a custom `--prefix`, prepend `<share-dir>/man` to
+`MANPATH` as printed at the end of `install.sh`).
 
-Otherwise, you can ask ripgrep to generate the man page:
+Otherwise, you can ask `zrg` (or `rg`) to generate the man page directly:
 
 ```
 $ mkdir -p man/man1
-$ rg --generate man > man/man1/rg.1
-$ MANPATH="$PWD/man" man rg
+$ zrg --generate man > man/man1/zrg.1
+$ MANPATH="$PWD/man" man zrg
 ```
 
 Or, if your version of `man` supports the `-l/--local-file` flag, then this
 will suffice:
 
 ```
-$ rg --generate man | man -l -
+$ zrg --generate man | man -l -
 ```
 
 Note that the man page's documentation for options is equivalent to the output
-shown in `rg --help`. To see more condensed documentation (one line per flag),
-run `rg -h`.
+shown in `zrg --help`. To see more condensed documentation (one line per flag),
+run `zrg -h`.
 
 The man page is also included in all
-[ripgrep binary releases](https://github.com/BurntSushi/ripgrep/releases).
+[ZenGrep binary releases](https://github.com/PedroACFerreira/ZenGrep/releases).
 
 
 <h3 name="complete">
 Does ripgrep have support for shell auto-completion?
 </h3>
 
-Yes! If you installed ripgrep through a package manager on a Unix system, then
-the shell completion files included in the release archive should have been
-installed for you automatically. If not, you can generate completions using
-ripgrep's command line interface.
+Yes! `./scripts/install.sh` and release archives include shell completions (and
+automatically wire `rg` completions alongside `zrg` in `--mode rg-alias` and
+`--mode full`), or you can generate completions directly via `zrg --generate`:
 
-For **bash**:
+For **bash** (matching `bash-completion`'s standard lazy-load directory; symlink
+`rg -> zrg` in the same directory if `rg` points to `zrg`):
 
 ```
-$ dir="$XDG_CONFIG_HOME/bash_completion"
+$ dir="${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
 $ mkdir -p "$dir"
-$ rg --generate complete-bash > "$dir/rg.bash"
+$ zrg --generate complete-bash > "$dir/zrg"
+$ ln -sfn zrg "$dir/rg"   # optional when rg points to zrg
 ```
 
 For **fish**:
 
 ```
-$ dir="$XDG_CONFIG_HOME/fish/completions"
+$ dir="${XDG_CONFIG_HOME:-$HOME/.config}/fish/completions"
 $ mkdir -p "$dir"
-$ rg --generate complete-fish > "$dir/rg.fish"
+$ zrg --generate complete-fish > "$dir/zrg.fish"
+$ printf '# ZenGrep (zrg) fish completion wrapper for rg\ncomplete -c rg -w zrg\n' > "$dir/rg.fish"   # optional when rg points to zrg
 ```
 
-For **zsh**, the recommended approach is:
+For **zsh**, `./scripts/install.sh` writes `_zrg` (with `#compdef zrg rg`) into `<prefix-root>/share/zsh/site-functions/_zrg` (default `$HOME/.local/share/zsh/site-functions/_zrg`). Make sure that directory appears in your `fpath` before `compinit` in `$HOME/.zshrc` (`fpath=("$HOME/.local/share/zsh/site-functions" $fpath)`). For manual setup, the recommended approach is:
 
 ```zsh
 $ dir="$HOME/.zsh-complete"
 $ mkdir -p "$dir"
-$ rg --generate complete-zsh > "$dir/_rg"
+$ zrg --generate complete-zsh > "$dir/_zrg"
 ```
 
 And then add `$HOME/.zsh-complete` to your `fpath` in, e.g., your
@@ -133,22 +173,34 @@ Or if you'd prefer to load and generate completions at the same time, you can
 add the following to your `$HOME/.zshrc` file:
 
 ```zsh
-$ source <(rg --generate complete-zsh)
+$ source <(zrg --generate complete-zsh)
 ```
 
 Note though that while this approach is easier to setup, is generally slower
 than the previous method, and will add more time to loading your shell prompt.
 
-For **PowerShell**, create the completions:
+For **PowerShell**, create the completions (`complete-pwsh` is also accepted as an alias):
 
 ```
-$ rg --generate complete-powershell > _rg.ps1
+$ zrg --generate complete-powershell > _zrg.ps1
 ```
 
-And then add `. _rg.ps1` to your PowerShell
+And then add `. _zrg.ps1` to your PowerShell
 [profile](https://technet.microsoft.com/en-us/library/bb613488(v=vs.85).aspx)
-(note the leading period). If the `_rg.ps1` file is not on your `PATH`, do
-`. /path/to/_rg.ps1` instead.
+(note the leading period). If the `_zrg.ps1` file is not on your `PATH`, do
+`. /path/to/_zrg.ps1` instead.
+
+For **Nushell**, user-level installs via `./scripts/install.sh` (or installs
+with `XDG_CONFIG_HOME` set) write
+`${XDG_CONFIG_HOME:-~/.config}/nushell/autoload/zrg.nu` (or
+`~/Library/Application Support/nushell/autoload/zrg.nu` on macOS when
+`XDG_CONFIG_HOME` is unset and that folder exists) automatically, which
+Nushell 0.101+ loads on startup. For older Nushell versions or manual setups:
+
+```nu
+mkdir ~/.config/nushell/autoload
+zrg --generate complete-nushell | save -f ~/.config/nushell/autoload/zrg.nu
+```
 
 
 <h3 name="order">
@@ -1081,7 +1133,9 @@ tools like ack or The Silver Searcher weren't already doing.
 How can I donate to ripgrep or its maintainers?
 </h3>
 
-I welcome [sponsorship](https://github.com/sponsors/BurntSushi/).
+ZenGrep is built atop Andrew Gallant's upstream `ripgrep`; you can support
+upstream `ripgrep` development via
+[Andrew Gallant's GitHub Sponsors page](https://github.com/sponsors/BurntSushi/).
 
 Or if you'd prefer, donating to a charitable organization that you like would
 also be most welcome. My favorites are:

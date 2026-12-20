@@ -1,0 +1,228 @@
+    <section class="band" id="sec-setup">
+      <div class="shell">
+        <div class="band-head">
+          <div>
+            <div class="eyebrow">
+              <span>WORKS ON LINUX, MAC, &amp; WINDOWS WSL / 1-CLICK UNDO INCLUDED</span>
+              <span data-help-slot="setup-os" data-help-label="Explain cross-computer compatibility"></span>
+            </div>
+            <h2 class="band-title">Try ZenGrep on any computer in 30 seconds (with an easy undo button)</h2>
+            <p class="band-desc">Click your computer type and tools below, and this box writes the exact copy-paste setup command plus a one-line undo command that puts everything back the way it was.</p>
+          </div>
+          <button type="button" class="btn-pill" data-open-gh="docs/ADAPTERS.md">Full Setup Guide -&gt;</button>
+        </div>
+
+        <div class="setup-grid">
+          <div class="panel" id="setup-controls">
+            <div class="opt-group">
+              <span class="opt-label">1. What kind of computer are you using? <span data-help-slot="setup-os" data-help-label="Explain computer choices"></span></span>
+              <div class="chip-row" role="group" aria-label="Computer type" data-cfg-group="os">
+                <button type="button" class="chip active" aria-pressed="true" data-val="linux-avx512">Modern Linux Desktop / Server</button>
+                <button type="button" class="chip" aria-pressed="false" data-val="linux-avx2">Linux Laptop / Older PC</button>
+                <button type="button" class="chip" aria-pressed="false" data-val="macos-arm64">Mac (Apple M1 - M4)</button>
+                <button type="button" class="chip" aria-pressed="false" data-val="wsl">Windows (WSL2 &amp; Native)</button>
+              </div>
+            </div>
+            <div class="opt-group">
+              <span class="opt-label">2. How would you like to install it?</span>
+              <div class="chip-row" role="group" aria-label="Install method" data-cfg-group="method">
+                <button type="button" class="chip active" aria-pressed="true" data-val="script">Automatic 1-Line Installer</button>
+                <button type="button" class="chip" aria-pressed="false" data-val="brew">Homebrew (Mac / Linux)</button>
+                <button type="button" class="chip" aria-pressed="false" data-val="nix">Nix Package</button>
+                <button type="button" class="chip" aria-pressed="false" data-val="cargo">Build from Rust Source</button>
+              </div>
+            </div>
+            <div class="opt-group">
+              <span class="opt-label">3. Which terminal app do you open?</span>
+              <div class="chip-row" role="group" aria-label="Shell" data-cfg-group="shell">
+                <button type="button" class="chip active" aria-pressed="true" data-val="bash">Standard (bash or zsh)</button>
+                <button type="button" class="chip" aria-pressed="false" data-val="fish">fish</button>
+                <button type="button" class="chip" aria-pressed="false" data-val="nu">nushell</button>
+              </div>
+            </div>
+            <div class="opt-group">
+              <span class="opt-label">4. How much should ZenGrep speed up automatically? <span data-help-slot="setup-mode" data-help-label="Explain replacement choices"></span></span>
+              <div class="chip-row" role="group" aria-label="Install scope" data-cfg-group="mode">
+                <button type="button" class="chip active" aria-pressed="true" data-val="full">Everything (zrg + rg + old grep)</button>
+                <button type="button" class="chip" aria-pressed="false" data-val="rg-only">Upgrade ripgrep (rg) only</button>
+                <button type="button" class="chip" aria-pressed="false" data-val="standalone">Test separately as zrg only</button>
+              </div>
+            </div>
+            <div class="opt-group">
+              <span class="opt-label">5. Which AI coding assistants do you use? <span data-help-slot="ai-bots" data-help-label="Explain AI assistant integration"></span></span>
+              <div class="chip-row" role="group" aria-label="AI coding assistants" id="cfg-agents">
+                <button type="button" class="chip active" aria-pressed="true" data-agent="claude">Claude Code</button>
+                <button type="button" class="chip active" aria-pressed="true" data-agent="cursor">Cursor</button>
+                <button type="button" class="chip active" aria-pressed="true" data-agent="codex">Codex</button>
+                <button type="button" class="chip active" aria-pressed="true" data-agent="antigravity">Antigravity</button>
+                <button type="button" class="chip" aria-pressed="false" data-agent="opencode">OpenCode</button>
+                <button type="button" class="chip" aria-pressed="false" data-agent="grok">Grok CLI</button>
+                <button type="button" class="chip" aria-pressed="false" data-agent="aider">Aider</button>
+              </div>
+            </div>
+            <div class="opt-group">
+              <span class="opt-label">6. Optional code editor picker &amp; local speed log</span>
+              <div class="chip-row" role="group" aria-label="Editor integration and telemetry">
+                <button type="button" class="chip active" aria-pressed="true" data-editor="none">Terminal Only</button>
+                <button type="button" class="chip" aria-pressed="false" data-editor="nvim">Neovim Picker</button>
+                <button type="button" class="chip" aria-pressed="false" data-editor="fzf">fzf File Finder</button>
+                <button type="button" class="chip" aria-pressed="false" id="toggle-telem-chip">Local Speed Log: Off</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="code-card">
+              <div class="code-head">
+                <span>COPY-PASTE INSTALL COMMAND (&amp; 1-LINE UNDO)</span>
+                <button type="button" class="btn-pill" data-copy-target="setup-cmd-out">Copy Command</button>
+              </div>
+              <pre class="code-pre" id="setup-cmd-out" tabindex="0"></pre>
+            </div>
+            <div class="code-card">
+              <div class="code-head">
+                <span>RECOMMENDED SHELL &amp; ENVIRONMENT SNIPPET</span>
+                <button type="button" class="btn-pill" data-copy-target="setup-doctor-out">Copy Snippet</button>
+              </div>
+              <pre class="code-pre" id="setup-doctor-out" tabindex="0"></pre>
+            </div>
+            <div class="code-card" id="setup-editor-card" hidden>
+              <div class="code-head">
+                <span>NEOVIM TELESCOPE CONFIG (INIT.LUA)</span>
+                <button type="button" class="btn-pill" data-copy-target="setup-editor-out">Copy Config</button>
+              </div>
+              <pre class="code-pre" id="setup-editor-out" tabindex="0"></pre>
+            </div>
+            <div class="table-scroll" tabindex="0">
+              <table class="data-tbl">
+                <thead><tr><th>Optional Setting</th><th>Default Value</th><th>What It Does in Plain Words</th></tr></thead>
+                <tbody>
+                  <tr><td><code>ZRG_CACHE_DIR</code> <span data-help-slot="pipe-2" data-help-label="Explain private catalog folder"></span></td><td><code>~/.cache/zrg/v2</code></td><td>Where ZenGrep stores its tiny private file catalog (never in RAM /tmp)</td></tr>
+                  <tr><td><code>ZRG_WATCH</code> <span data-help-slot="ch-03" data-help-label="Explain live file watcher"></span></td><td><code>1</code> (On, 15m idle exit)</td><td>Lightweight OS file-change watcher for ~1 ms live searches; set ZRG_WATCH=0 or --no-watch to disable</td></tr>
+                  <tr><td><code>ZRG_TELEMETRY</code> <span data-help-slot="chart-5" data-help-label="Explain local speed log"></span></td><td><code>0</code> (Off by default)</td><td>Private opt-in local speed log; set ZRG_TELEMETRY=1 or install via ./scripts/install.sh --telemetry on</td></tr>
+                  <tr><td><code>ZRG_EXTRA_UMBRELLA_DIRS</code> <span data-help-slot="col-disk" data-help-label="Explain protected folders"></span></td><td>None</td><td>Extra huge folders you want protected from accidental AI bot crawls</td></tr>
+                  <tr><td><code>ZRG_ALLOW_UMBRELLA</code></td><td><code>0</code> (Protected)</td><td>Set to 1 when you intentionally want to search your entire Home drive</td></tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="callout">
+              <div class="callout-title">SAFE, REVERSIBLE INSTALL</div>
+              <p>Any existing search commands in your personal bin folder are backed up automatically and restored untouched whenever you run the uninstall command.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section class="band" id="sec-chapters">
+      <div class="shell">
+        <div class="band-head">
+          <div>
+            <div class="eyebrow">
+              <span>FIVE SIMPLE STORIES / HOW IT WORKS WITHOUT ANY TRICKS</span>
+              <span data-help-slot="layer-toggle" data-help-label="Explain plain English vs engineer notes"></span>
+            </div>
+            <h2 class="band-title">The 5 plain-English ideas behind ZenGrep's speed and low memory</h2>
+            <p class="band-desc">Each card explains one core breakthrough in everyday language with a simple visual diagram. (Want technical computer-science formulas too? Click <strong>+ Engineer Notes</strong> in the top bar anytime.)</p>
+          </div>
+        </div>
+        <div class="chapter-stack" id="chapters-container"></div>
+      </div>
+    </section>
+
+    <section class="band" id="sec-replay">
+      <div class="shell">
+        <div class="band-head">
+          <div>
+            <div class="eyebrow">DON'T TAKE OUR WORD FOR IT / OPEN RECEIPTS</div>
+            <h2 class="band-title">Check our math in 0.2 seconds or run the race on your own computer</h2>
+          </div>
+          <button type="button" class="btn-pill" data-open-gh="bench/reproduce.py">Inspect Benchmark Script -&gt;</button>
+        </div>
+        <div class="chart-grid-2" style="margin-bottom:22px;">
+          <div class="panel">
+            <div class="eyebrow"><span>OPTION A / INSTANT RECEIPT CHECK (0.2 SECONDS)</span><span data-help-slot="replay-audit" data-help-label="Explain offline receipt check"></span></div>
+            <h3 class="panel-title">Double-check all 834 saved benchmark &amp; 64-char SHA-256 parity assertions</h3>
+            <p style="font-size:14px;color:var(--text-soft);">Recalculates every speedup ratio, median, CPU/RSS check, curve cross-consistency assertion, and exact-match digest across 21 paired A/B tables, 6 roofline points, and 20 full 64-character SHA-256 digests directly from the archived JSON artifacts.</p>
+            <div class="code-card"><pre class="code-pre" tabindex="0">cd ZenGrep
+python3 -B bench/reproduce.py --audit
+# Result: 834 artifact assertions passed across 21 paired A/B tables &amp; 20 SHA-256 digests.</pre></div>
+          </div>
+          <div class="panel">
+            <div class="eyebrow"><span>OPTION B / LIVE RACE ON YOUR OWN HARDWARE</span><span data-help-slot="replay-rerun" data-help-label="Explain running fresh benchmarks"></span></div>
+            <h3 class="panel-title">Build fresh test files and race ZenGrep on your own laptop</h3>
+            <p style="font-size:14px;color:var(--text-soft);">Run the quick 20-second check (64 MiB log + 5,000 files) or the full 1 GiB + 50,000-file reproduction in safe scratch space.</p>
+            <div class="code-card"><pre class="code-pre" tabindex="0">python3 -B bench/reproduce.py --quick
+python3 -B bench/reproduce.py --full --work-dir /var/tmp/zrg-replay
+zrg --doctor</pre></div>
+          </div>
+        </div>
+        <div class="eyebrow" style="margin-bottom:10px;">BACKGROUND READING &amp; OTHER TOOLS IN THIS COMPARISON</div>
+        <div class="bib-list" id="bib-container"></div>
+      </div>
+    </section>
+  </div>
+
+  <section id="view-github" class="band hidden-view">
+    <div class="shell">
+      <div class="band-head">
+        <div>
+          <div class="eyebrow">OFFLINE REPOSITORY SNAPSHOT / ZERO NETWORK REQUESTS</div>
+          <h1 class="band-title">Browse Key ZenGrep Source &amp; Benchmark Files</h1>
+          <p class="band-desc">Click any file on the left to inspect the embedded documentation, installer, benchmark replay kit, packaging manifests, or core source files completely offline.</p>
+        </div>
+        <button type="button" class="btn-pill" data-view-btn="guide">&lt;- Back to Plain-English Guide</button>
+      </div>
+      <div class="gh-layout">
+        <nav class="gh-tree" aria-label="Embedded repository files">
+          <div class="gh-box-head"><span>PedroACFerreira / ZenGrep</span><span style="color:var(--accent);">main</span></div>
+          <div id="gh-file-list"></div>
+        </nav>
+        <div class="gh-viewer">
+          <div class="gh-box-head"><span id="gh-current-path">README.md</span><button type="button" class="btn-pill" id="gh-copy-file-btn">Copy File</button></div>
+          <div id="gh-viewer-body"></div>
+        </div>
+        <aside class="gh-aside">
+          <div class="gh-box-head"><span>Project Summary</span></div>
+          <div class="gh-aside-body">
+            <p><strong>ZenGrep (zrg)</strong> - Up to 50x faster multi-word log search, 18x faster repeat project search (113x sorted on 50k, 224x on 100k), and lower memory than ripgrep across every benchmark.</p>
+            <div class="tag-list">
+              <span class="tag-pill">fast-search</span><span class="tag-pill">low-memory</span><span class="tag-pill">ripgrep-compatible</span><span class="tag-pill">ai-assistants</span><span class="tag-pill">linux-mac-wsl</span>
+            </div>
+            <div style="border-top:1px solid var(--border);padding-top:10px;">
+              <div style="font-weight:700;color:var(--text);">Quality Checks</div>
+              <div style="margin-top:4px;">Compatibility: <strong style="color:var(--accent);">Drop-in ripgrep 16.0.0 + POSIX grep</strong></div>
+              <div>Benchmark Audit: <strong style="color:var(--accent);">834 / 834 assertions verified</strong></div>
+              <div>License: <strong>MIT OR Unlicense (Free)</strong></div>
+            </div>
+            <div style="border-top:1px solid var(--border);padding-top:10px;">
+              <div style="font-weight:700;color:var(--text);margin-bottom:6px;">Codebase Breakdown</div>
+              <div class="lang-bar">
+                <span style="width:93%;background:var(--accent);"></span>
+                <span style="width:5%;background:var(--series-2);"></span>
+                <span style="width:2%;background:var(--series-3);"></span>
+              </div>
+              <div style="font-family:var(--font-mono);font-size:12px;margin-top:6px;">Rust 93% / Python 5% / Shell 2%</div>
+            </div>
+          </div>
+        </aside>
+      </div>
+    </div>
+  </section>
+  </main>
+
+  <footer class="footer">
+    <div class="shell footer-inner">
+      <span>ZenGrep (zrg) Plain-English Guide / Built on BurntSushi/ripgrep 16.0.0 (Free MIT OR Unlicense)</span>
+      <span>100% Offline Page / 10 Search Tools Measured &amp; Verified / Tap any ? for extra help</span>
+    </div>
+  </footer>
+
+  <script>
+/*__INLINE_DATA__*/
+  </script>
+  <script>
+/*__INLINE_APP__*/
+  </script>
+</body>
+</html>
