@@ -1,0 +1,18 @@
+[package]
+name = "zrg-grep-shim"
+version = "16.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license = "Unlicense OR MIT"
+description = "Portable POSIX/GNU grep, egrep, and fgrep drop-in accelerator shim for ZenGrep (zrg)"
+
+[features]
+default = ["pcre2"]
+pcre2 = []
+
+[[bin]]
+name = "zrg-grep-shim"
+path = "src/main.rs"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
