@@ -3,13 +3,19 @@ use bstr::ByteSlice;
 use grep_matcher::{LineMatchKind, Matcher};
 
 use crate::{
-    line_buffer::BinaryDetection,
+    line_buffer::{BinaryDetection, DEFAULT_BUFFER_CAPACITY},
     lines::{self, LineStep},
     searcher::{Config, Range, Searcher},
     sink::{
         Sink, SinkContext, SinkContextKind, SinkError, SinkFinish, SinkMatch,
     },
 };
+
+pub(crate) enum SliceProbe {
+    ZeroHits,
+    Unseeded,
+    Seeded(LineMatchKind),
+}
 
 enum FastMatchResult {
     Continue,
@@ -19,7 +25,7 @@ enum FastMatchResult {
 
 #[derive(Debug)]
 pub(crate) struct Core<'s, M: 's, S> {
-    config: &'s Config,
+    pub(crate) config: &'s Config,
     matcher: M,
     searcher: &'s Searcher,
     sink: S,
@@ -32,8 +38,58 @@ pub(crate) struct Core<'s, M: 's, S> {
     last_line_visited: usize,
     after_context_left: usize,
     has_sunk: bool,
+    force_context_break: bool,
+    before_ctx_checked_break: bool,
+    in_invert_span_cont: bool,
     has_matched: bool,
     count: u64,
+}
+
+#[doc(hidden)]
+#[inline]
+pub fn is_glibc_utf8(slice: &[u8]) -> bool {
+    if slice.is_utf8() {
+        return true;
+    }
+    let mut i = 0;
+    let n = slice.len();
+    while i < n {
+        let b0 = slice[i];
+        if b0 < 0x80 {
+            i += 1;
+            continue;
+        }
+        let need = match b0 {
+            0xC2..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            0xF8..=0xFB => 5,
+            0xFC..=0xFD => 6,
+            _ => return false,
+        };
+        if i + need > n {
+            return false;
+        }
+        let b1 = slice[i + 1];
+        let b1_ok = match b0 {
+            0xE0 => (0xA0..=0xBF).contains(&b1),
+            0xED => (0x80..=0x9F).contains(&b1),
+            0xF0 => (0x90..=0xBF).contains(&b1),
+            0xF8 => (0x88..=0xBF).contains(&b1),
+            0xFC => (0x84..=0xBF).contains(&b1),
+            _ => (0x80..=0xBF).contains(&b1),
+        };
+        if !b1_ok {
+            return false;
+        }
+        for k in 2..need {
+            if !(0x80..=0xBF).contains(&slice[i + k]) {
+                return false;
+            }
+        }
+        i += need;
+    }
+    true
 }
 
 impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
@@ -45,6 +101,17 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
     ) -> Core<'s, M, S> {
         let line_number =
             if searcher.config.line_number { Some(1) } else { None };
+        Self::new_with_offsets(searcher, matcher, sink, binary, 0, line_number)
+    }
+
+    pub(crate) fn new_with_offsets(
+        searcher: &'s Searcher,
+        matcher: M,
+        sink: S,
+        binary: bool,
+        absolute_byte_offset: u64,
+        line_number: Option<u64>,
+    ) -> Core<'s, M, S> {
         let core = Core {
             config: &searcher.config,
             matcher,
@@ -52,13 +119,16 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             sink,
             binary,
             pos: 0,
-            absolute_byte_offset: 0,
+            absolute_byte_offset,
             binary_byte_offset: None,
             line_number,
             last_line_counted: 0,
             last_line_visited: 0,
             after_context_left: 0,
             has_sunk: false,
+            force_context_break: false,
+            before_ctx_checked_break: false,
+            in_invert_span_cont: false,
             has_matched: false,
             count: 0,
         };
@@ -80,20 +150,9 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         self.pos = pos;
     }
 
-    fn count(&self) -> u64 {
-        self.count
-    }
-
-    fn increment_count(&mut self) {
-        self.count += 1;
-    }
-
     pub(crate) fn binary_byte_offset(&self) -> Option<u64> {
-        self.binary_byte_offset.map(|offset| offset as u64)
-    }
-
-    pub(crate) fn matcher(&self) -> &M {
-        &self.matcher
+        self.binary_byte_offset
+            .map(|offset| self.absolute_byte_offset + offset as u64)
     }
 
     pub(crate) fn matched(
@@ -112,13 +171,19 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
     }
 
     fn is_match(&self, line: &[u8]) -> Result<bool, S::Error> {
-        // We need to strip the line terminator here to match the
-        // semantics of line-by-line searching. Namely, regexes
-        // like `(?m)^$` can match at the final position beyond a
-        // line terminator, which is non-sensical in line oriented
-        // matching.
         let line = lines::without_terminator(line, self.config.line_term);
         self.matcher.is_match(line).map_err(S::Error::error_message)
+    }
+
+    pub(crate) fn increment_count(&mut self) {
+        self.count += 1;
+    }
+
+    pub(crate) fn find_raw(
+        &self,
+        slice: &[u8],
+    ) -> Result<Option<Range>, S::Error> {
+        self.matcher.find(slice).map_err(S::Error::error_message)
     }
 
     pub(crate) fn find(
@@ -128,11 +193,10 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         if self.has_exceeded_match_limit() {
             return Ok(None);
         }
-        match self.matcher().find(slice) {
-            Err(err) => Err(S::Error::error_message(err)),
-            Ok(None) => Ok(None),
-            Ok(Some(m)) => {
-                self.increment_count();
+        match self.find_raw(slice)? {
+            None => Ok(None),
+            Some(m) => {
+                self.count += 1;
                 Ok(Some(m))
             }
         }
@@ -153,12 +217,28 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         )
     }
 
+    pub(crate) fn finish_slice(&mut self) -> Result<(), S::Error> {
+        let byte_count = match self.binary_byte_offset {
+            Some(offset) if offset < self.pos => offset as u64,
+            _ => self.pos as u64,
+        };
+        self.finish(byte_count, self.binary_byte_offset())
+    }
+
     pub(crate) fn match_by_line(
         &mut self,
         buf: &[u8],
     ) -> Result<bool, S::Error> {
+        self.match_by_line_seeded(buf, None)
+    }
+
+    pub(crate) fn match_by_line_seeded(
+        &mut self,
+        buf: &[u8],
+        seed: Option<LineMatchKind>,
+    ) -> Result<bool, S::Error> {
         if self.is_line_by_line_fast() {
-            match self.match_by_line_fast(buf)? {
+            match self.match_by_line_fast(buf, seed)? {
                 FastMatchResult::SwitchToSlow => self.match_by_line_slow(buf),
                 FastMatchResult::Continue => Ok(true),
                 FastMatchResult::Stop => Ok(false),
@@ -171,6 +251,20 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
     pub(crate) fn roll(&mut self, buf: &[u8]) -> usize {
         let consumed = if self.config.max_context() == 0 {
             buf.len()
+        } else if self.gnu_utf8_active() {
+            let context_start = if self.config.before_context == 0 {
+                buf.len()
+            } else {
+                lines::preceding(
+                    buf,
+                    self.config.line_term.as_byte(),
+                    self.config.before_context - 1,
+                )
+            };
+            if self.has_sunk && self.last_line_visited < context_start {
+                self.force_context_break = true;
+            }
+            std::cmp::max(context_start, self.last_line_visited)
         } else {
             // It might seem like all we need to care about here is just
             // the "before context," but in order to sink the context
@@ -198,11 +292,22 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         consumed
     }
 
+    pub(crate) fn detect_initial_binary(
+        &mut self,
+        slice: &[u8],
+    ) -> Result<bool, S::Error> {
+        let upto = slice.len().min(DEFAULT_BUFFER_CAPACITY);
+        self.detect_binary(slice, &Range::new(0, upto))
+    }
+
     pub(crate) fn detect_binary(
         &mut self,
         buf: &[u8],
         range: &Range,
     ) -> Result<bool, S::Error> {
+        if !self.binary {
+            return Ok(false);
+        }
         if self.binary_byte_offset.is_some() {
             return Ok(self.config.binary.quit_byte().is_some());
         }
@@ -214,7 +319,7 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         if let Some(i) = buf[*range].find_byte(binary_byte) {
             let offset = range.start() + i;
             self.binary_byte_offset = Some(offset);
-            if !self.binary_data(offset as u64)? {
+            if !self.binary_data(self.absolute_byte_offset + offset as u64)? {
                 return Ok(true);
             }
             Ok(self.config.binary.quit_byte().is_some())
@@ -228,7 +333,7 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         buf: &[u8],
         upto: usize,
     ) -> Result<bool, S::Error> {
-        if self.config.before_context == 0 {
+        if self.config.before_context == 0 || self.last_line_visited >= upto {
             return Ok(true);
         }
         let range = Range::new(self.last_line_visited, upto);
@@ -248,11 +353,29 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             range.start(),
             range.end(),
         );
+        if self.gnu_utf8_active() {
+            if !self.sink_break_context(range.start())? {
+                return Ok(false);
+            }
+            self.before_ctx_checked_break = true;
+            while let Some(line) = stepper.next_match(buf) {
+                if !is_glibc_utf8(&buf[line]) {
+                    if !self.sink.utf8_binary_line(&self.searcher)? {
+                        return Ok(false);
+                    }
+                    continue;
+                }
+                if !self.sink_context_line(buf, &line, SinkContextKind::Before)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
         while let Some(line) = stepper.next_match(buf) {
             if !self.sink_break_context(line.start())? {
                 return Ok(false);
             }
-            if !self.sink_before_context(buf, &line)? {
+            if !self.sink_context_line(buf, &line, SinkContextKind::Before)? {
                 return Ok(false);
             }
         }
@@ -264,7 +387,7 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         buf: &[u8],
         upto: usize,
     ) -> Result<bool, S::Error> {
-        if self.after_context_left == 0 {
+        if self.after_context_left == 0 || self.last_line_visited >= upto {
             return Ok(true);
         }
         let exceeded_match_limit = self.has_exceeded_match_limit();
@@ -275,7 +398,9 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             range.end(),
         );
         while let Some(line) = stepper.next_match(buf) {
-            if exceeded_match_limit
+            if !self.config.strict_after_context_on_limit
+                && exceeded_match_limit
+                && !self.searcher.multi_line_with_matcher(&self.matcher)
                 && self.is_match(&buf[line])? != self.config.invert_match
             {
                 let after_context_left = self.after_context_left;
@@ -284,7 +409,7 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
                     return Ok(false);
                 }
                 self.after_context_left = after_context_left - 1;
-            } else if !self.sink_after_context(buf, &line)? {
+            } else if !self.sink_context_line(buf, &line, SinkContextKind::After)? {
                 return Ok(false);
             }
             if self.after_context_left == 0 {
@@ -306,7 +431,7 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             range.end(),
         );
         while let Some(line) = stepper.next_match(buf) {
-            if !self.sink_other_context(buf, &line)? {
+            if !self.sink_context_line(buf, &line, SinkContextKind::Other)? {
                 return Ok(false);
             }
         }
@@ -322,10 +447,12 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             range.start(),
             range.end(),
         );
+        self.in_invert_span_cont = false;
         while let Some(line) = stepper.next_match(buf) {
             let exhausted = self.has_exceeded_match_limit()
                 && self.after_context_left == 0;
             if exhausted && !self.config.passthru {
+                self.in_invert_span_cont = false;
                 return Ok(false);
             }
             let matched = !exhausted && self.is_match(&buf[line])?;
@@ -335,25 +462,60 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
                 && matched != self.config.invert_match;
             if success {
                 self.has_matched = true;
-                self.increment_count();
-                if !self.before_context_by_line(buf, line.start())? {
-                    return Ok(false);
+                self.count += 1;
+                if !self.in_invert_span_cont {
+                    if self.gnu_utf8_active()
+                        && self.config.max_context() > 0
+                        && !self.after_context_by_line(buf, line.start())?
+                    {
+                        self.in_invert_span_cont = false;
+                        return Ok(false);
+                    }
+                    if !self.before_context_by_line(buf, line.start())? {
+                        self.in_invert_span_cont = false;
+                        return Ok(false);
+                    }
                 }
                 if !self.sink_matched(buf, &line)? {
+                    self.in_invert_span_cont = false;
                     return Ok(false);
                 }
-            } else if self.after_context_left >= 1 {
-                if !self.sink_after_context(buf, &line)? {
-                    return Ok(false);
+                if self.config.invert_match {
+                    self.in_invert_span_cont = true;
                 }
-            } else if self.config.passthru {
-                if !self.sink_other_context(buf, &line)? {
+            } else {
+                self.in_invert_span_cont = false;
+                if self.after_context_left >= 1 {
+                    if self.gnu_utf8_active() {
+                        if !self.after_context_by_line(buf, line.end())? {
+                            return Ok(false);
+                        }
+                    } else if !self.sink_context_line(
+                        buf,
+                        &line,
+                        SinkContextKind::After,
+                    )? {
+                        return Ok(false);
+                    }
+                } else if self.config.passthru
+                    && !self.sink_context_line(
+                        buf,
+                        &line,
+                        SinkContextKind::Other,
+                    )?
+                {
                     return Ok(false);
                 }
             }
             if self.config.stop_on_nonmatch && !success && self.has_matched {
+                self.in_invert_span_cont = false;
                 return Ok(false);
             }
+        }
+        self.in_invert_span_cont = false;
+        if self.gnu_utf8_active() && !self.after_context_by_line(buf, buf.len())?
+        {
+            return Ok(false);
         }
         Ok(true)
     }
@@ -361,26 +523,25 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
     fn match_by_line_fast(
         &mut self,
         buf: &[u8],
+        mut seed: Option<LineMatchKind>,
     ) -> Result<FastMatchResult, S::Error> {
         use FastMatchResult::*;
 
         debug_assert!(!self.config.passthru);
         while !buf[self.pos()..].is_empty() {
+            if self.has_exceeded_match_limit() && self.after_context_left == 0 {
+                break;
+            }
             if self.config.stop_on_nonmatch && self.has_matched {
                 return Ok(SwitchToSlow);
             }
             if self.config.invert_match {
                 if !self.match_by_line_fast_invert(buf)? {
-                    // `match_by_line_fast_invert` returns `false` only
-                    // when a sink returned `false`. Stop entirely
-                    // instead of going on to the trailing
-                    // `after_context_by_line` below, which would call
-                    // the sink again for the same lines.
                     return Ok(Stop);
                 }
-            } else if let Some(line) = self.find_by_line_fast(buf)? {
+            } else if let Some(line) = self.find_by_line_fast(buf, &mut seed)? {
                 self.has_matched = true;
-                self.increment_count();
+                self.count += 1;
                 if self.config.max_context() > 0 {
                     if !self.after_context_by_line(buf, line.start())? {
                         return Ok(Stop);
@@ -414,7 +575,14 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
     ) -> Result<bool, S::Error> {
         assert!(self.config.invert_match);
 
-        let invert_match = match self.find_by_line_fast(buf)? {
+        if self.has_exceeded_match_limit() {
+            let end = buf.len();
+            let ok = self.after_context_by_line(buf, end)?;
+            self.set_pos(end);
+            return Ok(ok);
+        }
+
+        let invert_match = match self.find_by_line_fast(buf, &mut None)? {
             None => {
                 let range = Range::new(self.pos(), buf.len());
                 self.set_pos(range.end());
@@ -441,21 +609,20 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             invert_match.start(),
             invert_match.end(),
         );
+        self.in_invert_span_cont = false;
         while let Some(line) = stepper.next_match(buf) {
             if self.has_exceeded_match_limit() {
-                // The match limit was already reached, e.g. at the end
-                // of the previous buffer with after-context still owed.
-                // Don't sink more lines as matches; return `true` so
-                // that the caller falls through to the trailing
-                // `after_context_by_line`, which decides match or
-                // context with the real matcher.
+                self.in_invert_span_cont = false;
                 return Ok(true);
             }
-            self.increment_count();
+            self.count += 1;
             if !self.sink_matched(buf, &line)? {
+                self.in_invert_span_cont = false;
                 return Ok(false);
             }
+            self.in_invert_span_cont = true;
         }
+        self.in_invert_span_cont = false;
         Ok(true)
     }
 
@@ -463,6 +630,7 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
     fn find_by_line_fast(
         &mut self,
         buf: &[u8],
+        seed: &mut Option<LineMatchKind>,
     ) -> Result<Option<Range>, S::Error> {
         debug_assert!(!self.searcher.multi_line_with_matcher(&self.matcher));
         debug_assert!(self.is_line_by_line_fast());
@@ -472,7 +640,11 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             if self.has_exceeded_match_limit() {
                 return Ok(None);
             }
-            match self.matcher.find_candidate_line(&buf[pos..]) {
+            let cand = match seed.take() {
+                Some(kind) => Ok(Some(kind)),
+                None => self.matcher.find_candidate_line(&buf[pos..]),
+            };
+            match cand {
                 Err(err) => return Err(S::Error::error_message(err)),
                 Ok(None) => return Ok(None),
                 Ok(Some(LineMatchKind::Confirmed(i))) => {
@@ -506,18 +678,70 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
     }
 
     #[inline(always)]
+    fn gnu_utf8_active(&self) -> bool {
+        self.config.gnu_utf8_line_check
+            && (self.config.binary.convert_byte().is_some()
+                || self.config.binary.quit_byte().is_some()
+                || self.config.line_term.as_byte() == 0)
+    }
+
+    #[inline]
+    fn sink_gnu_utf8_binary_match(&mut self) -> Result<bool, S::Error> {
+        if !self.sink.utf8_binary_line(&self.searcher)? {
+            return Ok(false);
+        }
+        self.has_sunk = true;
+        self.after_context_left = self.config.after_context;
+        if self.config.after_context == 0
+            && self.config.before_context > 0
+            && self.last_line_visited == 0
+        {
+            self.force_context_break = true;
+        }
+        Ok(true)
+    }
+
+    #[inline(always)]
     fn sink_matched(
         &mut self,
         buf: &[u8],
         range: &Range,
     ) -> Result<bool, S::Error> {
+        let already_checked_break =
+            std::mem::replace(&mut self.before_ctx_checked_break, false)
+                || self.in_invert_span_cont;
         if self.binary && self.detect_binary(buf, range)? {
             return Ok(false);
         }
-        if !self.sink_break_context(range.start())? {
+        if !already_checked_break
+            && !self.sink_break_context(range.start())?
+        {
             return Ok(false);
         }
+        if self.gnu_utf8_active() && !is_glibc_utf8(&buf[*range]) {
+            return self.sink_gnu_utf8_binary_match();
+        }
         self.count_lines(buf, range.start());
+        if self.config.gnu_utf8_only_match_check && !self.config.invert_match {
+            let trimmed_len = lines::without_terminator(
+                &buf[*range],
+                self.config.line_term,
+            )
+            .len();
+            let capped = &buf[..range.start() + trimmed_len];
+            if let Some(m0) = self
+                .matcher
+                .find_at(capped, range.start())
+                .map_err(S::Error::error_message)?
+            {
+                if m0.start() < range.end()
+                    && !is_glibc_utf8(&capped[m0.start()..m0.end()])
+                {
+                    self.searcher.set_gnu_only_matching_binary_hit();
+                    return self.sink_gnu_utf8_binary_match();
+                }
+            }
+        }
         let offset = self.absolute_byte_offset + range.start() as u64;
         let linebuf = &buf[*range];
         let keepgoing = self.sink.matched(
@@ -537,95 +761,49 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         self.last_line_visited = range.end();
         self.after_context_left = self.config.after_context;
         self.has_sunk = true;
+        self.force_context_break = false;
         Ok(true)
     }
 
-    fn sink_before_context(
+    fn sink_context_line(
         &mut self,
         buf: &[u8],
         range: &Range,
+        kind: SinkContextKind,
     ) -> Result<bool, S::Error> {
+        let is_after = kind == SinkContextKind::After;
+        if is_after {
+            assert!(self.after_context_left >= 1);
+        }
         if self.binary && self.detect_binary(buf, range)? {
             return Ok(false);
         }
+        if is_after && self.gnu_utf8_active() && !is_glibc_utf8(&buf[*range]) {
+            if !self.sink.utf8_binary_line(&self.searcher)? {
+                return Ok(false);
+            }
+            self.after_context_left = 0;
+            return Ok(true);
+        }
         self.count_lines(buf, range.start());
         let offset = self.absolute_byte_offset + range.start() as u64;
-        let keepgoing = self.sink.context(
+        if !self.sink.context(
             &self.searcher,
             &SinkContext {
                 #[cfg(test)]
                 line_term: self.config.line_term,
                 bytes: &buf[*range],
-                kind: SinkContextKind::Before,
+                kind,
                 absolute_byte_offset: offset,
                 line_number: self.line_number,
             },
-        )?;
-        if !keepgoing {
+        )? {
             return Ok(false);
         }
         self.last_line_visited = range.end();
-        self.has_sunk = true;
-        Ok(true)
-    }
-
-    fn sink_after_context(
-        &mut self,
-        buf: &[u8],
-        range: &Range,
-    ) -> Result<bool, S::Error> {
-        assert!(self.after_context_left >= 1);
-
-        if self.binary && self.detect_binary(buf, range)? {
-            return Ok(false);
+        if is_after {
+            self.after_context_left -= 1;
         }
-        self.count_lines(buf, range.start());
-        let offset = self.absolute_byte_offset + range.start() as u64;
-        let keepgoing = self.sink.context(
-            &self.searcher,
-            &SinkContext {
-                #[cfg(test)]
-                line_term: self.config.line_term,
-                bytes: &buf[*range],
-                kind: SinkContextKind::After,
-                absolute_byte_offset: offset,
-                line_number: self.line_number,
-            },
-        )?;
-        if !keepgoing {
-            return Ok(false);
-        }
-        self.last_line_visited = range.end();
-        self.after_context_left -= 1;
-        self.has_sunk = true;
-        Ok(true)
-    }
-
-    fn sink_other_context(
-        &mut self,
-        buf: &[u8],
-        range: &Range,
-    ) -> Result<bool, S::Error> {
-        if self.binary && self.detect_binary(buf, range)? {
-            return Ok(false);
-        }
-        self.count_lines(buf, range.start());
-        let offset = self.absolute_byte_offset + range.start() as u64;
-        let keepgoing = self.sink.context(
-            &self.searcher,
-            &SinkContext {
-                #[cfg(test)]
-                line_term: self.config.line_term,
-                bytes: &buf[*range],
-                kind: SinkContextKind::Other,
-                absolute_byte_offset: offset,
-                line_number: self.line_number,
-            },
-        )?;
-        if !keepgoing {
-            return Ok(false);
-        }
-        self.last_line_visited = range.end();
         self.has_sunk = true;
         Ok(true)
     }
@@ -634,7 +812,9 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         &mut self,
         start_of_line: usize,
     ) -> Result<bool, S::Error> {
-        let is_gap = self.last_line_visited < start_of_line;
+        let is_gap =
+            self.force_context_break || self.last_line_visited < start_of_line;
+        self.force_context_break = false;
         let any_context =
             self.config.before_context > 0 || self.config.after_context > 0;
 
@@ -651,39 +831,39 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
                 return;
             }
             let slice = &buf[self.last_line_counted..upto];
-            let count = lines::count(slice, self.config.line_term.as_byte());
-            *line_number += count;
+            *line_number +=
+                lines::count(slice, self.config.line_term.as_byte());
             self.last_line_counted = upto;
         }
     }
 
     fn is_line_by_line_fast(&self) -> bool {
         debug_assert!(!self.searcher.multi_line_with_matcher(&self.matcher));
-
-        if self.config.passthru {
-            return false;
-        }
-        if self.config.stop_on_nonmatch && self.has_matched {
-            return false;
-        }
-        if let Some(line_term) = self.matcher.line_terminator() {
-            if line_term == self.config.line_term {
-                return true;
-            }
-        }
-        if let Some(non_matching) = self.matcher.non_matching_bytes() {
-            // If the line terminator is CRLF, we don't actually need to care
-            // whether the regex can match `\r` or not. Namely, a `\r` is
-            // neither necessary nor sufficient to terminate a line. A `\n` is
-            // always required.
-            if non_matching.contains(self.config.line_term.as_byte()) {
-                return true;
-            }
-        }
-        false
+        !self.config.passthru
+            && !(self.config.stop_on_nonmatch && self.has_matched)
+            && self.searcher.matcher_is_single_line(&self.matcher)
     }
 
-    fn has_exceeded_match_limit(&self) -> bool {
-        self.config.max_matches.map_or(false, |limit| self.count() >= limit)
+    pub(crate) fn has_exceeded_match_limit(&self) -> bool {
+        self.config.max_matches.is_some_and(|limit| self.count >= limit)
+    }
+
+    #[inline]
+    pub(crate) fn probe_slice(
+        &self,
+        slice: &[u8],
+    ) -> Result<SliceProbe, S::Error> {
+        if self.config.invert_match
+            || self.sink.binary_offset_needed_without_match()
+            || !self.is_line_by_line_fast()
+            || self.has_exceeded_match_limit()
+        {
+            return Ok(SliceProbe::Unseeded);
+        }
+        match self.matcher.find_candidate_line(slice) {
+            Err(err) => Err(S::Error::error_message(err)),
+            Ok(None) => Ok(SliceProbe::ZeroHits),
+            Ok(Some(kind)) => Ok(SliceProbe::Seeded(kind)),
+        }
     }
 }

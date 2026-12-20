@@ -172,39 +172,26 @@ pub fn is_readable_stdin() -> bool {
 
     #[cfg(unix)]
     fn imp() -> bool {
-        use std::{
-            fs::File,
-            os::{fd::AsFd, unix::fs::FileTypeExt},
-        };
+        use std::os::fd::{AsFd, AsRawFd};
 
         let stdin = std::io::stdin();
-        let fd = match stdin.as_fd().try_clone_to_owned() {
-            Ok(fd) => fd,
-            Err(err) => {
-                log::debug!(
-                    "for heuristic stdin detection on Unix, \
-                     could not clone stdin file descriptor \
-                     (thus assuming stdin is not readable): {err}",
-                );
-                return false;
-            }
-        };
-        let file = File::from(fd);
-        let md = match file.metadata() {
-            Ok(md) => md,
-            Err(err) => {
-                log::debug!(
-                    "for heuristic stdin detection on Unix, \
-                     could not get file metadata for stdin \
-                     (thus assuming stdin is not readable): {err}",
-                );
-                return false;
-            }
-        };
-        let ft = md.file_type();
-        let is_file = ft.is_file();
-        let is_fifo = ft.is_fifo();
-        let is_socket = ft.is_socket();
+        let raw_fd = stdin.as_fd().as_raw_fd();
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: `raw_fd` is borrowed from `stdin` for the duration of this
+        // call and `st` points to writable `libc::stat` storage.
+        if unsafe { libc::fstat(raw_fd, st.as_mut_ptr()) } != 0 {
+            let err = std::io::Error::last_os_error();
+            log::debug!(
+                "for heuristic stdin detection on Unix, \
+                 could not get file metadata for stdin \
+                 (thus assuming stdin is not readable): {err}",
+            );
+            return false;
+        }
+        let mode = unsafe { st.assume_init_ref() }.st_mode & libc::S_IFMT;
+        let is_file = mode == libc::S_IFREG;
+        let is_fifo = mode == libc::S_IFIFO;
+        let is_socket = mode == libc::S_IFSOCK;
         let is_readable = is_file || is_fifo || is_socket;
         log::debug!(
             "for heuristic stdin detection on Unix, \
@@ -247,49 +234,4 @@ pub fn is_readable_stdin() -> bool {
     }
 
     !std::io::stdin().is_terminal() && imp()
-}
-
-/// Returns true if and only if stdin is believed to be connected to a tty
-/// or a console.
-///
-/// Note that this is now just a wrapper around
-/// [`std::io::IsTerminal`](https://doc.rust-lang.org/std/io/trait.IsTerminal.html).
-/// Callers should prefer using the `IsTerminal` trait directly. This routine
-/// is deprecated and will be removed in the next semver incompatible release.
-#[deprecated(since = "0.1.10", note = "use std::io::IsTerminal instead")]
-pub fn is_tty_stdin() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdin().is_terminal()
-}
-
-/// Returns true if and only if stdout is believed to be connected to a tty
-/// or a console.
-///
-/// This is useful for when you want your command line program to produce
-/// different output depending on whether it's printing directly to a user's
-/// terminal or whether it's being redirected somewhere else. For example,
-/// implementations of `ls` will often show one item per line when stdout is
-/// redirected, but will condensed output when printing to a tty.
-///
-/// Note that this is now just a wrapper around
-/// [`std::io::IsTerminal`](https://doc.rust-lang.org/std/io/trait.IsTerminal.html).
-/// Callers should prefer using the `IsTerminal` trait directly. This routine
-/// is deprecated and will be removed in the next semver incompatible release.
-#[deprecated(since = "0.1.10", note = "use std::io::IsTerminal instead")]
-pub fn is_tty_stdout() -> bool {
-    use std::io::IsTerminal;
-    std::io::stdout().is_terminal()
-}
-
-/// Returns true if and only if stderr is believed to be connected to a tty
-/// or a console.
-///
-/// Note that this is now just a wrapper around
-/// [`std::io::IsTerminal`](https://doc.rust-lang.org/std/io/trait.IsTerminal.html).
-/// Callers should prefer using the `IsTerminal` trait directly. This routine
-/// is deprecated and will be removed in the next semver incompatible release.
-#[deprecated(since = "0.1.10", note = "use std::io::IsTerminal instead")]
-pub fn is_tty_stderr() -> bool {
-    use std::io::IsTerminal;
-    std::io::stderr().is_terminal()
 }

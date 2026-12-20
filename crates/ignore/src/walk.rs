@@ -18,7 +18,6 @@ use crate::{
     Error, PartialErrorBuilder,
     dir::{Ignore, IgnoreBuilder},
     gitignore::GitignoreBuilder,
-    incremental::{IncrementalIgnore, IncrementalIgnoreOptions},
     overrides::Override,
     types::Types,
 };
@@ -31,9 +30,17 @@ use crate::{
 pub struct DirEntry {
     dent: DirEntryInner,
     err: Option<Error>,
+    known_len: Option<u64>,
 }
 
 impl DirEntry {
+    /// Returns a recently observed non-zero regular-file byte length when one
+    /// was already gathered without issuing an extra metadata syscall.
+    #[inline]
+    pub fn known_len(&self) -> Option<u64> {
+        self.known_len
+    }
+
     /// The full path that this entry represents.
     pub fn path(&self) -> &Path {
         self.dent.path()
@@ -105,15 +112,27 @@ impl DirEntry {
     }
 
     fn new_stdin() -> DirEntry {
-        DirEntry { dent: DirEntryInner::Stdin, err: None }
+        DirEntry { dent: DirEntryInner::Stdin, err: None, known_len: None }
     }
 
     fn new_walkdir(dent: walkdir::DirEntry, err: Option<Error>) -> DirEntry {
-        DirEntry { dent: DirEntryInner::Walkdir(dent), err }
+        let known_len = if dent.depth() == 0 && dent.file_type().is_file() {
+            dent.metadata()
+                .ok()
+                .and_then(|m| (m.len() > 0).then_some(m.len()))
+        } else {
+            None
+        };
+        DirEntry { dent: DirEntryInner::Walkdir(dent), err, known_len }
     }
 
     fn new_raw(dent: DirEntryRaw, err: Option<Error>) -> DirEntry {
-        DirEntry { dent: DirEntryInner::Raw(dent), err }
+        #[cfg(windows)]
+        let known_len = (dent.ty.is_file() && dent.metadata.len() > 0)
+            .then(|| dent.metadata.len());
+        #[cfg(not(windows))]
+        let known_len = dent.known_len;
+        DirEntry { dent: DirEntryInner::Raw(dent), err, known_len }
     }
 }
 
@@ -249,6 +268,9 @@ struct DirEntryRaw {
     /// The underlying inode number (Unix only).
     #[cfg(unix)]
     ino: u64,
+    /// Cached non-zero regular-file byte length when `stat` already ran.
+    #[cfg(not(windows))]
+    known_len: Option<u64>,
     /// The underlying metadata (Windows only). We store this on Windows
     /// because this comes for free while reading a directory.
     #[cfg(windows)]
@@ -368,6 +390,7 @@ impl DirEntryRaw {
             follow_link: false,
             depth,
             ino: ent.ino(),
+            known_len: None,
         })
     }
 
@@ -375,9 +398,9 @@ impl DirEntryRaw {
     // (e.g. wasm32).
     #[cfg(not(any(windows, unix)))]
     fn from_entry_os(
-        depth: usize,
-        ent: &fs::DirEntry,
-        ty: fs::FileType,
+        _depth: usize,
+        _ent: &fs::DirEntry,
+        _ty: fs::FileType,
     ) -> Result<DirEntryRaw, Error> {
         Err(Error::Io(io::Error::new(
             io::ErrorKind::Other,
@@ -412,12 +435,14 @@ impl DirEntryRaw {
 
         let md = fs::metadata(&pb)
             .map_err(|err| Error::Io(err).with_depth(depth).with_path(&pb))?;
+        let known_len = (md.is_file() && md.len() > 0).then(|| md.len());
         Ok(DirEntryRaw {
             path: pb,
             ty: md.file_type(),
             follow_link: link,
             depth,
             ino: md.ino(),
+            known_len,
         })
     }
 
@@ -431,6 +456,8 @@ impl DirEntryRaw {
 
         let md = fs::symlink_metadata(path)
             .map_err(|err| Error::Io(err).with_depth(depth).with_path(path))?;
+        #[cfg(not(windows))]
+        let known_len = (md.is_file() && md.len() > 0).then(|| md.len());
         Ok(DirEntryRaw {
             path: path.to_path_buf(),
             ty: md.file_type(),
@@ -438,6 +465,8 @@ impl DirEntryRaw {
             depth,
             #[cfg(unix)]
             ino: md.ino(),
+            #[cfg(not(windows))]
+            known_len,
             #[cfg(windows)]
             metadata: md,
         })
@@ -447,9 +476,9 @@ impl DirEntryRaw {
     // (e.g. wasm32).
     #[cfg(not(any(windows, unix)))]
     fn from_path(
-        depth: usize,
-        pb: PathBuf,
-        link: bool,
+        _depth: usize,
+        _pb: PathBuf,
+        _link: bool,
     ) -> Result<DirEntryRaw, Error> {
         Err(Error::Io(io::Error::new(
             io::ErrorKind::Other,
@@ -657,62 +686,13 @@ impl WalkBuilder {
             its,
             it: None,
             ig_root: ig_root.clone(),
-            ig: ig_root.clone(),
+            ig: ig_root,
+            ig_stack: Vec::new(),
             max_depth: self.max_depth,
             max_filesize: self.max_filesize,
             skip: self.skip.clone(),
             filter: self.filter.clone(),
         }
-    }
-
-    /// Build matchers for checking paths against ignore files without
-    /// recursively walking the configured roots.
-    ///
-    /// The returned matchers use the path-based filtering configuration
-    /// on this builder, including glob overrides, file type selections,
-    /// parent ignore files, `.ignore`, `.gitignore`, global Git
-    /// ignore files, explicitly added ignore files and custom ignore
-    /// file names. For example, ripgrep configures `.rgignore` via
-    /// [`WalkBuilder::add_custom_ignore_filename`]. Minimum and maximum depth
-    /// limits, maximum file size and hidden-file filtering are also applied.
-    /// Other options that only control traversal or require a directory entry,
-    /// such as custom entry predicates, are not applied.
-    ///
-    /// One matcher is returned for each configured path, in the same order as
-    /// the paths were added to this builder. Each matcher accepts paths
-    /// relative to its own [`IncrementalIgnore::root`]. The matcher for the
-    /// special `-` path representing standard input always returns a non-match
-    /// for all inputs.
-    ///
-    /// Ignore matchers are loaded lazily and cached by directory.
-    /// Thus, the first query may read ignore files from the root and
-    /// its parents, while later queries reuse the compiled matchers.
-    /// Errors encountered while loading ignore files are returned by
-    /// [`IncrementalIgnore::matched_with_errors`]. Once an ignore file has
-    /// been loaded, changes to it are not observed. Build new matchers to
-    /// reload changed ignore files.
-    ///
-    /// Matchers built together share the builder's base ignore configuration
-    /// and compiled parent matchers.
-    pub fn build_matchers(&self) -> Vec<IncrementalIgnore> {
-        let ignore = self.build_ignore();
-        let options = IncrementalIgnoreOptions {
-            min_depth: self.min_depth,
-            max_depth: self.max_depth,
-            max_filesize: self.max_filesize,
-            hidden: self.ig_builder.is_hidden(),
-            follow_links: self.follow_links,
-        };
-        self.paths
-            .iter()
-            .map(move |path| {
-                IncrementalIgnore::new(
-                    path.clone(),
-                    ignore.clone(),
-                    options.clone(),
-                )
-            })
-            .collect()
     }
 
     /// Build a new `WalkParallel` iterator.
@@ -1145,6 +1125,7 @@ pub struct Walk {
     it: Option<WalkEventIter>,
     ig_root: Ignore,
     ig: Ignore,
+    ig_stack: Vec<Ignore>,
     max_depth: Option<usize>,
     max_filesize: Option<u64>,
     skip: Option<Arc<Handle>>,
@@ -1172,7 +1153,7 @@ impl Walk {
         WalkBuilder::from_iter(paths).build()
     }
 
-    fn skip_entry(&self, ent: &DirEntry) -> Result<bool, Error> {
+    fn skip_entry(&self, ent: &mut DirEntry) -> Result<bool, Error> {
         if ent.depth() == 0 {
             return Ok(false);
         }
@@ -1193,12 +1174,17 @@ impl Walk {
                 return Ok(true);
             }
         }
-        if self.max_filesize.is_some() && !ent.is_dir() {
-            if skip_filesize(
-                self.max_filesize.unwrap(),
-                ent.path(),
-                &ent.metadata().ok(),
-            ) {
+        if let Some(max_fs) = self.max_filesize
+            && !ent.is_dir()
+        {
+            let md = ent.metadata().ok();
+            if let Some(ref m) = md
+                && m.is_file()
+                && m.len() > 0
+            {
+                ent.known_len = Some(m.len());
+            }
+            if skip_filesize(max_fs, ent.path(), &md) {
                 return Ok(true);
             }
         }
@@ -1227,6 +1213,7 @@ impl Iterator for Walk {
                         }
                         Some((path, Some(it))) => {
                             self.it = Some(it);
+                            self.ig_stack.clear();
                             if path.is_dir() {
                                 let (ig, err) = self.ig_root.add_parents(path);
                                 self.ig = ig;
@@ -1262,36 +1249,35 @@ impl Iterator for Walk {
                     return Some(Err(Error::from_walkdir(err)));
                 }
                 Ok(WalkEvent::Exit) => {
-                    self.ig = self.ig.parent().unwrap();
+                    if let Some(prev) = self.ig_stack.pop() {
+                        self.ig = prev;
+                    }
                 }
                 Ok(WalkEvent::Dir(ent)) => {
                     let mut ent = DirEntry::new_walkdir(ent, None);
-                    let should_skip = match self.skip_entry(&ent) {
+                    let should_skip = match self.skip_entry(&mut ent) {
                         Err(err) => return Some(Err(err)),
                         Ok(should_skip) => should_skip,
                     };
                     if should_skip {
                         self.it.as_mut().unwrap().it.skip_current_dir();
-                        // Still need to push this on the stack because
+                        // Still need to push onto the stack because
                         // we'll get a WalkEvent::Exit event for this dir.
-                        // Its ignore files cannot apply to any visited entry.
-                        let (igtmp, _) =
-                            self.ig.add_child_with_entries(ent.path(), &[]);
-                        self.ig = igtmp;
+                        self.ig_stack.push(self.ig.clone());
                         continue;
                     }
-                    let (igtmp, err) = if self.max_depth == Some(ent.depth()) {
-                        self.ig.add_child_with_entries(ent.path(), &[])
-                    } else {
-                        self.ig.add_child(ent.path())
-                    };
-                    self.ig = igtmp;
+                    if self.max_depth == Some(ent.depth()) {
+                        self.ig_stack.push(self.ig.clone());
+                        return Some(Ok(ent));
+                    }
+                    let (igtmp, err) = self.ig.add_child(ent.path());
+                    self.ig_stack.push(std::mem::replace(&mut self.ig, igtmp));
                     ent.err = err;
                     return Some(Ok(ent));
                 }
                 Ok(WalkEvent::File(ent)) => {
-                    let ent = DirEntry::new_walkdir(ent, None);
-                    let should_skip = match self.skip_entry(&ent) {
+                    let mut ent = DirEntry::new_walkdir(ent, None);
+                    let should_skip = match self.skip_entry(&mut ent) {
                         Err(err) => return Some(Err(err)),
                         Ok(should_skip) => should_skip,
                     };
@@ -1544,21 +1530,33 @@ impl WalkParallel {
                 return;
             }
         }
+        let all_leaf = stack.iter().all(|m| {
+            matches!(m, Message::Work(w) if w.is_symlink() || !w.is_dir())
+        });
+        let threads = if all_leaf {
+            threads.min(stack.len()).max(1)
+        } else {
+            threads.max(1)
+        };
         // Create the workers and then wait for them to finish.
         let quit_now = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new(AtomicUsize::new(threads));
+        let parkers: Arc<OnceLock<Box<[std::thread::Thread]>>> =
+            Arc::new(OnceLock::new());
         let stacks = Stack::new_for_each_thread(threads, stack);
         // Collect all of the workers first. In the case that
         // `builder.build()` panics, we want that to happen and
         // propagate before we actually start to run any of the
         // workers.
-        let workers: Vec<_> = stacks
+        let mut workers: Vec<_> = stacks
             .into_iter()
             .map(|stack| Worker {
                 visitor: builder.build(),
                 stack,
                 quit_now: quit_now.clone(),
                 active_workers: active_workers.clone(),
+                num_workers: threads,
+                parkers: parkers.clone(),
                 max_depth: self.max_depth,
                 min_depth: self.min_depth,
                 max_filesize: self.max_filesize,
@@ -1567,11 +1565,32 @@ impl WalkParallel {
                 filter: self.filter.clone(),
             })
             .collect();
+        let worker0 = workers.remove(0);
+        if workers.is_empty() {
+            worker0.run();
+            return;
+        }
         std::thread::scope(|s| {
-            let handles: Vec<_> = workers
-                .into_iter()
-                .map(|worker| s.spawn(|| worker.run()))
-                .collect();
+            let mut handles = Vec::with_capacity(workers.len());
+            let mut thr_list = Vec::with_capacity(threads);
+            thr_list.push(std::thread::current());
+            for worker in workers {
+                match std::thread::Builder::new()
+                    .stack_size(512 * 1024)
+                    .spawn_scoped(s, move || worker.run())
+                {
+                    Ok(h) => {
+                        thr_list.push(h.thread().clone());
+                        handles.push(h);
+                    }
+                    Err(_) => {
+                        active_workers.fetch_sub(1, AtomicOrdering::SeqCst);
+                        thr_list.push(std::thread::current());
+                    }
+                }
+            }
+            let _ = parkers.set(thr_list.into_boxed_slice());
+            worker0.run();
             for handle in handles {
                 handle.join().unwrap();
             }
@@ -1580,7 +1599,7 @@ impl WalkParallel {
 
     fn threads(&self) -> usize {
         if self.threads == 0 {
-            std::thread::available_parallelism().map_or(1, |n| n.get()).min(12)
+            crate::types::available_parallelism().min(12)
         } else {
             self.threads
         }
@@ -1615,7 +1634,20 @@ struct Work {
 struct ReadDirResult {
     entries: Vec<fs::DirEntry>,
     errors: Vec<Error>,
+    /// The still-unread tail of the directory, when the caller asked for
+    /// streaming and the directory turned out to be large.
+    pending: Option<(fs::ReadDir, PathBuf)>,
 }
+
+/// How many entries of one directory are buffered before the rest of the
+/// listing is streamed instead of materialized.
+///
+/// Ignore rules for a directory must be built from its complete listing before
+/// any of its children are emitted, so a listing cannot simply be streamed.
+/// Buffering this many entries covers ordinary directories (and therefore
+/// costs them nothing), while a directory with a very large number of entries
+/// stops growing the buffer and streams the remainder.
+const READ_DIR_PROBE_ENTRIES: usize = 1_024;
 
 impl Work {
     /// Returns true if and only if this work item is a directory.
@@ -1657,7 +1689,15 @@ impl Work {
     /// an error is returned. If there was a problem reading the ignore
     /// rules for this directory, then the error is attached to this
     /// work item's directory entry.
-    fn read_dir(&mut self) -> Result<ReadDirResult, Error> {
+    ///
+    /// When `stream` is true, a directory with more than
+    /// [`READ_DIR_PROBE_ENTRIES`] entries stops buffering at that point and
+    /// hands the unread tail back through [`ReadDirResult::pending`], so a
+    /// directory with a very large number of entries never has its whole
+    /// listing resident at once. Its ignore-file discovery then probes the
+    /// known ignore file names directly (exactly what the single threaded
+    /// walker already does) instead of reusing a complete entry listing.
+    fn read_dir(&mut self, stream: bool) -> Result<ReadDirResult, Error> {
         let readdir = match fs::read_dir(self.dent.path()) {
             Ok(readdir) => readdir,
             Err(err) => {
@@ -1667,17 +1707,39 @@ impl Work {
                 return Err(err);
             }
         };
-        // Actually descend into the directory and read its contents
         let mut result = ReadDirResult::default();
-        for entry in readdir {
-            match entry {
-                Ok(entry) => result.entries.push(entry),
-                Err(err) => result.errors.push(
+        // Read entries one at a time. When `stream` is set the buffer stops
+        // growing at `READ_DIR_PROBE_ENTRIES` and the remainder is handed back
+        // as a live iterator, so a huge directory never has its whole listing
+        // resident at once.
+        let limit =
+            if stream { READ_DIR_PROBE_ENTRIES } else { usize::MAX };
+        let mut readdir = readdir;
+        let mut exhausted = false;
+        while result.entries.len() < limit {
+            match readdir.next() {
+                Some(Ok(entry)) => result.entries.push(entry),
+                Some(Err(err)) => result.errors.push(
                     Error::from(err)
                         .with_path(self.dent.path())
                         .with_depth(self.dent.depth() + 1),
                 ),
+                None => {
+                    exhausted = true;
+                    break;
+                }
             }
+        }
+        if !exhausted {
+            // Too many entries to buffer. The listing is incomplete, so the
+            // ignore rules are built by probing this directory's known ignore
+            // file names directly (exactly what the single threaded walker
+            // already does) rather than from a partial entry list.
+            let (ig, err) = self.ignore.add_child(self.dent.path());
+            self.ignore = ig;
+            self.dent.err = err;
+            result.pending = Some((readdir, self.dent.path().to_path_buf()));
+            return Ok(result);
         }
         let (ig, err) = self
             .ignore
@@ -1742,6 +1804,11 @@ impl Stack {
         self.deque.pop().or_else(|| self.steal())
     }
 
+    /// Check if any deque has pending messages without popping/stealing while deactivated.
+    fn has_work(&self) -> bool {
+        !self.deque.is_empty() || self.stealers.iter().any(|s| !s.is_empty())
+    }
+
     /// Steal a message from another queue.
     fn steal(&self) -> Option<Message> {
         // For fairness, try to steal from index + 1, index + 2, ... len - 1,
@@ -1778,6 +1845,10 @@ struct Worker<'s> {
     quit_now: Arc<AtomicBool>,
     /// The number of currently active workers.
     active_workers: Arc<AtomicUsize>,
+    /// Total worker count in this walk pool.
+    num_workers: usize,
+    /// Thread handles for waking parked workers without 1ms polling sleeps.
+    parkers: Arc<OnceLock<Box<[std::thread::Thread]>>>,
     /// The maximum depth of directories to descend. A value of `0` means no
     /// descension at all.
     max_depth: Option<usize>,
@@ -1856,7 +1927,7 @@ impl<'s> Worker<'s> {
         // entry before passing the error value.
         let depth = work.dent.depth();
         let readdir = if descend && self.max_depth.is_none_or(|m| depth < m) {
-            Some(work.read_dir())
+            Some(work.read_dir(true))
         } else {
             work.add_ignore();
             None
@@ -1882,7 +1953,8 @@ impl<'s> Worker<'s> {
             }
         };
 
-        for result in readdir.entries {
+        let had_entries = !readdir.entries.is_empty();
+        for (idx, result) in readdir.entries.into_iter().enumerate() {
             let state = self.generate_work(
                 &work.ignore,
                 depth + 1,
@@ -1892,6 +1964,42 @@ impl<'s> Worker<'s> {
             if state.is_quit() {
                 return state;
             }
+            if idx == 3 {
+                self.maybe_wake_idle();
+            }
+        }
+        if had_entries {
+            self.maybe_wake_idle();
+        }
+        if let Some((pending, dir_path)) = readdir.pending {
+            for (pidx, entry) in pending.enumerate() {
+                let entry = match entry {
+                    Ok(entry) => entry,
+                    Err(err) => {
+                        let err = Error::from(err)
+                            .with_path(&dir_path)
+                            .with_depth(depth + 1);
+                        let state = self.visitor.visit(Err(err));
+                        if state.is_quit() {
+                            return state;
+                        }
+                        continue;
+                    }
+                };
+                let state = self.generate_work(
+                    &work.ignore,
+                    depth + 1,
+                    work.root_device,
+                    entry,
+                );
+                if state.is_quit() {
+                    return state;
+                }
+                if pidx & 63 == 0 {
+                    self.maybe_wake_idle();
+                }
+            }
+            self.maybe_wake_idle();
         }
         for err in readdir.errors {
             let state = self.visitor.visit(Err(err));
@@ -1943,9 +2051,21 @@ impl<'s> Worker<'s> {
                 }
             };
             if dent.is_dir() {
-                if let Err(err) = check_symlink_loop(ig, dent.path(), depth) {
+                if let Err(err) =
+                    check_symlink_loop(ig, dent.path(), depth, usize::MAX)
+                {
                     return self.visitor.visit(Err(err));
                 }
+            }
+        } else if self.follow_links
+            && dent.is_dir()
+            && is_gnu_grep_compat_walk()
+        {
+            // Real directories can only revisit an ancestor below the root:
+            // symlinks out of the root are already caught above.
+            if let Err(err) = check_symlink_loop(ig, dent.path(), depth, depth)
+            {
+                return self.visitor.visit(Err(err));
             }
         }
         // N.B. See analogous call in the single-threaded implementation about
@@ -1963,12 +2083,17 @@ impl<'s> Worker<'s> {
             }
         }
         let should_skip_filesize =
-            if self.max_filesize.is_some() && !dent.is_dir() {
-                skip_filesize(
-                    self.max_filesize.unwrap(),
-                    dent.path(),
-                    &dent.metadata().ok(),
-                )
+            if let Some(max_fs) = self.max_filesize
+                && !dent.is_dir()
+            {
+                let md = dent.metadata().ok();
+                if let Some(ref m) = md
+                    && m.is_file()
+                    && m.len() > 0
+                {
+                    dent.known_len = Some(m.len());
+                }
+                skip_filesize(max_fs, dent.path(), &md)
             } else {
                 false
             };
@@ -2008,41 +2133,73 @@ impl<'s> Worker<'s> {
                     return None;
                 }
                 None => {
-                    if self.deactivate_worker() == 0 {
-                        // If deactivate_worker() returns 0, every worker thread
-                        // is currently within the critical section between the
-                        // acquire in deactivate_worker() and the release in
-                        // activate_worker() below.  For this to happen, every
-                        // worker's local deque must be simultaneously empty,
-                        // meaning there is no more work left at all.
-                        self.send_quit();
-                        return None;
-                    }
-                    // Wait for next `Work` or `Quit` message.
-                    loop {
+                    let mut spun = None;
+                    for _ in 0..24 {
                         if self.is_quit_now() {
                             return None;
                         }
                         if let Some(v) = self.recv() {
-                            self.activate_worker();
-                            value = Some(v);
+                            spun = Some(v);
                             break;
                         }
-                        // Our stack isn't blocking. Instead of burning the
-                        // CPU waiting, we let the thread sleep for a bit. In
-                        // general, this tends to only occur once the search is
-                        // approaching termination.
-                        let dur = std::time::Duration::from_millis(1);
-                        std::thread::sleep(dur);
+                        std::hint::spin_loop();
+                    }
+                    if let Some(v) = spun {
+                        value = Some(v);
+                        continue;
+                    }
+                    if self.deactivate_worker() == 0 {
+                        if !self.stack.has_work() {
+                            self.quit_now();
+                            self.send_quit();
+                            return None;
+                        }
+                        self.activate_worker();
+                        value = self.recv();
+                        continue;
+                    }
+                    // Wait for next `Work` or `Quit` message via futex park,
+                    // always reactivating BEFORE `recv()` so no deactivated
+                    // worker can ever hold an in-flight stolen item.
+                    loop {
+                        if self.is_quit_now() {
+                            return None;
+                        }
+                        if self.stack.has_work() {
+                            self.activate_worker();
+                            value = self.recv();
+                            break;
+                        }
+                        std::thread::park_timeout(
+                            std::time::Duration::from_millis(1),
+                        );
                     }
                 }
             }
         }
     }
 
+    fn unpark_all(&self) {
+        if let Some(thrs) = self.parkers.get() {
+            for (idx, t) in thrs.iter().enumerate() {
+                if idx != self.stack.index {
+                    t.unpark();
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn maybe_wake_idle(&self) {
+        if self.active_workers.load(AtomicOrdering::SeqCst) < self.num_workers {
+            self.unpark_all();
+        }
+    }
+
     /// Indicates that all workers should quit immediately.
     fn quit_now(&self) {
         self.quit_now.store(true, AtomicOrdering::SeqCst);
+        self.unpark_all();
     }
 
     /// Returns true if this worker should quit immediately.
@@ -2067,12 +2224,12 @@ impl<'s> Worker<'s> {
 
     /// Deactivates a worker and returns the number of currently active workers.
     fn deactivate_worker(&self) -> usize {
-        self.active_workers.fetch_sub(1, AtomicOrdering::Acquire) - 1
+        self.active_workers.fetch_sub(1, AtomicOrdering::SeqCst) - 1
     }
 
     /// Reactivates a worker.
     fn activate_worker(&self) {
-        self.active_workers.fetch_add(1, AtomicOrdering::Release);
+        self.active_workers.fetch_add(1, AtomicOrdering::SeqCst);
     }
 }
 
@@ -2084,10 +2241,18 @@ impl<'s> Drop for Worker<'s> {
     }
 }
 
+fn is_gnu_grep_compat_walk() -> bool {
+    static GNU_WALK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *GNU_WALK.get_or_init(|| {
+        std::env::var_os("ZRG_GNU_GREP_COMPAT").is_some_and(|v| v == "1")
+    })
+}
+
 fn check_symlink_loop(
     ig_parent: &Ignore,
     child_path: &Path,
     child_depth: usize,
+    max_ancestors: usize,
 ) -> Result<(), Error> {
     let hchild = Handle::from_path(child_path).map_err(|err| {
         Error::from(err).with_path(child_path).with_depth(child_depth)
@@ -2100,7 +2265,9 @@ fn check_symlink_loop(
     // second, after everything above the root has already been walked once.
     // The base matcher is excluded: it is not a directory in the traversal
     // and its path may be empty.
-    for ig in ig_parent.parents().take_while(|ig| !ig.is_root()) {
+    for ig in
+        ig_parent.parents().take_while(|ig| !ig.is_root()).take(max_ancestors)
+    {
         let h = Handle::from_path(ig.path()).map_err(|err| {
             Error::from(err).with_path(child_path).with_depth(child_depth)
         })?;
@@ -2947,11 +3114,13 @@ mod tests {
     }
 
     /// Returns the number of errors yielded by the single threaded walker.
+    #[cfg(unix)]
     fn walk_error_count(builder: &WalkBuilder) -> usize {
         builder.build().filter(|result| result.is_err()).count()
     }
 
     /// Returns the number of errors yielded by the parallel walker.
+    #[cfg(unix)]
     fn walk_error_count_parallel(builder: &WalkBuilder) -> usize {
         let errors = Arc::new(Mutex::new(0));
         builder.build_parallel().run(|| {
@@ -3047,5 +3216,45 @@ mod tests {
         #[cfg(windows)]
         let pipe = File::from(std::os::windows::io::OwnedHandle::from(writer));
         assert!(!super::is_regular_file(&pipe));
+    }
+
+    #[test]
+    fn parallel_walk_lazy_builder_leaf_clamping_and_fast_unpark() {
+        use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+
+        let td = tmpdir();
+        let leaf = td.path().join("only.txt");
+        wfile(&leaf, "hello");
+
+        let builds = AtomicUsize::new(0);
+        let seen = AtomicUsize::new(0);
+        WalkBuilder::new(&leaf).threads(8).build_parallel().run(|| {
+            builds.fetch_add(1, AtomicOrdering::SeqCst);
+            Box::new(|res| {
+                if res.is_ok() {
+                    seen.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                WalkState::Continue
+            })
+        });
+        assert_eq!(builds.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(seen.load(AtomicOrdering::SeqCst), 1);
+
+        mkdirp(td.path().join("sub1/nested"));
+        mkdirp(td.path().join("sub2"));
+        for i in 0..16 {
+            wfile(td.path().join(format!("sub1/nested/f{i}.txt")), "x");
+            wfile(td.path().join(format!("sub2/g{i}.txt")), "y");
+        }
+        let dir_seen = AtomicUsize::new(0);
+        WalkBuilder::new(td.path()).threads(8).build_parallel().run(|| {
+            Box::new(|res| {
+                if res.is_ok_and(|d| d.file_type().is_some_and(|ft| ft.is_file())) {
+                    dir_seen.fetch_add(1, AtomicOrdering::SeqCst);
+                }
+                WalkState::Continue
+            })
+        });
+        assert_eq!(dir_seen.load(AtomicOrdering::SeqCst), 33);
     }
 }

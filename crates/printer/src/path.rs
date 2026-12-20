@@ -154,6 +154,12 @@ pub struct PathPrinter<W> {
 }
 
 impl<W: WriteColor> PathPrinter<W> {
+    /// Return a mutable reference to the underlying writer.
+    #[inline]
+    pub fn get_mut(&mut self) -> &mut W {
+        &mut self.wtr
+    }
+
     /// Write the given path to the underlying writer.
     pub fn write(&mut self, path: &Path) -> io::Result<()> {
         let ppath = PrinterPath::new(path.as_ref())
@@ -176,6 +182,9 @@ impl<W: WriteColor> PathPrinter<W> {
         &mut self,
         path: &PrinterPath,
     ) -> io::Result<hyperlink::InterpolatorStatus> {
+        if !self.interpolator.is_active(&self.wtr) {
+            return Ok(hyperlink::InterpolatorStatus::inactive());
+        }
         let Some(hyperpath) = path.as_hyperlink() else {
             return Ok(hyperlink::InterpolatorStatus::inactive());
         };

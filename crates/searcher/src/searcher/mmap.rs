@@ -18,6 +18,13 @@ enum MmapChoiceImpl {
     Never,
 }
 
+#[inline]
+pub(super) fn is_pseudo_fs(path: &Path) -> bool {
+    path.starts_with("/proc")
+        || path.starts_with("/sys")
+        || path.starts_with("/dev")
+}
+
 impl Default for MmapChoice {
     fn default() -> MmapChoice {
         MmapChoice(MmapChoiceImpl::Never)
@@ -70,6 +77,16 @@ impl MmapChoice {
         if !self.is_enabled() {
             return None;
         }
+        // Never mmap pseudo-filesystems (/proc, /sys, /dev): avoids Linux
+        // SELinux mmap denials on /proc/<pid>/* and device faults. Symlinked
+        // or relative spellings are caught by the fstat: procfs files report
+        // length 0 (an empty map would hide their contents) and devices are
+        // not regular files.
+        if path.is_some_and(is_pseudo_fs)
+            || !file.metadata().is_ok_and(|md| md.is_file() && md.len() > 0)
+        {
+            return None;
+        }
         if cfg!(target_os = "macos") {
             // I guess memory maps on macOS aren't great.
             //
@@ -116,9 +133,6 @@ impl MmapChoice {
 
     /// Whether this strategy may employ memory maps or not.
     pub(crate) fn is_enabled(&self) -> bool {
-        match self.0 {
-            MmapChoiceImpl::Auto => true,
-            MmapChoiceImpl::Never => false,
-        }
+        matches!(self.0, MmapChoiceImpl::Auto)
     }
 }

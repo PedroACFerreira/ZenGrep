@@ -6,51 +6,26 @@ use bstr::ByteSlice;
 ///
 /// If the path terminates in `..`, or consists solely of a root of prefix,
 /// file_name will return `None`.
-pub(crate) fn file_name<'a>(path: &Cow<'a, [u8]>) -> Option<Cow<'a, [u8]>> {
+/// Byte offset of the final path component, or `None` if `path` is empty or ends in `..`.
+#[inline]
+pub(crate) fn file_name_start(path: &[u8]) -> Option<usize> {
     if path.is_empty() {
         return None;
     }
-    let last_slash = path.rfind_byte(b'/').map(|i| i + 1).unwrap_or(0);
-    let got = match *path {
-        Cow::Borrowed(path) => Cow::Borrowed(&path[last_slash..]),
-        Cow::Owned(ref path) => Cow::Owned(path[last_slash..].to_vec()),
-    };
-    if got == &b".."[..] {
+    let last_slash = path.rfind_byte(b'/').map_or(0, |i| i + 1);
+    if &path[last_slash..] == b".." {
         return None;
     }
-    Some(got)
+    Some(last_slash)
 }
 
-/// Return a file extension given a path's file name.
-///
-/// Note that this does NOT match the semantics of std::path::Path::extension.
-/// Namely, the extension includes the `.` and matching is otherwise more
-/// liberal. Specifically, the extension is:
-///
-/// * None, if the file name given is empty;
-/// * None, if there is no embedded `.`;
-/// * Otherwise, the portion of the file name starting with the final `.`.
-///
-/// e.g., A file name of `.rs` has an extension `.rs`.
-///
-/// N.B. This is done to make certain glob match optimizations easier. Namely,
-/// a pattern like `*.rs` is obviously trying to match files with a `rs`
-/// extension, but it also matches files like `.rs`, which doesn't have an
-/// extension according to std::path::Path::extension.
-pub(crate) fn file_name_ext<'a>(
-    name: &Cow<'a, [u8]>,
-) -> Option<Cow<'a, [u8]>> {
+/// Byte offset of `name`'s extension (including the leading `.`), relative to `name`.
+#[inline]
+pub(crate) fn file_name_ext_start(name: &[u8]) -> Option<usize> {
     if name.is_empty() {
         return None;
     }
-    let last_dot_at = match name.rfind_byte(b'.') {
-        None => return None,
-        Some(i) => i,
-    };
-    Some(match *name {
-        Cow::Borrowed(name) => Cow::Borrowed(&name[last_dot_at..]),
-        Cow::Owned(ref name) => Cow::Owned(name[last_dot_at..].to_vec()),
-    })
+    name.rfind_byte(b'.')
 }
 
 /// Normalizes a path to use `/` as a separator everywhere, even on platforms
@@ -82,15 +57,15 @@ mod tests {
 
     use bstr::{B, ByteVec};
 
-    use super::{file_name, file_name_ext, normalize_path};
+    use super::{file_name_ext_start, file_name_start, normalize_path};
 
     macro_rules! name {
         ($name:ident, $path:expr, $expected:expr) => {
             #[test]
             fn $name() {
-                let bs = Vec::from($path);
-                let got = file_name(&Cow::Owned(bs));
-                assert_eq!($expected.map(|s| Cow::Borrowed(B(s))), got);
+                let bs = $path.as_bytes();
+                let got = file_name_start(bs).map(|i| &bs[i..]);
+                assert_eq!($expected.map(B), got);
             }
         };
     }
@@ -104,9 +79,9 @@ mod tests {
         ($name:ident, $file_name:expr, $ext:expr) => {
             #[test]
             fn $name() {
-                let bs = Vec::from($file_name);
-                let got = file_name_ext(&Cow::Owned(bs));
-                assert_eq!($ext.map(|s| Cow::Borrowed(B(s))), got);
+                let bs = $file_name.as_bytes();
+                let got = file_name_ext_start(bs).map(|i| &bs[i..]);
+                assert_eq!($ext.map(B), got);
             }
         };
     }

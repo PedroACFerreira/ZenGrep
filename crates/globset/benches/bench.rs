@@ -1,6 +1,6 @@
 /*!
 This module benchmarks the glob implementation. For benchmarks on the ripgrep
-tool itself, see the benchsuite directory.
+tool itself, see `bench/` and `docs/BENCHMARKS.md` at the repository root.
 */
 #![feature(test)]
 

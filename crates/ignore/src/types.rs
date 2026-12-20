@@ -84,14 +84,41 @@ assert!(matcher.matched("y.cpp", false).is_whitelist());
 ```
 */
 
-use std::{collections::HashMap, path::Path, sync::Arc};
+use std::{collections::HashMap, path::Path, sync::OnceLock};
 
-use {
-    globset::{GlobBuilder, GlobSet, GlobSetBuilder},
-    regex_automata::util::pool::Pool,
-};
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 
 use crate::{Error, Match, default_types::DEFAULT_TYPES, pathutil::file_name};
+
+/// Returns the number of CPUs this process may run on, computed once per
+/// process.
+///
+/// On Linux this is a single `sched_getaffinity` call; elsewhere (or if that
+/// fails) it falls back to `std::thread::available_parallelism`, which std
+/// recomputes from cgroup files on every call.
+pub fn available_parallelism() -> usize {
+    static CPUS: OnceLock<usize> = OnceLock::new();
+    *CPUS.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        {
+            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+            let rc = unsafe {
+                libc::sched_getaffinity(
+                    0,
+                    std::mem::size_of::<libc::cpu_set_t>(),
+                    &mut set,
+                )
+            };
+            if rc == 0 {
+                let n = unsafe { libc::CPU_COUNT(&set) };
+                if n > 0 {
+                    return n as usize;
+                }
+            }
+        }
+        std::thread::available_parallelism().map_or(1, |n| n.get())
+    })
+}
 
 /// Glob represents a single glob in a set of file type definitions.
 ///
@@ -170,14 +197,10 @@ pub struct Types {
     /// Whether there is at least one Selection::Select in our selections.
     /// When this is true, a Match::None is converted to Match::Ignore.
     has_selected: bool,
-    /// A mapping from glob index in the set to two indices. The first is an
-    /// index into `selections` and the second is an index into the
-    /// corresponding file type definition's list of globs.
-    glob_to_selection: Vec<(usize, usize)>,
+    /// A mapping from glob index in the set to its index into `selections`.
+    glob_to_selection: Vec<usize>,
     /// The set of all glob selections, used for actual matching.
     set: GlobSet,
-    /// Temporary storage for globs that match.
-    matches: Arc<Pool<Vec<usize>>>,
 }
 
 /// Indicates the type of a selection for a particular file type.
@@ -230,11 +253,39 @@ impl Types {
             selections: vec![],
             has_selected: false,
             glob_to_selection: vec![],
-            set: GlobSetBuilder::new().build().unwrap(),
-            matches: Arc::new(Pool::with_available_parallelism_capacity(
-                || vec![],
-            )),
+            set: GlobSet::empty(),
         }
+    }
+
+    /// Returns true if and only if at least one file type is positively
+    /// selected (`-t`).
+    #[inline]
+    pub fn has_selected(&self) -> bool {
+        self.has_selected
+    }
+
+    /// Returns true if and only if at least one file type is negated (`-T`).
+    #[inline]
+    pub fn has_negated(&self) -> bool {
+        self.selections.iter().any(Selection::is_negated)
+    }
+
+    /// Yields every glob belonging to a positively selected (`-t`) file type.
+    #[inline]
+    pub fn selected_globs(&self) -> impl Iterator<Item = &str> {
+        self.selections
+            .iter()
+            .filter(|s| !s.is_negated())
+            .flat_map(|s| s.inner().globs.iter().map(String::as_str))
+    }
+
+    /// Yields every glob belonging to a negated (`-T`) file type.
+    #[inline]
+    pub fn negated_globs(&self) -> impl Iterator<Item = &str> {
+        self.selections
+            .iter()
+            .filter(|s| s.is_negated())
+            .flat_map(|s| s.inner().globs.iter().map(String::as_str))
     }
 
     /// Returns true if and only if this matcher has zero selections.
@@ -281,11 +332,28 @@ impl Types {
                 return Match::None;
             }
         };
-        let mut matches = self.matches.get();
-        self.set.matches_into(name, &mut *matches);
-        // The highest precedent match is the last one.
-        if let Some(&i) = matches.last() {
-            let (isel, _) = self.glob_to_selection[i];
+        if self.selections.len() == 1 {
+            if self.set.is_match(name) {
+                let sel = &self.selections[0];
+                let glob = Glob(GlobInner::Matched { def: sel.inner() });
+                return if sel.is_negated() {
+                    Match::Ignore(glob)
+                } else {
+                    Match::Whitelist(glob)
+                };
+            }
+            return if self.has_selected {
+                Match::Ignore(Glob::unmatched())
+            } else {
+                Match::None
+            };
+        }
+        let matched_sel = crate::with_matches_scratch(|matches| {
+            self.set.matches_into(name, matches);
+            // The highest precedent match is the last one.
+            matches.last().map(|&i| self.glob_to_selection[i])
+        });
+        if let Some(isel) = matched_sel {
             let sel = &self.selections[isel];
             let glob = Glob(GlobInner::Matched { def: sel.inner() });
             return if sel.is_negated() {
@@ -336,7 +404,7 @@ impl TypesBuilder {
                     return Err(Error::UnrecognizedFileType(name));
                 }
             };
-            for (iglob, glob) in def.globs.iter().enumerate() {
+            for glob in &def.globs {
                 build_set.add(
                     GlobBuilder::new(glob)
                         .literal_separator(true)
@@ -346,7 +414,7 @@ impl TypesBuilder {
                             err: err.kind().to_string(),
                         })?,
                 );
-                glob_to_selection.push((isel, iglob));
+                glob_to_selection.push(isel);
             }
             selections.push(selection.clone().map(move |_| def));
         }
@@ -359,9 +427,6 @@ impl TypesBuilder {
             has_selected,
             glob_to_selection,
             set,
-            matches: Arc::new(Pool::with_available_parallelism_capacity(
-                || vec![],
-            )),
         })
     }
 
@@ -494,6 +559,24 @@ impl TypesBuilder {
         }
         self
     }
+
+    /// Add only the built-in default file type definition matching `target`
+    /// (no-op if already loaded or unknown), avoiding allocating all ~230
+    /// built-in definitions when only specific `-t`/`-T` names are requested.
+    pub fn add_default_by_name(&mut self, target: &str) -> &mut TypesBuilder {
+        if self.types.contains_key(target) {
+            return self;
+        }
+        for &(names, exts) in DEFAULT_TYPES {
+            if names.contains(&target) {
+                for ext in exts {
+                    self.add(target, ext)
+                        .expect("adding a default type should never fail");
+                }
+            }
+        }
+        self
+    }
 }
 
 #[cfg(test)]
@@ -583,6 +666,33 @@ mod tests {
             assert!(btypes.add_def(def).is_err());
             // Ensure that nothing changed, even if some of the includes were valid.
             assert_eq!(btypes.definitions(), original_defs);
+        }
+    }
+
+    #[test]
+    fn selective_default_by_name_matches_full_defaults() {
+        let mut full = TypesBuilder::new();
+        full.add_defaults().select("rust").select("py").negate("json");
+        let full_t = full.build().unwrap();
+
+        let mut slim = TypesBuilder::new();
+        slim.add_default_by_name("rust")
+            .add_default_by_name("py")
+            .add_default_by_name("json")
+            .select("rust")
+            .select("py")
+            .negate("json");
+        let slim_t = slim.build().unwrap();
+
+        let full_globs: Vec<&str> = full_t.selected_globs().collect();
+        let slim_globs: Vec<&str> = slim_t.selected_globs().collect();
+        assert_eq!(slim_globs, full_globs);
+        for candidate in ["src/main.rs", "app.py", "types.pyi", "data.json", "README.md"] {
+            assert_eq!(
+                slim_t.matched(candidate, false).is_ignore(),
+                full_t.matched(candidate, false).is_ignore(),
+                "mismatch on {candidate}"
+            );
         }
     }
 }

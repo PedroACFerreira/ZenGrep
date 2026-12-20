@@ -58,6 +58,13 @@ impl<W: Write> Write for CounterWriter<W> {
         Ok(n)
     }
 
+    #[inline(always)]
+    fn write_all(&mut self, buf: &[u8]) -> Result<(), io::Error> {
+        self.wtr.write_all(buf)?;
+        self.count += buf.len() as u64;
+        Ok(())
+    }
+
     #[inline]
     fn flush(&mut self) -> Result<(), io::Error> {
         self.wtr.flush()

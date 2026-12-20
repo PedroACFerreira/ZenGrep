@@ -17,7 +17,7 @@ use crate::{
     counter::CounterWriter,
     hyperlink::{self, HyperlinkConfig},
     stats::Stats,
-    util::{PrinterPath, find_iter_at_in_context},
+    util::{DecimalFormatter, PrinterPath, find_iter_at_in_context},
 };
 
 /// The configuration for the summary printer.
@@ -33,10 +33,11 @@ struct Config {
     stats: bool,
     path: bool,
     exclude_zero: bool,
-    separator_field: Arc<Vec<u8>>,
+    separator_field: Arc<[u8]>,
     separator_path: Option<u8>,
     escape_path: bool,
     path_terminator: Option<u8>,
+    count_zero_on_binary_quit: bool,
 }
 
 impl Default for Config {
@@ -48,10 +49,11 @@ impl Default for Config {
             stats: false,
             path: true,
             exclude_zero: true,
-            separator_field: Arc::new(b":".to_vec()),
+            separator_field: Arc::from(&b":"[..]),
             separator_path: None,
             escape_path: false,
             path_terminator: None,
+            count_zero_on_binary_quit: false,
         }
     }
 }
@@ -294,12 +296,22 @@ impl SummaryBuilder {
         self
     }
 
+    /// Emit a `0` count line even when binary detection quits early on a file
+    /// (GNU `grep -r -I -c` compatibility).
+    pub fn count_zero_on_binary_quit(
+        &mut self,
+        yes: bool,
+    ) -> &mut SummaryBuilder {
+        self.config.count_zero_on_binary_quit = yes;
+        self
+    }
+
     /// Set the separator used between fields for the `Count` and
     /// `CountMatches` modes.
     ///
     /// By default, this is set to `:`.
     pub fn separator_field(&mut self, sep: Vec<u8>) -> &mut SummaryBuilder {
-        self.config.separator_field = Arc::new(sep);
+        self.config.separator_field = Arc::from(sep);
         self
     }
 
@@ -411,7 +423,7 @@ impl<W: WriteColor> Summary<W> {
             summary: self,
             interpolator,
             path: None,
-            start_time: Instant::now(),
+            start_time: None,
             match_count: 0,
             binary_byte_offset: None,
             stats,
@@ -449,7 +461,7 @@ impl<W: WriteColor> Summary<W> {
             summary: self,
             interpolator,
             path: Some(ppath),
-            start_time: Instant::now(),
+            start_time: None,
             match_count: 0,
             binary_byte_offset: None,
             stats,
@@ -495,7 +507,7 @@ pub struct SummarySink<'p, 's, M: Matcher, W> {
     summary: &'s mut Summary<W>,
     interpolator: hyperlink::Interpolator,
     path: Option<PrinterPath<'p>>,
-    start_time: Instant,
+    start_time: Option<Instant>,
     match_count: u64,
     binary_byte_offset: Option<u64>,
     stats: Option<Stats>,
@@ -530,6 +542,16 @@ impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> {
         self.binary_byte_offset
     }
 
+    /// Returns true if this sink is configured for `SummaryKind::PathWithMatch` (`-l`).
+    pub fn is_path_with_match(&self) -> bool {
+        self.summary.config.kind == SummaryKind::PathWithMatch
+    }
+
+    /// Add precounted matching lines directly without replaying line buffers.
+    pub fn add_precounted_matches(&mut self, count: u64) {
+        self.match_count += count;
+    }
+
     /// Return a reference to the stats produced by the printer for all
     /// searches executed on this sink.
     ///
@@ -555,15 +577,87 @@ impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> {
     /// (If a path terminator is set, then that is used instead of the line
     /// terminator.)
     fn write_path_line(&mut self, searcher: &Searcher) -> io::Result<()> {
-        if self.path.is_some() {
-            self.write_path()?;
-            if let Some(term) = self.summary.config.path_terminator {
-                self.write(&[term])?;
-            } else {
-                self.write_line_term(searcher)?;
+        let Some(ref path) = self.path else { return Ok(()) };
+        let path_bytes = path.as_display_bytes();
+        let lt = searcher.line_terminator();
+        let term_buf;
+        let term: &[u8] = match self.summary.config.path_terminator {
+            Some(t) => {
+                term_buf = [t];
+                &term_buf
+            }
+            None => lt.as_bytes(),
+        };
+        {
+            let mut wtr = self.summary.wtr.borrow_mut();
+            if !wtr.supports_color() && !wtr.supports_hyperlinks() {
+                let total = path_bytes.len() + term.len();
+                if total <= 512 {
+                    let mut line = [0u8; 512];
+                    line[..path_bytes.len()].copy_from_slice(path_bytes);
+                    line[path_bytes.len()..total].copy_from_slice(term);
+                    return wtr.write_all(&line[..total]);
+                }
+                wtr.write_all(path_bytes)?;
+                return wtr.write_all(term);
             }
         }
-        Ok(())
+        self.write_path()?;
+        self.write(term)
+    }
+
+    fn write_count_line(
+        &mut self,
+        count: u64,
+        searcher: &Searcher,
+    ) -> io::Result<()> {
+        let dec = DecimalFormatter::new(count);
+        let dec_bytes = dec.as_bytes();
+        let lt = searcher.line_terminator();
+        let line_term = lt.as_bytes();
+        {
+            let mut wtr = self.summary.wtr.borrow_mut();
+            if !wtr.supports_color() && !wtr.supports_hyperlinks() {
+                let sep_buf;
+                let (has_p, p_bytes, sep_bytes): (bool, &[u8], &[u8]) =
+                    match self.path {
+                        Some(ref p) => {
+                            let sep: &[u8] =
+                                match self.summary.config.path_terminator {
+                                    Some(t) => {
+                                        sep_buf = [t];
+                                        &sep_buf
+                                    }
+                                    None => &self.summary.config.separator_field,
+                                };
+                            (true, p.as_display_bytes(), sep)
+                        }
+                        None => (false, &[], &[]),
+                    };
+                let total = p_bytes.len()
+                    + sep_bytes.len()
+                    + dec_bytes.len()
+                    + line_term.len();
+                if total <= 512 {
+                    let mut line = [0u8; 512];
+                    let mut off = 0;
+                    for seg in [p_bytes, sep_bytes, dec_bytes, line_term] {
+                        line[off..off + seg.len()].copy_from_slice(seg);
+                        off += seg.len();
+                    }
+                    return wtr.write_all(&line[..off]);
+                }
+                if has_p {
+                    wtr.write_all(p_bytes)?;
+                    wtr.write_all(sep_bytes)?;
+                }
+                wtr.write_all(dec_bytes)?;
+                return wtr.write_all(line_term);
+            }
+        }
+        self.write_path_field()?;
+        self.write(dec_bytes)?;
+        self.write(line_term)
     }
 
     /// If this printer has a file path associated with it, then this will
@@ -587,6 +681,13 @@ impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> {
     /// (color and hyperlink).
     fn write_path(&mut self) -> io::Result<()> {
         if self.path.is_some() {
+            {
+                let mut wtr = self.summary.wtr.borrow_mut();
+                if !wtr.supports_color() && !wtr.supports_hyperlinks() {
+                    return wtr
+                        .write_all(self.path.as_ref().unwrap().as_display_bytes());
+                }
+            }
             let status = self.start_hyperlink()?;
             self.write_spec(
                 self.summary.config.colors.path(),
@@ -601,6 +702,9 @@ impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> {
     fn start_hyperlink(
         &mut self,
     ) -> io::Result<hyperlink::InterpolatorStatus> {
+        if !self.interpolator.is_active(&*self.summary.wtr.borrow()) {
+            return Ok(hyperlink::InterpolatorStatus::inactive());
+        }
         let Some(hyperpath) =
             self.path.as_ref().and_then(|p| p.as_hyperlink())
         else {
@@ -615,11 +719,6 @@ impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> {
         status: hyperlink::InterpolatorStatus,
     ) -> io::Result<()> {
         self.interpolator.finish(status, &mut *self.summary.wtr.borrow_mut())
-    }
-
-    /// Write the line terminator configured on the given searcher.
-    fn write_line_term(&self, searcher: &Searcher) -> io::Result<()> {
-        self.write(searcher.line_terminator().as_bytes())
     }
 
     /// Write the given bytes using the give style.
@@ -710,7 +809,7 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for SummarySink<'p, 's, M, W> {
             )));
         }
         self.summary.wtr.borrow_mut().reset_count();
-        self.start_time = Instant::now();
+        self.start_time = self.stats.is_some().then(Instant::now);
         self.match_count = 0;
         self.binary_byte_offset = None;
         Ok(true)
@@ -723,7 +822,9 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for SummarySink<'p, 's, M, W> {
     ) -> Result<(), io::Error> {
         self.binary_byte_offset = finish.binary_byte_offset();
         if let Some(ref mut stats) = self.stats {
-            stats.add_elapsed(self.start_time.elapsed());
+            if let Some(start_time) = self.start_time {
+                stats.add_elapsed(start_time.elapsed());
+            }
             stats.add_searches(1);
             if self.match_count > 0 {
                 stats.add_searches_with_match(1);
@@ -757,7 +858,12 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for SummarySink<'p, 's, M, W> {
             // contain the match count, but the "official" match count should
             // be zero.
             self.match_count = 0;
-            return Ok(());
+            if !(self.summary.config.count_zero_on_binary_quit
+                && !self.summary.config.exclude_zero
+                && self.summary.config.kind == SummaryKind::Count)
+            {
+                return Ok(());
+            }
         }
 
         let show_count =
@@ -765,20 +871,17 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for SummarySink<'p, 's, M, W> {
         match self.summary.config.kind {
             SummaryKind::Count => {
                 if show_count {
-                    self.write_path_field()?;
-                    self.write(self.match_count.to_string().as_bytes())?;
-                    self.write_line_term(searcher)?;
+                    self.write_count_line(self.match_count, searcher)?;
                 }
             }
             SummaryKind::CountMatches => {
                 if show_count {
-                    self.write_path_field()?;
-                    let stats = self
+                    let count = self
                         .stats
                         .as_ref()
-                        .expect("CountMatches should enable stats tracking");
-                    self.write(stats.matches().to_string().as_bytes())?;
-                    self.write_line_term(searcher)?;
+                        .expect("CountMatches should enable stats tracking")
+                        .matches();
+                    self.write_count_line(count, searcher)?;
                 }
             }
             SummaryKind::PathWithMatch => {
@@ -794,6 +897,16 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for SummarySink<'p, 's, M, W> {
             SummaryKind::QuietWithMatch | SummaryKind::QuietWithoutMatch => {}
         }
         Ok(())
+    }
+
+    #[inline]
+    fn binary_offset_needed_without_match(&self) -> bool {
+        self.stats.is_some()
+            || !self.summary.config.exclude_zero
+            || matches!(
+                self.summary.config.kind,
+                SummaryKind::PathWithoutMatch | SummaryKind::QuietWithoutMatch
+            )
     }
 }
 

@@ -115,7 +115,13 @@ impl InnerLiterals {
         let hir = Hir::alternation(alts);
         log::debug!("extracted fast line regex: {:?}", hir.to_string());
         let re = Regex::builder()
-            .configure(Regex::config().utf8_empty(false))
+            .configure(
+                Regex::config()
+                    .utf8_empty(false)
+                    .dfa(false)
+                    .onepass_size_limit(Some(256 * 1024))
+                    .hybrid_cache_capacity(128 * 1024),
+            )
             .build_from_hir(&hir)
             .map_err(Error::regex)?;
         Ok(Some(re))

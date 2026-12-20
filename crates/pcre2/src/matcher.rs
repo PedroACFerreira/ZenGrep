@@ -1,20 +1,84 @@
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    sync::{Arc, OnceLock},
+};
 
 use {
-    grep_matcher::{Captures, Match, Matcher},
+    grep_matcher::{Captures, LineTerminator, Match, Matcher},
     pcre2::bytes::{CaptureLocations, Regex, RegexBuilder},
 };
 
 use crate::error::Error;
+
+#[inline]
+fn is_gnu_grep_compat() -> bool {
+    static COMPAT: OnceLock<bool> = OnceLock::new();
+    *COMPAT.get_or_init(|| {
+        std::env::var_os("ZRG_GNU_GREP_COMPAT").is_some_and(|v| v == "1")
+    })
+}
 
 /// A builder for configuring the compilation of a PCRE2 regex.
 #[derive(Clone, Debug)]
 pub struct RegexMatcherBuilder {
     builder: RegexBuilder,
     case_smart: bool,
+    multi_line: bool,
+    dotall: bool,
+    extended: bool,
+    crlf: bool,
+    line_terminator: Option<u8>,
     word: bool,
     fixed_strings: bool,
     whole_line: bool,
+    utf: bool,
+    ucp: bool,
+    gnu_record_term: u8,
+}
+
+/// Peel leading PCRE2 start-of-pattern option verbs (`(*UTF)`, `(*UCP)`,
+/// `(*LIMIT_MATCH=...)`, etc.) that PCRE2 requires to remain at offset 0.
+fn split_leading_pcre2_option_verbs(pat: &str) -> (&str, &str) {
+    let mut rest = pat;
+    let mut split_idx = 0usize;
+    while let Some(after_open) = rest.strip_prefix("(*") {
+        let Some(close_rel) = after_open.find(')') else {
+            break;
+        };
+        let token = &after_open[..close_rel];
+        let is_opt_verb = matches!(
+            token,
+            "UTF"
+                | "UTF8"
+                | "UTF16"
+                | "UTF32"
+                | "UCP"
+                | "CR"
+                | "LF"
+                | "CRLF"
+                | "ANYCRLF"
+                | "ANY"
+                | "BSR_ANYCRLF"
+                | "BSR_UNICODE"
+                | "NO_START_OPT"
+                | "NO_AUTO_POSSESS"
+                | "NO_DOTSTAR_ANCHOR"
+                | "NO_JIT"
+                | "NO_STUDY"
+                | "NOTEMPTY"
+                | "NOTEMPTY_ATSTART"
+        ) || token.starts_with("LIMIT_MATCH=")
+            || token.starts_with("LIMIT_DEPTH=")
+            || token.starts_with("LIMIT_HEAP=")
+            || token.starts_with("LIMIT_RECURSION=");
+        if !is_opt_verb {
+            break;
+        }
+        let step = 2 + close_rel + 1;
+        split_idx += step;
+        rest = &rest[step..];
+    }
+    (&pat[..split_idx], rest)
 }
 
 impl RegexMatcherBuilder {
@@ -23,221 +87,238 @@ impl RegexMatcherBuilder {
         RegexMatcherBuilder {
             builder: RegexBuilder::new(),
             case_smart: false,
+            multi_line: false,
+            dotall: false,
+            extended: false,
+            crlf: false,
+            line_terminator: None,
             word: false,
             fixed_strings: false,
             whole_line: false,
+            utf: false,
+            ucp: false,
+            gnu_record_term: b'\n',
         }
     }
 
     /// Compile the given pattern into a PCRE matcher using the current
     /// configuration.
-    ///
-    /// If there was a problem compiling the pattern, then an error is
-    /// returned.
     pub fn build(&self, pattern: &str) -> Result<RegexMatcher, Error> {
         self.build_many(&[pattern])
     }
 
+    fn assemble_alt(&self, hoisted: &str, bodies: Vec<String>) -> String {
+        let alt = if bodies.is_empty() {
+            r"[^\S\s]".to_string()
+        } else {
+            bodies.join("|")
+        };
+        if self.whole_line {
+            format!(r"{hoisted}(?m:^)(?:{alt})(?m:$)")
+        } else if self.word {
+            format!(r"(?<!\w)(?:{alt})(?!\w)")
+        } else if !hoisted.is_empty() {
+            format!("{hoisted}{alt}")
+        } else {
+            alt
+        }
+    }
+
     /// Compile all of the given patterns into a single regex that matches when
     /// at least one of the patterns matches.
-    ///
-    /// If there was a problem building the regex, then an error is returned.
     pub fn build_many<P: AsRef<str>>(
         &self,
         patterns: &[P],
     ) -> Result<RegexMatcher, Error> {
         let mut builder = self.builder.clone();
-        let mut pats = Vec::with_capacity(patterns.len());
-        for p in patterns.iter() {
-            pats.push(if self.fixed_strings {
-                format!("(?:{})", pcre2::escape(p.as_ref()))
-            } else {
-                format!("(?:{})", p.as_ref())
-            });
-        }
-        let mut singlepat = if patterns.is_empty() {
-            // A way to spell a pattern that can never match anything.
-            r"[^\S\s]".to_string()
-        } else {
-            pats.join("|")
-        };
-        if self.case_smart && !has_uppercase_literal(&singlepat) {
+        if self.case_smart
+            && !patterns.iter().any(|p| {
+                if self.fixed_strings {
+                    p.as_ref().chars().any(|c| c.is_uppercase())
+                } else {
+                    has_uppercase_literal(p.as_ref())
+                }
+            })
+        {
             builder.caseless(true);
         }
-        if self.whole_line {
-            singlepat = format!(r"(?m:^)(?:{})(?m:$)", singlepat);
-        } else if self.word {
-            // We make this option exclusive with whole_line because when
-            // whole_line is enabled, all matches necessary fall on word
-            // boundaries. So this extra goop is strictly redundant.
-            singlepat = format!(r"(?<!\w)(?:{})(?!\w)", singlepat);
-        }
-        log::trace!("final regex: {:?}", singlepat);
-        builder.build(&singlepat).map_err(Error::regex).map(|regex| {
-            let mut names = HashMap::new();
-            for (i, name) in regex.capture_names().iter().enumerate() {
-                if let Some(ref name) = *name {
-                    names.insert(name.to_string(), i);
-                }
+        let gnu_compat = is_gnu_grep_compat();
+        if gnu_compat && !self.fixed_strings {
+            for p in patterns {
+                builder.build(p.as_ref()).map_err(Error::regex)?;
             }
-            RegexMatcher { regex, names }
+        }
+        let mut hoisted_verbs = String::new();
+        let mut pats = Vec::with_capacity(patterns.len());
+        for p in patterns {
+            let s = p.as_ref();
+            if self.fixed_strings {
+                pats.push(format!("(?:{})", pcre2::escape(s)));
+            } else if gnu_compat && !self.word {
+                let (verbs, body) = split_leading_pcre2_option_verbs(s);
+                hoisted_verbs.push_str(verbs);
+                pats.push(format!("(?:{body})"));
+            } else {
+                pats.push(format!("(?:{s})"));
+            }
+        }
+        let singlepat = self.assemble_alt(&hoisted_verbs, pats);
+        log::trace!("final regex: {:?}", singlepat);
+        let regex = builder.build(&singlepat).map_err(Error::regex)?;
+        let names: HashMap<String, usize> = regex
+            .capture_names()
+            .iter()
+            .enumerate()
+            .filter_map(|(i, n)| n.as_ref().map(|s| (s.to_string(), i)))
+            .collect();
+        let gnu_utf8_compat = gnu_compat
+            && (self.utf
+                || self.ucp
+                || hoisted_verbs.contains("(*UTF")
+                || hoisted_verbs.contains("(*UCP)"));
+        let gnu_no_bol = if gnu_utf8_compat && !self.whole_line {
+            inject_notbol_on_caret(&singlepat).map(|pat| {
+                Arc::new(GnuNoBol {
+                    builder,
+                    pat,
+                    regex: OnceLock::new(),
+                })
+            })
+        } else {
+            None
+        };
+        let line_terminator = self.effective_line_terminator(patterns, gnu_compat);
+        Ok(RegexMatcher {
+            regex,
+            names,
+            line_terminator,
+            gnu_utf8_compat,
+            gnu_whole_line: self.whole_line,
+            gnu_record_term: self.gnu_record_term,
+            gnu_no_bol,
         })
     }
 
-    /// Enables case insensitive matching.
-    ///
-    /// If the `utf` option is also set, then Unicode case folding is used
-    /// to determine case insensitivity. When the `utf` option is not set,
-    /// then only standard ASCII case insensitivity is considered.
-    ///
-    /// This option corresponds to the `i` flag.
+    fn effective_line_terminator<P: AsRef<str>>(
+        &self,
+        patterns: &[P],
+        gnu_compat: bool,
+    ) -> Option<LineTerminator> {
+        let byte = self.line_terminator?;
+        if gnu_compat || self.crlf || patterns.is_empty() {
+            return None;
+        }
+        if self.fixed_strings {
+            if patterns.iter().any(|p| p.as_ref().as_bytes().contains(&byte)) {
+                return None;
+            }
+            if self.whole_line && byte != b'\n' {
+                return None;
+            }
+            return Some(LineTerminator::byte(byte));
+        }
+        if !self.multi_line || self.dotall || self.extended || byte != b'\n' {
+            return None;
+        }
+        patterns
+            .iter()
+            .all(|p| pcre2_pattern_is_single_line_safe(p.as_ref()))
+            .then(|| LineTerminator::byte(byte))
+    }
+
+    /// Enables case insensitive matching (`i` flag).
     pub fn caseless(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.builder.caseless(yes);
         self
     }
 
     /// Whether to enable "smart case" or not.
-    ///
-    /// When smart case is enabled, the builder will automatically enable
-    /// case insensitive matching based on how the pattern is written. Namely,
-    /// case insensitive mode is enabled when both of the following things
-    /// are believed to be true:
-    ///
-    /// 1. The pattern contains at least one literal character. For example,
-    ///    `a\w` contains a literal (`a`) but `\w` does not.
-    /// 2. Of the literals in the pattern, none of them are considered to be
-    ///    uppercase according to Unicode. For example, `foo\pL` has no
-    ///    uppercase literals but `Foo\pL` does.
-    ///
-    /// Note that the implementation of this is not perfect. Namely, `\p{Ll}`
-    /// will prevent case insensitive matching even though it is part of a meta
-    /// sequence. This bug will probably never be fixed.
     pub fn case_smart(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.case_smart = yes;
         self
     }
 
-    /// Enables "dot all" matching.
-    ///
-    /// When enabled, the `.` metacharacter in the pattern matches any
-    /// character, include `\n`. When disabled (the default), `.` will match
-    /// any character except for `\n`.
-    ///
-    /// This option corresponds to the `s` flag.
+    /// Enables "dot all" matching (`s` flag).
     pub fn dotall(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
+        self.dotall = yes;
         self.builder.dotall(yes);
         self
     }
 
-    /// Enable "extended" mode in the pattern, where whitespace is ignored.
-    ///
-    /// This option corresponds to the `x` flag.
+    /// Enable "extended" mode (`x` flag), ignoring unescaped whitespace/comments.
     pub fn extended(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
+        self.extended = yes;
         self.builder.extended(yes);
         self
     }
 
-    /// Enable multiline matching mode.
-    ///
-    /// When enabled, the `^` and `$` anchors will match both at the beginning
-    /// and end of a subject string, in addition to matching at the start of
-    /// a line and the end of a line. When disabled, the `^` and `$` anchors
-    /// will only match at the beginning and end of a subject string.
-    ///
-    /// This option corresponds to the `m` flag.
+    /// Enable multiline matching mode (`m` flag).
     pub fn multi_line(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
+        self.multi_line = yes;
         self.builder.multi_line(yes);
         self
     }
 
+    /// Set an ASCII line terminator for fast candidate-line search when the
+    /// pattern and mode guarantee matches never cross or depend on newlines.
+    pub fn line_terminator(
+        &mut self,
+        line_term: Option<u8>,
+    ) -> &mut RegexMatcherBuilder {
+        self.line_terminator = line_term;
+        self
+    }
+
+    /// Set the record terminator byte (`\n` or `\0`) used under GNU `grep`
+    /// invalid-UTF-8 PCRE2 compatibility mode.
+    pub fn gnu_record_terminator(
+        &mut self,
+        term: u8,
+    ) -> &mut RegexMatcherBuilder {
+        self.gnu_record_term = term;
+        self
+    }
+
     /// Enable matching of CRLF as a line terminator.
-    ///
-    /// When enabled, anchors such as `^` and `$` will match any of the
-    /// following as a line terminator: `\r`, `\n` or `\r\n`.
-    ///
-    /// This is disabled by default, in which case, only `\n` is recognized as
-    /// a line terminator.
     pub fn crlf(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
+        self.crlf = yes;
         self.builder.crlf(yes);
         self
     }
 
     /// Require that all matches occur on word boundaries.
-    ///
-    /// Enabling this option is subtly different than putting `\b` assertions
-    /// on both sides of your pattern. In particular, a `\b` assertion requires
-    /// that one side of it match a word character while the other match a
-    /// non-word character. This option, in contrast, merely requires that
-    /// one side match a non-word character.
-    ///
-    /// For example, `\b-2\b` will not match `foo -2 bar` since `-` is not a
-    /// word character. However, `-2` with this `word` option enabled will
-    /// match the `-2` in `foo -2 bar`.
     pub fn word(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.word = yes;
         self
     }
 
-    /// Whether the patterns should be treated as literal strings or not. When
-    /// this is active, all characters, including ones that would normally be
-    /// special regex meta characters, are matched literally.
+    /// Whether the patterns should be treated as literal strings or not.
     pub fn fixed_strings(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.fixed_strings = yes;
         self
     }
 
-    /// Whether each pattern should match the entire line or not. This is
-    /// equivalent to surrounding the pattern with `(?m:^)` and `(?m:$)`.
+    /// Whether each pattern should match the entire line or not.
     pub fn whole_line(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.whole_line = yes;
         self
     }
 
-    /// Enable Unicode matching mode.
-    ///
-    /// When enabled, the following patterns become Unicode aware: `\b`, `\B`,
-    /// `\d`, `\D`, `\s`, `\S`, `\w`, `\W`.
-    ///
-    /// When set, this implies UTF matching mode. It is not possible to enable
-    /// Unicode matching mode without enabling UTF matching mode.
-    ///
-    /// This is disabled by default.
+    /// Enable Unicode matching mode (`PCRE2_UCP`, implies UTF mode).
     pub fn ucp(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
+        self.ucp = yes;
         self.builder.ucp(yes);
         self
     }
 
-    /// Enable UTF matching mode.
-    ///
-    /// When enabled, characters are treated as sequences of code units that
-    /// make up a single codepoint instead of as single bytes. For example,
-    /// this will cause `.` to match any single UTF-8 encoded codepoint, where
-    /// as when this is disabled, `.` will any single byte (except for `\n` in
-    /// both cases, unless "dot all" mode is enabled).
-    ///
-    /// Note that when UTF matching mode is enabled, every search performed
-    /// will do a UTF-8 validation check, which can impact performance. The
-    /// UTF-8 check can be disabled via the `disable_utf_check` option, but it
-    /// is undefined behavior to enable UTF matching mode and search invalid
-    /// UTF-8.
-    ///
-    /// This is disabled by default.
+    /// Enable UTF matching mode (`PCRE2_UTF`).
     pub fn utf(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
+        self.utf = yes;
         self.builder.utf(yes);
         self
     }
 
-    /// This is now deprecated and is a no-op.
-    ///
-    /// Previously, this option permitted disabling PCRE2's UTF-8 validity
-    /// check, which could result in undefined behavior if the haystack was
-    /// not valid UTF-8. But PCRE2 introduced a new option, `PCRE2_MATCH_INVALID_UTF`,
-    /// in 10.34 which this crate always sets. When this option is enabled,
-    /// PCRE2 claims to not have undefined behavior when the haystack is
-    /// invalid UTF-8.
-    ///
-    /// Therefore, disabling the UTF-8 check is not something that is exposed
-    /// by this crate.
+    /// Deprecated no-op (`PCRE2_MATCH_INVALID_UTF` handles invalid UTF-8 safely).
     #[deprecated(
         since = "0.2.4",
         note = "now a no-op due to new PCRE2 features"
@@ -247,47 +328,18 @@ impl RegexMatcherBuilder {
     }
 
     /// Enable PCRE2's JIT and return an error if it's not available.
-    ///
-    /// This generally speeds up matching quite a bit. The downside is that it
-    /// can increase the time it takes to compile a pattern.
-    ///
-    /// If the JIT isn't available or if JIT compilation returns an error, then
-    /// regex compilation will fail with the corresponding error.
-    ///
-    /// This is disabled by default, and always overrides `jit_if_available`.
     pub fn jit(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.builder.jit(yes);
         self
     }
 
     /// Enable PCRE2's JIT if it's available.
-    ///
-    /// This generally speeds up matching quite a bit. The downside is that it
-    /// can increase the time it takes to compile a pattern.
-    ///
-    /// If the JIT isn't available or if JIT compilation returns an error,
-    /// then a debug message with the error will be emitted and the regex will
-    /// otherwise silently fall back to non-JIT matching.
-    ///
-    /// This is disabled by default, and always overrides `jit`.
     pub fn jit_if_available(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.builder.jit_if_available(yes);
         self
     }
 
-    /// Set the maximum size of PCRE2's JIT stack, in bytes. If the JIT is
-    /// not enabled, then this has no effect.
-    ///
-    /// When `None` is given, no custom JIT stack will be created, and instead,
-    /// the default JIT stack is used. When the default is used, its maximum
-    /// size is 32 KB.
-    ///
-    /// When this is set, then a new JIT stack will be created with the given
-    /// maximum size as its limit.
-    ///
-    /// Increasing the stack size can be useful for larger regular expressions.
-    ///
-    /// By default, this is set to `None`.
+    /// Set the maximum size of PCRE2's JIT stack, in bytes.
     pub fn max_jit_stack_size(
         &mut self,
         bytes: Option<usize>,
@@ -297,11 +349,145 @@ impl RegexMatcherBuilder {
     }
 }
 
+impl Default for RegexMatcherBuilder {
+    fn default() -> RegexMatcherBuilder {
+        RegexMatcherBuilder::new()
+    }
+}
+
+#[inline]
+fn is_invalid_utf8(bytes: &[u8]) -> bool {
+    !bytes.is_ascii() && std::str::from_utf8(bytes).is_err()
+}
+
+#[derive(Debug)]
+struct GnuNoBol {
+    builder: RegexBuilder,
+    pat: String,
+    regex: OnceLock<Option<Regex>>,
+}
+
+/// Rewrite unescaped BOL `^` outside `[...]`, `\Q...\E`, `(?#...)`, and `(?^`
+/// to `(?:(?<!\A)^)` so `PCRE2_NOTBOL` holds at offset 0 of a sliced subject
+/// while `\A` continues to match offset 0.
+fn inject_notbol_on_caret(pat: &str) -> Option<String> {
+    if !pat.contains('^') {
+        return None;
+    }
+    let b = pat.as_bytes();
+    let mut out = String::with_capacity(pat.len() + 16);
+    let (mut i, mut changed) = (0usize, false);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                let end = if b.get(i + 1) == Some(&b'Q') {
+                    pat[i + 2..].find(r"\E").map_or(b.len(), |p| i + 4 + p)
+                } else if b.get(i + 1) == Some(&b'c') && i + 2 < b.len() {
+                    i + 3
+                } else {
+                    (i + 1
+                        + pat
+                            .get(i + 1..)
+                            .and_then(|s| s.chars().next())
+                            .map_or(0, char::len_utf8))
+                    .min(b.len())
+                };
+                out.push_str(&pat[i..end]);
+                i = end;
+            }
+            b'[' => {
+                let start = i;
+                i += 1 + usize::from(b.get(i + 1) == Some(&b'^'));
+                if b.get(i) == Some(&b']') {
+                    i += 1;
+                }
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        i = if b.get(i + 1) == Some(&b'Q') {
+                            pat[i + 2..]
+                                .find(r"\E")
+                                .map_or(b.len(), |p| i + 4 + p)
+                        } else {
+                            (i + 1
+                                + pat
+                                    .get(i + 1..)
+                                    .and_then(|s| s.chars().next())
+                                    .map_or(0, char::len_utf8))
+                            .min(b.len())
+                        };
+                    } else if b[i] == b'['
+                        && matches!(b.get(i + 1), Some(b':' | b'.' | b'='))
+                    {
+                        let d = b[i + 1];
+                        i += 2;
+                        while i + 1 < b.len()
+                            && !(b[i] == d && b[i + 1] == b']')
+                        {
+                            i += 1;
+                        }
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == b']' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                out.push_str(&pat[start..i]);
+            }
+            b'(' if b.get(i + 1) == Some(&b'?') => {
+                if b.get(i + 2) == Some(&b'#') {
+                    let start = i;
+                    i += 3;
+                    while i < b.len() && b[i] != b')' {
+                        i += 1 + usize::from(b[i] == b'\\' && i + 1 < b.len());
+                    }
+                    i = (i + 1).min(b.len());
+                    out.push_str(&pat[start..i]);
+                } else if b.get(i + 2) == Some(&b'^') {
+                    out.push_str("(?^");
+                    i += 3;
+                } else {
+                    out.push_str("(?");
+                    i += 2;
+                }
+            }
+            b'^' => {
+                out.push_str(r"(?:(?<!\A)^)");
+                changed = true;
+                i += 1;
+            }
+            _ => {
+                let ch = pat[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    changed.then_some(out)
+}
+
 /// An implementation of the `Matcher` trait using PCRE2.
 #[derive(Clone, Debug)]
 pub struct RegexMatcher {
     regex: Regex,
     names: HashMap<String, usize>,
+    line_terminator: Option<LineTerminator>,
+    gnu_utf8_compat: bool,
+    gnu_whole_line: bool,
+    gnu_record_term: u8,
+    gnu_no_bol: Option<Arc<GnuNoBol>>,
+}
+
+/// A GNU-compat match inside a record holding invalid UTF-8: `mat` is relative
+/// to `sub`, the record minus its leading invalid bytes at `subj_start`, and
+/// `from` is the offset in `sub` the winning search started at.
+struct GnuSubHit<'a> {
+    re: &'a Regex,
+    sub: &'a [u8],
+    subj_start: usize,
+    from: usize,
+    mat: Match,
 }
 
 impl RegexMatcher {
@@ -309,6 +495,87 @@ impl RegexMatcher {
     /// configuration.
     pub fn new(pattern: &str) -> Result<RegexMatcher, Error> {
         RegexMatcherBuilder::new().build(pattern)
+    }
+
+    /// Create a new line-oriented matcher (`(?m)` with `\n` line terminator).
+    pub fn new_line_matcher(pattern: &str) -> Result<RegexMatcher, Error> {
+        RegexMatcherBuilder::new()
+            .multi_line(true)
+            .line_terminator(Some(b'\n'))
+            .build(pattern)
+    }
+
+    #[inline]
+    fn gnu_record_bounds(&self, haystack: &[u8], at: usize) -> (usize, usize) {
+        let term = self.gnu_record_term;
+        let clamped = at.min(haystack.len());
+        let rec_start =
+            memchr::memrchr(term, &haystack[..clamped]).map_or(0, |i| i + 1);
+        let rec_end = memchr::memchr(term, &haystack[rec_start..])
+            .map_or(haystack.len(), |i| rec_start + i);
+        (rec_start, rec_end)
+    }
+
+    #[inline]
+    fn sub_regex(&self, suppress_bol: bool) -> &Regex {
+        if suppress_bol
+            && let Some(ref nb) = self.gnu_no_bol
+            && let Some(re) = nb
+                .regex
+                .get_or_init(|| nb.builder.build(&nb.pat).ok())
+                .as_ref()
+        {
+            return re;
+        }
+        &self.regex
+    }
+
+    fn find_at_gnu_invalid_utf8_raw<'a>(
+        &'a self,
+        rec: &'a [u8],
+        local_from: usize,
+    ) -> Result<Option<GnuSubHit<'a>>, Error> {
+        if self.gnu_whole_line {
+            return Ok(None);
+        }
+        let subj_start = rec
+            .iter()
+            .position(|&b| !matches!(b, 0x80..=0xC1 | 0xFE..=0xFF))
+            .unwrap_or(rec.len());
+        let sub = &rec[subj_start..];
+        let re = self.sub_regex(subj_start > 0);
+        let mut start = local_from.saturating_sub(subj_start);
+        let mut primary: Option<Match> = None;
+        while start <= sub.len() {
+            match re.find_at(sub, start) {
+                Ok(Some(m)) => {
+                    primary = Some(Match::new(m.start(), m.end()));
+                    break;
+                }
+                Ok(None) => break,
+                Err(_) if start > 0 && start < sub.len() => start += 1,
+                Err(_) if start > 0 => break,
+                Err(err) => return Err(Error::regex(err)),
+            }
+        }
+        let won = probe_invalid_utf8_offsets(
+            sub,
+            start.saturating_add(1),
+            &mut primary,
+            |idx| {
+                re.find_at(sub, idx)
+                    .ok()
+                    .flatten()
+                    .map(|m2| Match::new(m2.start(), m2.end()))
+            },
+        );
+        Ok(primary.map(|mat| GnuSubHit {
+            re,
+            sub,
+            subj_start,
+            from: won.unwrap_or(start),
+            mat,
+        }))
     }
 }
 
@@ -321,6 +588,15 @@ impl Matcher for RegexMatcher {
         haystack: &[u8],
         at: usize,
     ) -> Result<Option<Match>, Error> {
+        if self.gnu_utf8_compat && at <= haystack.len() {
+            let (rec_start, rec_end) = self.gnu_record_bounds(haystack, at);
+            let rec = &haystack[rec_start..rec_end];
+            if is_invalid_utf8(rec) {
+                return Ok(self
+                    .find_at_gnu_invalid_utf8_raw(rec, at - rec_start)?
+                    .map(|hit| hit.mat.offset(rec_start + hit.subj_start)));
+            }
+        }
         Ok(self
             .regex
             .find_at(haystack, at)
@@ -340,6 +616,10 @@ impl Matcher for RegexMatcher {
         self.names.get(name).copied()
     }
 
+    fn line_terminator(&self) -> Option<LineTerminator> {
+        self.line_terminator
+    }
+
     fn try_find_iter<F, E>(
         &self,
         haystack: &[u8],
@@ -348,10 +628,53 @@ impl Matcher for RegexMatcher {
     where
         F: FnMut(Match) -> Result<bool, E>,
     {
+        if self.gnu_utf8_compat && is_invalid_utf8(haystack) {
+            return self.try_find_iter_at(haystack, 0, matched);
+        }
         for result in self.regex.find_iter(haystack) {
             let m = result.map_err(Error::regex)?;
             match matched(Match::new(m.start(), m.end())) {
                 Ok(true) => continue,
+                Ok(false) => return Ok(Ok(())),
+                Err(err) => return Ok(Err(err)),
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn try_find_iter_at<F, E>(
+        &self,
+        haystack: &[u8],
+        at: usize,
+        mut matched: F,
+    ) -> Result<Result<(), E>, Error>
+    where
+        F: FnMut(Match) -> Result<bool, E>,
+    {
+        let use_gnu_invalid = self.gnu_utf8_compat && is_invalid_utf8(haystack);
+        let (mut last_end, mut last_match) = (at, None);
+        while last_end <= haystack.len() {
+            let opt_m = if use_gnu_invalid {
+                self.find_at(haystack, last_end)?
+            } else {
+                self.regex
+                    .find_at(haystack, last_end)
+                    .map_err(Error::regex)?
+                    .map(|m| Match::new(m.start(), m.end()))
+            };
+            let Some(m) = opt_m else { break };
+            if m.is_empty() {
+                let Some(next) = m.end().checked_add(1) else { break };
+                last_end = next;
+                if Some(m.end()) == last_match {
+                    continue;
+                }
+            } else {
+                last_end = m.end();
+            }
+            last_match = Some(m.end());
+            match matched(m) {
+                Ok(true) => {}
                 Ok(false) => return Ok(Ok(())),
                 Err(err) => return Ok(Err(err)),
             }
@@ -365,6 +688,27 @@ impl Matcher for RegexMatcher {
         at: usize,
         caps: &mut RegexCaptures,
     ) -> Result<bool, Error> {
+        if self.gnu_utf8_compat && at <= haystack.len() {
+            let (rec_start, rec_end) = self.gnu_record_bounds(haystack, at);
+            let rec = &haystack[rec_start..rec_end];
+            if is_invalid_utf8(rec) {
+                caps.offset = 0;
+                if let Some(hit) =
+                    self.find_at_gnu_invalid_utf8_raw(rec, at - rec_start)?
+                    && hit
+                        .re
+                        .captures_read_at(&mut caps.locs, hit.sub, hit.from)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                {
+                    caps.offset = rec_start + hit.subj_start;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        }
+        caps.offset = 0;
         Ok(self
             .regex
             .captures_read_at(&mut caps.locs, haystack, at)
@@ -374,23 +718,10 @@ impl Matcher for RegexMatcher {
 }
 
 /// Represents the match offsets of each capturing group in a match.
-///
-/// The first, or `0`th capture group, always corresponds to the entire match
-/// and is guaranteed to be present when a match occurs. The next capture
-/// group, at index `1`, corresponds to the first capturing group in the regex,
-/// ordered by the position at which the left opening parenthesis occurs.
-///
-/// Note that not all capturing groups are guaranteed to be present in a match.
-/// For example, in the regex, `(?P<foo>\w)|(?P<bar>\W)`, only one of `foo`
-/// or `bar` will ever be set in any given match.
-///
-/// In order to access a capture group by name, you'll need to first find the
-/// index of the group using the corresponding matcher's `capture_index`
-/// method, and then use that index with `RegexCaptures::get`.
 #[derive(Clone, Debug)]
 pub struct RegexCaptures {
-    /// Where the locations are stored.
     locs: CaptureLocations,
+    offset: usize,
 }
 
 impl Captures for RegexCaptures {
@@ -399,26 +730,148 @@ impl Captures for RegexCaptures {
     }
 
     fn get(&self, i: usize) -> Option<Match> {
-        self.locs.get(i).map(|(s, e)| Match::new(s, e))
+        self.locs
+            .get(i)
+            .map(|(s, e)| Match::new(s + self.offset, e + self.offset))
     }
 }
 
 impl RegexCaptures {
     pub(crate) fn new(locs: CaptureLocations) -> RegexCaptures {
-        RegexCaptures { locs }
+        RegexCaptures { locs, offset: 0 }
     }
 }
 
-/// Determine whether the pattern contains an uppercase character which should
-/// negate the effect of the smart-case option.
-///
-/// Ideally we would be able to check the AST in order to correctly handle
-/// things like '\p{Ll}' and '\p{Lu}' (which should be treated as explicitly
-/// cased), but PCRE doesn't expose enough details for that kind of analysis.
-/// For now, our 'good enough' solution is to simply perform a semi-naïve
-/// scan of the input pattern and ignore all characters following a '\'. The
-/// This at least lets us support the most common cases, like 'foo\w' and
-/// 'foo\S', in an intuitive manner.
+fn probe_invalid_utf8_offsets(
+    sub: &[u8],
+    lo: usize,
+    best: &mut Option<Match>,
+    mut probe: impl FnMut(usize) -> Option<Match>,
+) -> Option<usize> {
+    let mut limit = best.map_or(sub.len(), |b| b.start());
+    if lo >= limit {
+        return None;
+    }
+    // Decode from the sequence boundary at or before `lo` rather than from 0:
+    // a non-continuation byte always starts a new sequence, and a byte with
+    // three continuation bytes before it can never be part of a valid one.
+    let mut p = lo;
+    while p > 0 && lo - p < 3 && (sub[p] & 0xC0) == 0x80 {
+        p -= 1;
+    }
+    let mut won: Option<usize> = None;
+    for chunk in sub[p..].utf8_chunks() {
+        p += chunk.valid().len();
+        for _ in 0..chunk.invalid().len() {
+            if p >= limit {
+                return won;
+            }
+            if p >= lo
+                && let Some(m2) = probe(p)
+                && best.is_none_or(|b| {
+                    m2.start() < b.start()
+                        || (m2.start() == b.start() && m2.end() < b.end())
+                })
+            {
+                *best = Some(m2);
+                won = Some(p);
+                limit = m2.start();
+                if m2.start() <= p {
+                    return won;
+                }
+            }
+            p += 1;
+        }
+    }
+    won
+}
+
+/// Conservatively returns `true` only when a PCRE2 pattern compiled with
+/// `multi_line(true)`, `!dotall`, `!crlf`, and `!extended` cannot match `\n`
+/// and cannot observe cross-line context (no negated/POSIX classes, `\s`/`\D`/
+/// `\W`/`\v`/`\R`, haystack anchors `\A`/`\Z`/`\z`, inline mode switches, or
+/// lookarounds).
+fn pcre2_pattern_is_single_line_safe(pat: &str) -> bool {
+    let b = pat.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\n' | b'\r' => return false,
+            b'\\' => {
+                let Some(&esc) = b.get(i + 1) else {
+                    return false;
+                };
+                let ok = matches!(
+                    esc,
+                    b'd' | b'w' | b'h' | b'b' | b'B' | b't' | b'a' | b'e'
+                        | b'f' | b' ' | b'1'..=b'9'
+                ) || esc.is_ascii_punctuation();
+                if !ok {
+                    return false;
+                }
+                i += 2;
+            }
+            b'[' => {
+                i += 1;
+                if b.get(i) == Some(&b'^') {
+                    return false;
+                }
+                if b.get(i) == Some(&b']') {
+                    i += 1;
+                }
+                let mut closed = false;
+                while i < b.len() {
+                    match b[i] {
+                        b'\n' | b'\r' => return false,
+                        b'[' if matches!(b.get(i + 1), Some(b':' | b'.' | b'=')) => {
+                            return false;
+                        }
+                        b'\\' => {
+                            let Some(&esc) = b.get(i + 1) else {
+                                return false;
+                            };
+                            let ok = matches!(
+                                esc,
+                                b'd' | b'w' | b'h' | b'b' | b't' | b'a'
+                                    | b'e' | b'f' | b' '
+                            ) || esc.is_ascii_punctuation();
+                            if !ok {
+                                return false;
+                            }
+                            i += 2;
+                        }
+                        b']' => {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        _ => i += 1,
+                    }
+                }
+                if !closed {
+                    return false;
+                }
+            }
+            b'(' => {
+                if b.get(i + 1) == Some(&b'*') {
+                    return false;
+                }
+                if b.get(i + 1) == Some(&b'?') {
+                    if b.get(i + 2) == Some(&b':') {
+                        i += 3;
+                        continue;
+                    }
+                    return false;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    true
+}
+
+/// Determine whether the pattern contains an uppercase literal character.
 fn has_uppercase_literal(pattern: &str) -> bool {
     let mut chars = pattern.chars();
     while let Some(c) = chars.next() {
@@ -437,8 +890,6 @@ mod tests {
 
     use super::*;
 
-    // Test that enabling word matches does the right thing and demonstrate
-    // the difference between it and surrounding the regex in `\b`.
     #[test]
     fn word() {
         let matcher =
@@ -450,24 +901,15 @@ mod tests {
         assert!(!matcher.is_match(b"abc -2 foo").unwrap());
     }
 
-    // Test that enabling CRLF permits `$` to match at the end of a line.
     #[test]
     fn line_terminator_crlf() {
-        // Test normal use of `$` with a `\n` line terminator.
         let matcher = RegexMatcherBuilder::new()
             .multi_line(true)
             .build(r"abc$")
             .unwrap();
         assert!(matcher.is_match(b"abc\n").unwrap());
-
-        // Test that `$` doesn't match at `\r\n` boundary normally.
-        let matcher = RegexMatcherBuilder::new()
-            .multi_line(true)
-            .build(r"abc$")
-            .unwrap();
         assert!(!matcher.is_match(b"abc\r\n").unwrap());
 
-        // Now check the CRLF handling.
         let matcher = RegexMatcherBuilder::new()
             .multi_line(true)
             .crlf(true)
@@ -476,7 +918,6 @@ mod tests {
         assert!(matcher.is_match(b"abc\r\n").unwrap());
     }
 
-    // Test that smart case works.
     #[test]
     fn case_smart() {
         let matcher =
@@ -488,18 +929,40 @@ mod tests {
         assert!(!matcher.is_match(b"ABC").unwrap());
     }
 
-    // Test that finding candidate lines works as expected.
     #[test]
     fn candidate_lines() {
-        fn is_confirmed(m: LineMatchKind) -> bool {
-            match m {
-                LineMatchKind::Confirmed(_) => true,
-                _ => false,
-            }
-        }
-
         let matcher = RegexMatcherBuilder::new().build(r"\wfoo\s").unwrap();
         let m = matcher.find_candidate_line(b"afoo ").unwrap().unwrap();
-        assert!(is_confirmed(m));
+        assert!(matches!(m, LineMatchKind::Confirmed(_)));
+    }
+
+    #[test]
+    fn notbol_caret_rewrite_and_line_terminator_safety() {
+        assert_eq!(inject_notbol_on_caret(r"\Afoo"), None);
+        assert_eq!(
+            inject_notbol_on_caret(r"^foo|[^^]|\^|\Q^bar\E|(?#^)|(?^i:^baz)"),
+            Some(r"(?:(?<!\A)^)foo|[^^]|\^|\Q^bar\E|(?#^)|(?^i:(?:(?<!\A)^)baz)".to_string())
+        );
+
+        assert_eq!(RegexMatcher::new(r"foo\d+").unwrap().line_terminator(), None);
+        assert_eq!(
+            RegexMatcher::new_line_matcher(r"^foo_\d+$").unwrap().line_terminator(),
+            Some(LineTerminator::byte(b'\n')),
+        );
+        for unsafe_pat in [r"foo\s+bar", r"[^a]+", r"\Afoo", r".*o(?!.*\s)", "a\nb"] {
+            assert_eq!(RegexMatcher::new_line_matcher(unsafe_pat).unwrap().line_terminator(), None);
+        }
+        assert_eq!(
+            RegexMatcherBuilder::new().multi_line(true).dotall(true).line_terminator(Some(b'\n')).build(r"foo.+bar").unwrap().line_terminator(),
+            None,
+        );
+        assert_eq!(
+            RegexMatcherBuilder::new().multi_line(true).crlf(true).line_terminator(Some(b'\n')).build(r"foo$").unwrap().line_terminator(),
+            None,
+        );
+        assert_eq!(
+            RegexMatcherBuilder::new().fixed_strings(true).line_terminator(Some(b'\n')).build("literal needle").unwrap().line_terminator(),
+            Some(LineTerminator::byte(b'\n')),
+        );
     }
 }

@@ -5,6 +5,12 @@ use bstr::ByteSlice;
 /// The default buffer capacity that we use for the line buffer.
 pub(crate) const DEFAULT_BUFFER_CAPACITY: usize = 64 * (1 << 10); // 64 KB
 
+/// Maximum retained per-searcher buffer capacity after completing a file.
+/// Prevents parallel directory-walk workers from pinning hundreds of megabytes
+/// of heap memory across an entire walk after scanning a single giant line or
+/// multiline file.
+pub(crate) const MAX_RETAINED_BUFFER_CAPACITY: usize = 1 << 20; // 1 MiB
+
 /// The behavior of a searcher in the face of long lines and big contexts.
 ///
 /// When searching data incrementally using a fixed size buffer, this controls
@@ -86,6 +92,8 @@ impl BinaryDetection {
 struct Config {
     /// The number of bytes to attempt to read at a time.
     capacity: usize,
+    /// Optional fixed read chunk size per `fill` read call (GNU `grep` `fillbuf`).
+    gnu_block_read_size: Option<usize>,
     /// The line terminator.
     lineterm: u8,
     /// The behavior for handling long lines.
@@ -98,6 +106,7 @@ impl Default for Config {
     fn default() -> Config {
         Config {
             capacity: DEFAULT_BUFFER_CAPACITY,
+            gnu_block_read_size: None,
             lineterm: b'\n',
             buffer_alloc: BufferAllocation::default(),
             binary: BinaryDetection::default(),
@@ -121,7 +130,7 @@ impl LineBufferBuilder {
     pub(crate) fn build(&self) -> LineBuffer {
         LineBuffer {
             config: self.config,
-            buf: vec![0; self.config.capacity],
+            buf: Vec::new(),
             pos: 0,
             last_lineterm: 0,
             end: 0,
@@ -143,6 +152,16 @@ impl LineBufferBuilder {
         capacity: usize,
     ) -> &mut LineBufferBuilder {
         self.config.capacity = capacity;
+        self
+    }
+
+    /// Read fixed-size chunks on each `fill` call (matching GNU `grep`'s
+    /// 96 KiB `fillbuf` block reads regardless of rolled remainder length).
+    pub(crate) fn gnu_block_read_size(
+        &mut self,
+        block_size: Option<usize>,
+    ) -> &mut LineBufferBuilder {
+        self.config.gnu_block_read_size = block_size;
         self
     }
 
@@ -331,13 +350,34 @@ impl LineBuffer {
         self.config.binary = binary;
     }
 
-    /// Reset this buffer, such that it can be used with a new reader.
-    fn clear(&mut self) {
+    fn reset_indices(&mut self) {
         self.pos = 0;
         self.last_lineterm = 0;
         self.end = 0;
         self.absolute_byte_offset = 0;
         self.binary_byte_offset = None;
+    }
+
+    /// Reset this buffer, such that it can be used with a new reader.
+    fn clear(&mut self) {
+        self.reset_indices();
+        self.buf.truncate(self.config.capacity);
+    }
+
+    /// Release excess heap capacity if a long-line file grew `self.buf` past
+    /// `max_retained`, resetting to an empty idle buffer without double-allocating.
+    pub(crate) fn shrink_if_oversized(&mut self, max_retained: usize) {
+        if self.buf.capacity() > max_retained
+            && max_retained >= self.config.capacity
+        {
+            self.reset_indices();
+            self.buf = Vec::new();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.buf.capacity()
     }
 
     /// The absolute byte offset which corresponds to the starting offsets
@@ -414,8 +454,25 @@ impl LineBuffer {
         self.roll();
         assert_eq!(self.pos, 0);
         loop {
-            self.ensure_capacity()?;
-            let readlen = rdr.read(self.free_buffer().as_bytes_mut())?;
+            let readlen = if let Some(block_sz) =
+                self.config.gnu_block_read_size
+            {
+                self.ensure_min_free(block_sz)?;
+                let free = &mut self.free_buffer().as_bytes_mut()[..block_sz];
+                loop {
+                    match rdr.read(free) {
+                        Err(ref e)
+                            if e.kind() == io::ErrorKind::Interrupted =>
+                        {
+                            continue;
+                        }
+                        other => break other,
+                    }
+                }?
+            } else {
+                self.ensure_capacity()?;
+                rdr.read(self.free_buffer().as_bytes_mut())?
+            };
             if readlen == 0 {
                 // We're only done reading for good once the caller has
                 // consumed everything.
@@ -497,7 +554,19 @@ impl LineBuffer {
     /// allocated. If the allocation must exceed the configured limit, then
     /// this returns an error.
     fn ensure_capacity(&mut self) -> Result<(), io::Error> {
-        if !self.free_buffer().is_empty() {
+        self.ensure_min_free(1)
+    }
+
+    fn ensure_min_free(&mut self, min_free: usize) -> Result<(), io::Error> {
+        while self.free_buffer().len() < min_free {
+            self.grow_buffer()?;
+        }
+        Ok(())
+    }
+
+    fn grow_buffer(&mut self) -> Result<(), io::Error> {
+        if self.buf.is_empty() && self.config.capacity > 0 {
+            self.buf.resize(self.config.capacity, 0);
             return Ok(());
         }
         // `len` is used for computing the next allocation size. The capacity

@@ -62,16 +62,19 @@ impl Override {
     /// Returns true if and only if this matcher is empty.
     ///
     /// When a matcher is empty, it will never match any file path.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
 
     /// Returns the total number of ignore globs.
+    #[inline]
     pub fn num_ignores(&self) -> u64 {
         self.0.num_whitelists()
     }
 
     /// Returns the total number of whitelisted globs.
+    #[inline]
     pub fn num_whitelists(&self) -> u64 {
         self.0.num_ignores()
     }
@@ -94,6 +97,7 @@ impl Override {
     /// given) is stripped. If there is no common suffix/prefix overlap, then
     /// `path` is assumed to reside in the same directory as the root path for
     /// this set of overrides.
+    #[inline]
     pub fn matched<'a, P: AsRef<Path>>(
         &'a self,
         path: P,

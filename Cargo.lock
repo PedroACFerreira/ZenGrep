@@ -207,6 +207,7 @@ version = "0.1.11"
 dependencies = [
  "grep-matcher",
  "log",
+ "memchr",
  "pcre2",
 ]
 
@@ -231,6 +232,7 @@ dependencies = [
  "bstr",
  "grep-matcher",
  "log",
+ "memchr",
  "regex-automata",
  "regex-syntax",
 ]
@@ -258,9 +260,9 @@ dependencies = [
  "crossbeam-channel",
  "crossbeam-deque",
  "globset",
+ "libc",
  "log",
  "memchr",
- "regex-automata",
  "same-file",
  "walkdir",
  "winapi-util",
@@ -303,8 +305,10 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 [[package]]
 name = "memchr"
 version = "2.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
+dependencies = [
+ "log",
+ "rustc-std-workspace-core",
+]
 
 [[package]]
 name = "memmap2"
@@ -403,23 +407,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
-name = "ripgrep"
-version = "16.0.0"
-dependencies = [
- "anyhow",
- "bstr",
- "grep",
- "ignore",
- "lexopt",
- "log",
- "serde",
- "serde_derive",
- "serde_json",
- "termcolor",
- "textwrap",
- "tikv-jemallocator",
- "walkdir",
-]
+name = "rustc-std-workspace-core"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "aa9c45b374136f52f2d6311062c7146bff20fec063c3f5d46a410bd937746955"
 
 [[package]]
 name = "rustversion"
@@ -473,9 +464,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.154"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e7e9cc8b1b85264074fbcc02a88680c4096b1e47df8f739dceb03bf482f04bd6"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",
@@ -583,7 +574,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "zengrep"
+version = "16.0.0"
+dependencies = [
+ "anyhow",
+ "bstr",
+ "grep",
+ "ignore",
+ "lexopt",
+ "libc",
+ "log",
+ "memchr",
+ "serde",
+ "serde_derive",
+ "serde_json",
+ "termcolor",
+ "textwrap",
+ "tikv-jemallocator",
+ "walkdir",
+]
+
+[[package]]
 name = "zmij"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
+
+[[package]]
+name = "zrg-grep-shim"
+version = "16.0.0"
+dependencies = [
+ "libc",
+]

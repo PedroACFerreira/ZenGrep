@@ -220,113 +220,97 @@ pub trait Sink {
     ) -> Result<(), Self::Error> {
         Ok(())
     }
-}
 
-impl<'a, S: Sink> Sink for &'a mut S {
-    type Error = S::Error;
-
+    /// Returns true if `finish` or post-search inspection requires
+    /// `binary_byte_offset` even when zero matches occurred.
     #[inline]
-    fn matched(
-        &mut self,
-        searcher: &Searcher,
-        mat: &SinkMatch<'_>,
-    ) -> Result<bool, S::Error> {
-        (**self).matched(searcher, mat)
+    fn binary_offset_needed_without_match(&self) -> bool {
+        true
     }
 
+    /// Invoked when `gnu_utf8_line_check` suppresses an invalid-UTF-8
+    /// matched or contextual line while continuing to scan valid lines.
     #[inline]
-    fn context(
+    fn utf8_binary_line(
         &mut self,
-        searcher: &Searcher,
-        context: &SinkContext<'_>,
-    ) -> Result<bool, S::Error> {
-        (**self).context(searcher, context)
-    }
-
-    #[inline]
-    fn context_break(
-        &mut self,
-        searcher: &Searcher,
-    ) -> Result<bool, S::Error> {
-        (**self).context_break(searcher)
-    }
-
-    #[inline]
-    fn binary_data(
-        &mut self,
-        searcher: &Searcher,
-        binary_byte_offset: u64,
-    ) -> Result<bool, S::Error> {
-        (**self).binary_data(searcher, binary_byte_offset)
-    }
-
-    #[inline]
-    fn begin(&mut self, searcher: &Searcher) -> Result<bool, S::Error> {
-        (**self).begin(searcher)
-    }
-
-    #[inline]
-    fn finish(
-        &mut self,
-        searcher: &Searcher,
-        sink_finish: &SinkFinish,
-    ) -> Result<(), S::Error> {
-        (**self).finish(searcher, sink_finish)
+        _searcher: &Searcher,
+    ) -> Result<bool, Self::Error> {
+        Ok(true)
     }
 }
 
-impl<S: Sink + ?Sized> Sink for Box<S> {
-    type Error = S::Error;
+macro_rules! delegate_sink {
+    ($($impl_head:tt)+) => {
+        $($impl_head)+ {
+            type Error = S::Error;
 
-    #[inline]
-    fn matched(
-        &mut self,
-        searcher: &Searcher,
-        mat: &SinkMatch<'_>,
-    ) -> Result<bool, S::Error> {
-        (**self).matched(searcher, mat)
-    }
+            #[inline]
+            fn matched(
+                &mut self,
+                searcher: &Searcher,
+                mat: &SinkMatch<'_>,
+            ) -> Result<bool, S::Error> {
+                (**self).matched(searcher, mat)
+            }
 
-    #[inline]
-    fn context(
-        &mut self,
-        searcher: &Searcher,
-        context: &SinkContext<'_>,
-    ) -> Result<bool, S::Error> {
-        (**self).context(searcher, context)
-    }
+            #[inline]
+            fn context(
+                &mut self,
+                searcher: &Searcher,
+                context: &SinkContext<'_>,
+            ) -> Result<bool, S::Error> {
+                (**self).context(searcher, context)
+            }
 
-    #[inline]
-    fn context_break(
-        &mut self,
-        searcher: &Searcher,
-    ) -> Result<bool, S::Error> {
-        (**self).context_break(searcher)
-    }
+            #[inline]
+            fn context_break(
+                &mut self,
+                searcher: &Searcher,
+            ) -> Result<bool, S::Error> {
+                (**self).context_break(searcher)
+            }
 
-    #[inline]
-    fn binary_data(
-        &mut self,
-        searcher: &Searcher,
-        binary_byte_offset: u64,
-    ) -> Result<bool, S::Error> {
-        (**self).binary_data(searcher, binary_byte_offset)
-    }
+            #[inline]
+            fn binary_data(
+                &mut self,
+                searcher: &Searcher,
+                binary_byte_offset: u64,
+            ) -> Result<bool, S::Error> {
+                (**self).binary_data(searcher, binary_byte_offset)
+            }
 
-    #[inline]
-    fn begin(&mut self, searcher: &Searcher) -> Result<bool, S::Error> {
-        (**self).begin(searcher)
-    }
+            #[inline]
+            fn begin(&mut self, searcher: &Searcher) -> Result<bool, S::Error> {
+                (**self).begin(searcher)
+            }
 
-    #[inline]
-    fn finish(
-        &mut self,
-        searcher: &Searcher,
-        sink_finish: &SinkFinish,
-    ) -> Result<(), S::Error> {
-        (**self).finish(searcher, sink_finish)
-    }
+            #[inline]
+            fn finish(
+                &mut self,
+                searcher: &Searcher,
+                sink_finish: &SinkFinish,
+            ) -> Result<(), S::Error> {
+                (**self).finish(searcher, sink_finish)
+            }
+
+            #[inline]
+            fn binary_offset_needed_without_match(&self) -> bool {
+                (**self).binary_offset_needed_without_match()
+            }
+
+            #[inline]
+            fn utf8_binary_line(
+                &mut self,
+                searcher: &Searcher,
+            ) -> Result<bool, S::Error> {
+                (**self).utf8_binary_line(searcher)
+            }
+        }
+    };
 }
+
+delegate_sink!(impl<'a, S: Sink> Sink for &'a mut S);
+delegate_sink!(impl<S: Sink + ?Sized> Sink for Box<S>);
 
 /// Summary data reported at the end of a search.
 ///
@@ -515,11 +499,17 @@ impl<'b> SinkContext<'b> {
 /// If you need more flexibility, then you're advised to implement the `Sink`
 /// trait directly.
 pub mod sinks {
-    use std::io;
+    use std::{borrow::Cow, io};
 
     use crate::searcher::Searcher;
 
     use super::{Sink, SinkError, SinkMatch};
+
+    #[inline]
+    fn require_line_number(mat: &SinkMatch<'_>) -> Result<u64, io::Error> {
+        mat.line_number()
+            .ok_or_else(|| io::Error::error_message("line numbers not enabled"))
+    }
 
     /// A sink that provides line numbers and matches as strings while ignoring
     /// everything else.
@@ -552,18 +542,9 @@ pub mod sinks {
             _searcher: &Searcher,
             mat: &SinkMatch<'_>,
         ) -> Result<bool, io::Error> {
-            let matched = match std::str::from_utf8(mat.bytes()) {
-                Ok(matched) => matched,
-                Err(err) => return Err(io::Error::error_message(err)),
-            };
-            let line_number = match mat.line_number() {
-                Some(line_number) => line_number,
-                None => {
-                    let msg = "line numbers not enabled";
-                    return Err(io::Error::error_message(msg));
-                }
-            };
-            (self.0)(line_number, &matched)
+            let matched = std::str::from_utf8(mat.bytes())
+                .map_err(io::Error::error_message)?;
+            (self.0)(require_line_number(mat)?, matched)
         }
     }
 
@@ -600,24 +581,11 @@ pub mod sinks {
             _searcher: &Searcher,
             mat: &SinkMatch<'_>,
         ) -> Result<bool, io::Error> {
-            use std::borrow::Cow;
-
             let matched = match std::str::from_utf8(mat.bytes()) {
                 Ok(matched) => Cow::Borrowed(matched),
-                // TODO: In theory, it should be possible to amortize
-                // allocation here, but `std` doesn't provide such an API.
-                // Regardless, this only happens on matches with invalid UTF-8,
-                // which should be pretty rare.
                 Err(_) => String::from_utf8_lossy(mat.bytes()),
             };
-            let line_number = match mat.line_number() {
-                Some(line_number) => line_number,
-                None => {
-                    let msg = "line numbers not enabled";
-                    return Err(io::Error::error_message(msg));
-                }
-            };
-            (self.0)(line_number, &matched)
+            (self.0)(require_line_number(mat)?, &matched)
         }
     }
 
@@ -650,14 +618,7 @@ pub mod sinks {
             _searcher: &Searcher,
             mat: &SinkMatch<'_>,
         ) -> Result<bool, io::Error> {
-            let line_number = match mat.line_number() {
-                Some(line_number) => line_number,
-                None => {
-                    let msg = "line numbers not enabled";
-                    return Err(io::Error::error_message(msg));
-                }
-            };
-            (self.0)(line_number, mat.bytes())
+            (self.0)(require_line_number(mat)?, mat.bytes())
         }
     }
 }

@@ -67,6 +67,7 @@ impl JSONBuilder {
             config: self.config.clone(),
             wtr: CounterWriter::new(wtr),
             matches: vec![],
+            buf: vec![],
         }
     }
 
@@ -489,6 +490,7 @@ pub struct JSON<W> {
     config: Config,
     wtr: CounterWriter<W>,
     matches: Vec<Match>,
+    buf: Vec<u8>,
 }
 
 impl<W: io::Write> JSON<W> {
@@ -511,7 +513,8 @@ impl<W: io::Write> JSON<W> {
             replacer: Replacer::new(),
             json: self,
             path: None,
-            start_time: Instant::now(),
+            path_data: None,
+            start_time: None,
             match_count: 0,
             binary_byte_offset: None,
             begin_printed: false,
@@ -537,7 +540,8 @@ impl<W: io::Write> JSON<W> {
             replacer: Replacer::new(),
             json: self,
             path: Some(path.as_ref()),
-            start_time: Instant::now(),
+            path_data: None,
+            start_time: None,
             match_count: 0,
             binary_byte_offset: None,
             begin_printed: false,
@@ -550,12 +554,21 @@ impl<W: io::Write> JSON<W> {
         &mut self,
         message: &jsont::Message<'_>,
     ) -> io::Result<()> {
-        if self.config.pretty {
-            json::to_writer_pretty(&mut self.wtr, message)?;
-        } else {
-            json::to_writer(&mut self.wtr, message)?;
+        self.buf.clear();
+        if self.buf.capacity() == 0 {
+            self.buf.reserve(512);
         }
-        let _ = self.wtr.write(b"\n")?; // This will always be Ok(1) when successful.
+        if self.config.pretty {
+            json::to_writer_pretty(&mut self.buf, message)?;
+        } else {
+            json::to_writer(&mut self.buf, message)?;
+        }
+        self.buf.push(b'\n');
+        self.wtr.write_all(&self.buf)?;
+        if self.buf.capacity() > 64 * 1024 {
+            self.buf.clear();
+            self.buf.shrink_to_fit();
+        }
         Ok(())
     }
 }
@@ -598,7 +611,8 @@ pub struct JSONSink<'p, 's, M: Matcher, W> {
     replacer: Replacer<M>,
     json: &'s mut JSON<W>,
     path: Option<&'p Path>,
-    start_time: Instant,
+    path_data: Option<jsont::Data<'p>>,
+    start_time: Option<Instant>,
     match_count: u64,
     binary_byte_offset: Option<u64>,
     begin_printed: bool,
@@ -709,7 +723,12 @@ impl<'p, 's, M: Matcher, W: io::Write> JSONSink<'p, 's, M, W> {
         if self.begin_printed {
             return Ok(());
         }
-        let msg = jsont::Message::Begin(jsont::Begin { path: self.path });
+        if self.path_data.is_none() {
+            self.path_data = self.path.map(jsont::Data::from_path);
+        }
+        let msg = jsont::Message::Begin(jsont::Begin {
+            path: self.path_data.as_ref(),
+        });
         self.json.write_message(&msg)?;
         self.begin_printed = true;
         Ok(())
@@ -727,6 +746,7 @@ impl<'p, 's, M: Matcher, W: io::Write> JSONSink<'p, 's, M, W> {
         let mut start = 0;
         let mut end = 0;
         let mut line_number = mat.line_number();
+        let path_data = self.path_data.as_ref();
         for (line_index, line) in mat.lines().enumerate() {
             end += line.len();
             while submatch_end < remaining.len()
@@ -744,7 +764,7 @@ impl<'p, 's, M: Matcher, W: io::Write> JSONSink<'p, 's, M, W> {
                 m.end -= start;
             }
             let msg = jsont::Message::Match(jsont::Match {
-                path: self.path,
+                path: path_data,
                 lines: &mat.bytes()[start..end],
                 line_number,
                 absolute_offset: mat.absolute_byte_offset() + start as u64,
@@ -804,7 +824,7 @@ impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> {
             SubMatches::empty()
         };
         let msg = jsont::Message::Context(jsont::Context {
-            path: self.path,
+            path: self.path_data.as_ref(),
             lines: ctx.bytes(),
             line_number: ctx.line_number(),
             absolute_offset: ctx.absolute_byte_offset(),
@@ -833,7 +853,7 @@ impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> {
 
     fn begin(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> {
         self.json.wtr.reset_count();
-        self.start_time = Instant::now();
+        self.start_time = Some(Instant::now());
         self.match_count = 0;
         self.binary_byte_offset = None;
 
@@ -850,7 +870,9 @@ impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> {
         finish: &SinkFinish,
     ) -> Result<(), io::Error> {
         self.binary_byte_offset = finish.binary_byte_offset();
-        self.stats.add_elapsed(self.start_time.elapsed());
+        if let Some(start_time) = self.start_time {
+            self.stats.add_elapsed(start_time.elapsed());
+        }
         self.stats.add_searches(1);
         if self.match_count > 0 {
             self.stats.add_searches_with_match(1);
@@ -862,7 +884,7 @@ impl<'p, 's, M: Matcher, W: io::Write> Sink for JSONSink<'p, 's, M, W> {
             return Ok(());
         }
         let msg = jsont::Message::End(jsont::End {
-            path: self.path,
+            path: self.path_data.as_ref(),
             binary_offset: finish.binary_byte_offset(),
             stats: self.stats.clone(),
         });

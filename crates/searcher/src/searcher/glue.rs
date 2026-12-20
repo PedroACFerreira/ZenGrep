@@ -1,15 +1,19 @@
 use grep_matcher::Matcher;
 
+#[cfg(test)]
+use crate::line_buffer::DEFAULT_BUFFER_CAPACITY;
 use crate::{
-    line_buffer::{DEFAULT_BUFFER_CAPACITY, LineBufferReader},
+    line_buffer::LineBufferReader,
     lines::{self, LineStep},
-    searcher::{Config, Range, Searcher, core::Core},
+    searcher::{
+        Range, Searcher,
+        core::{Core, SliceProbe},
+    },
     sink::{Sink, SinkError},
 };
 
 #[derive(Debug)]
 pub(crate) struct ReadByLine<'s, M, R, S> {
-    config: &'s Config,
     core: Core<'s, M, S>,
     rdr: LineBufferReader<'s, R>,
 }
@@ -27,9 +31,7 @@ where
         write_to: S,
     ) -> ReadByLine<'s, M, R, S> {
         debug_assert!(!searcher.multi_line_with_matcher(&matcher));
-
         ReadByLine {
-            config: &searcher.config,
             core: Core::new(searcher, matcher, write_to, false),
             rdr: read_from,
         }
@@ -39,7 +41,8 @@ where
         if self.core.begin()? {
             while self.fill()? {
                 if !self.core.match_by_line(self.rdr.buffer())? {
-                    self.consume_remaining();
+                    let consumed = self.core.pos();
+                    self.rdr.consume(consumed);
                     break;
                 }
             }
@@ -50,11 +53,6 @@ where
         )
     }
 
-    fn consume_remaining(&mut self) {
-        let consumed = self.core.pos();
-        self.rdr.consume(consumed);
-    }
-
     fn fill(&mut self) -> Result<bool, S::Error> {
         assert!(self.rdr.buffer()[self.core.pos()..].is_empty());
 
@@ -62,18 +60,18 @@ where
         let old_buf_len = self.rdr.buffer().len();
         let consumed = self.core.roll(self.rdr.buffer());
         self.rdr.consume(consumed);
-        let didread = match self.rdr.fill() {
-            Err(err) => return Err(S::Error::error_io(err)),
-            Ok(didread) => didread,
-        };
-        if !already_binary {
-            if let Some(offset) = self.rdr.binary_byte_offset() {
-                if !self.core.binary_data(offset)? {
-                    return Ok(false);
-                }
-            }
+        let didread =
+            self.rdr.fill().map_err(S::Error::error_io)?;
+        if !already_binary
+            && let Some(offset) = self.rdr.binary_byte_offset()
+            && !self.core.binary_data(offset)?
+        {
+            return Ok(false);
         }
-        if !didread || self.should_binary_quit() {
+        if !didread
+            || (self.rdr.binary_byte_offset().is_some()
+                && self.core.config.binary.quit_byte().is_some())
+        {
             return Ok(false);
         }
         // If rolling the buffer didn't result in consuming anything and if
@@ -85,11 +83,6 @@ where
             return Ok(false);
         }
         Ok(true)
-    }
-
-    fn should_binary_quit(&self) -> bool {
-        self.rdr.binary_byte_offset().is_some()
-            && self.config.binary.quit_byte().is_some()
     }
 }
 
@@ -105,42 +98,82 @@ impl<'s, M: Matcher, S: Sink> SliceByLine<'s, M, S> {
         matcher: M,
         slice: &'s [u8],
         write_to: S,
+        binary: bool,
+    ) -> SliceByLine<'s, M, S> {
+        let line_no = searcher.config.line_number.then_some(1);
+        Self::with_offsets_and_binary(
+            searcher, matcher, slice, write_to, binary, 0, line_no,
+        )
+    }
+
+    pub(crate) fn with_offsets(
+        searcher: &'s Searcher,
+        matcher: M,
+        slice: &'s [u8],
+        write_to: S,
+        initial_byte_offset: u64,
+        initial_line_number: Option<u64>,
+    ) -> SliceByLine<'s, M, S> {
+        Self::with_offsets_and_binary(
+            searcher,
+            matcher,
+            slice,
+            write_to,
+            true,
+            initial_byte_offset,
+            initial_line_number,
+        )
+    }
+
+    fn with_offsets_and_binary(
+        searcher: &'s Searcher,
+        matcher: M,
+        slice: &'s [u8],
+        write_to: S,
+        binary: bool,
+        initial_byte_offset: u64,
+        initial_line_number: Option<u64>,
     ) -> SliceByLine<'s, M, S> {
         debug_assert!(!searcher.multi_line_with_matcher(&matcher));
-
         SliceByLine {
-            core: Core::new(searcher, matcher, write_to, true),
+            core: Core::new_with_offsets(
+                searcher,
+                matcher,
+                write_to,
+                binary,
+                initial_byte_offset,
+                initial_line_number,
+            ),
             slice,
         }
     }
 
     pub(crate) fn run(mut self) -> Result<(), S::Error> {
         if self.core.begin()? {
-            let binary_upto =
-                std::cmp::min(self.slice.len(), DEFAULT_BUFFER_CAPACITY);
-            let binary_range = Range::new(0, binary_upto);
-            if !self.core.detect_binary(self.slice, &binary_range)? {
-                while !self.slice[self.core.pos()..].is_empty()
-                    && self.core.match_by_line(self.slice)?
-                {}
+            match self.core.probe_slice(self.slice)? {
+                SliceProbe::ZeroHits => self.core.set_pos(self.slice.len()),
+                probe => {
+                    let mut seed = match probe {
+                        SliceProbe::Seeded(kind) => Some(kind),
+                        SliceProbe::ZeroHits | SliceProbe::Unseeded => None,
+                    };
+                    if !self.core.detect_initial_binary(self.slice)? {
+                        while !self.slice[self.core.pos()..].is_empty()
+                            && self
+                                .core
+                                .match_by_line_seeded(self.slice, seed.take())?
+                        {
+                        }
+                    }
+                }
             }
         }
-        let byte_count = self.byte_count();
-        let binary_byte_offset = self.core.binary_byte_offset();
-        self.core.finish(byte_count, binary_byte_offset)
-    }
-
-    fn byte_count(&mut self) -> u64 {
-        match self.core.binary_byte_offset() {
-            Some(offset) if offset < self.core.pos() as u64 => offset,
-            _ => self.core.pos() as u64,
-        }
+        self.core.finish_slice()
     }
 }
 
 #[derive(Debug)]
 pub(crate) struct MultiLine<'s, M, S> {
-    config: &'s Config,
     core: Core<'s, M, S>,
     slice: &'s [u8],
     last_match: Option<Range>,
@@ -154,9 +187,7 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
         write_to: S,
     ) -> MultiLine<'s, M, S> {
         debug_assert!(searcher.multi_line_with_matcher(&matcher));
-
         MultiLine {
-            config: &searcher.config,
             core: Core::new(searcher, matcher, write_to, true),
             slice,
             last_match: None,
@@ -164,103 +195,71 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
     }
 
     pub(crate) fn run(mut self) -> Result<(), S::Error> {
-        if self.core.begin()? {
-            let binary_upto =
-                std::cmp::min(self.slice.len(), DEFAULT_BUFFER_CAPACITY);
-            let binary_range = Range::new(0, binary_upto);
-            if !self.core.detect_binary(self.slice, &binary_range)? {
-                let mut keepgoing = true;
-                while !self.slice[self.core.pos()..].is_empty() && keepgoing {
-                    keepgoing = self.sink()?;
+        if self.core.begin()? && !self.core.detect_initial_binary(self.slice)? {
+            let mut keepgoing = true;
+            while !self.slice[self.core.pos()..].is_empty() && keepgoing {
+                keepgoing = self.sink()?;
+            }
+            if keepgoing {
+                if let Some(last_match) = self.last_match.take()
+                    && self.sink_context(&last_match)?
+                {
+                    self.sink_matched(&last_match)?;
                 }
-                if keepgoing {
-                    keepgoing = match self.last_match.take() {
-                        None => true,
-                        Some(last_match) => {
-                            if self.sink_context(&last_match)? {
-                                self.sink_matched(&last_match)?;
-                            }
-                            true
-                        }
-                    };
-                }
-                // Take care of any remaining context after the last match.
-                if keepgoing {
-                    if self.config.passthru {
-                        self.core.other_context_by_line(
-                            self.slice,
-                            self.slice.len(),
-                        )?;
-                    } else {
-                        self.core.after_context_by_line(
-                            self.slice,
-                            self.slice.len(),
-                        )?;
-                    }
+                if self.core.config.passthru {
+                    self.core
+                        .other_context_by_line(self.slice, self.slice.len())?;
+                } else {
+                    self.core
+                        .after_context_by_line(self.slice, self.slice.len())?;
                 }
             }
         }
-        let byte_count = self.byte_count();
-        let binary_byte_offset = self.core.binary_byte_offset();
-        self.core.finish(byte_count, binary_byte_offset)
+        self.core.finish_slice()
     }
 
     fn sink(&mut self) -> Result<bool, S::Error> {
-        if self.config.invert_match {
+        if self.core.config.invert_match {
             return self.sink_matched_inverted();
         }
-        let mat = match self.find()? {
-            Some(range) => range,
-            None => {
-                self.core.set_pos(self.slice.len());
-                return Ok(true);
-            }
+        let Some(mat) = self.find()? else {
+            self.core.set_pos(self.slice.len());
+            return Ok(true);
         };
         self.advance(&mat);
 
-        let line =
-            lines::locate(self.slice, self.config.line_term.as_byte(), mat);
-        // We delay sinking the match to make sure we group adjacent matches
-        // together in a single sink. Adjacent matches are distinct matches
-        // that start and end on the same line, respectively. This guarantees
-        // that a single line is never sinked more than once.
-        match self.last_match.take() {
-            None => {
-                self.last_match = Some(line);
-                Ok(true)
-            }
-            Some(last_match) => {
-                // If the lines in the previous match overlap with the lines
-                // in this match, then simply grow the match and move on. This
-                // happens when the next match begins on the same line that the
-                // last match ends on.
-                //
-                // Note that we do not technically require strict overlap here.
-                // Instead, we only require that the lines are adjacent. This
-                // provides larger blocks of lines to the printer, and results
-                // in overall better behavior with respect to how replacements
-                // are handled.
-                //
-                // See: https://github.com/BurntSushi/ripgrep/issues/1311
-                // And also the associated commit fixing #1311.
-                if last_match.end() >= line.start() {
-                    self.last_match = Some(last_match.with_end(line.end()));
-                    Ok(true)
-                } else {
-                    self.last_match = Some(line);
-                    if !self.sink_context(&last_match)? {
-                        return Ok(false);
-                    }
-                    self.sink_matched(&last_match)
-                }
+        let line = lines::locate(
+            self.slice,
+            self.core.config.line_term.as_byte(),
+            mat,
+        );
+        // Group adjacent/overlapping match lines into a single sink so a line
+        // is never sunk twice (see BurntSushi/ripgrep#1311).
+        if let Some(last_match) = self.last_match.replace(line) {
+            if last_match.end() >= line.start() {
+                self.last_match = Some(last_match.with_end(line.end()));
+            } else {
+                return Ok(
+                    self.sink_context(&last_match)?
+                        && self.sink_matched(&last_match)?,
+                );
             }
         }
+        Ok(true)
     }
 
     fn sink_matched_inverted(&mut self) -> Result<bool, S::Error> {
-        assert!(self.config.invert_match);
+        assert!(self.core.config.invert_match);
 
-        let invert_match = match self.find()? {
+        if self.core.has_exceeded_match_limit() {
+            self.core.set_pos(self.slice.len());
+            return Ok(true);
+        }
+        let invert_match = match self
+            .core
+            .find_raw(&self.slice[self.core.pos()..])?
+            .map(|m| m.offset(self.core.pos()))
+        {
             None => {
                 let range = Range::new(self.core.pos(), self.slice.len());
                 self.core.set_pos(range.end());
@@ -269,7 +268,7 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
             Some(mat) => {
                 let line = lines::locate(
                     self.slice,
-                    self.config.line_term.as_byte(),
+                    self.core.config.line_term.as_byte(),
                     mat,
                 );
                 let range = Range::new(self.core.pos(), line.start());
@@ -284,11 +283,15 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
             return Ok(false);
         }
         let mut stepper = LineStep::new(
-            self.config.line_term.as_byte(),
+            self.core.config.line_term.as_byte(),
             invert_match.start(),
             invert_match.end(),
         );
         while let Some(line) = stepper.next_match(self.slice) {
+            if self.core.has_exceeded_match_limit() {
+                return Ok(true);
+            }
+            self.core.increment_count();
             if !self.sink_matched(&line)? {
                 return Ok(false);
             }
@@ -298,30 +301,20 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
 
     fn sink_matched(&mut self, range: &Range) -> Result<bool, S::Error> {
         if range.is_empty() {
-            // The only way we can produce an empty line for a match is if we
-            // match the position immediately following the last byte that we
-            // search, and where that last byte is also the line terminator. We
-            // never want to report that match, and we know we're done at that
-            // point anyway, so stop the search.
             return Ok(false);
         }
         self.core.matched(self.slice, range)
     }
 
     fn sink_context(&mut self, range: &Range) -> Result<bool, S::Error> {
-        if self.config.passthru {
-            if !self.core.other_context_by_line(self.slice, range.start())? {
-                return Ok(false);
-            }
+        if self.core.config.passthru {
+            self.core.other_context_by_line(self.slice, range.start())
         } else {
-            if !self.core.after_context_by_line(self.slice, range.start())? {
-                return Ok(false);
-            }
-            if !self.core.before_context_by_line(self.slice, range.start())? {
-                return Ok(false);
-            }
+            Ok(self.core.after_context_by_line(self.slice, range.start())?
+                && self
+                    .core
+                    .before_context_by_line(self.slice, range.start())?)
         }
-        Ok(true)
     }
 
     fn find(&mut self) -> Result<Option<Range>, S::Error> {
@@ -330,22 +323,10 @@ impl<'s, M: Matcher, S: Sink> MultiLine<'s, M, S> {
             .map(|m| m.map(|m| m.offset(self.core.pos())))
     }
 
-    /// Advance the search position based on the previous match.
-    ///
-    /// If the previous match is zero width, then this advances the search
-    /// position one byte past the end of the match.
     fn advance(&mut self, range: &Range) {
         self.core.set_pos(range.end());
         if range.is_empty() && self.core.pos() < self.slice.len() {
-            let newpos = self.core.pos() + 1;
-            self.core.set_pos(newpos);
-        }
-    }
-
-    fn byte_count(&mut self) -> u64 {
-        match self.core.binary_byte_offset() {
-            Some(offset) if offset < self.core.pos() as u64 => offset,
-            _ => self.core.pos() as u64,
+            self.core.set_pos(self.core.pos() + 1);
         }
     }
 }
@@ -1637,5 +1618,139 @@ and exhibited clearly, with a label attached.\
             )
             .unwrap();
         assert!(matched);
+    }
+
+    #[test]
+    fn fast_slice_candidate_advance_and_binary_quit() {
+        use grep_regex::RegexMatcherBuilder;
+        use crate::sink::{SinkContext, SinkFinish, SinkMatch};
+
+        #[derive(Default)]
+        struct FastSink(Vec<(u64, Vec<u8>)>, u64, Option<u64>);
+
+        impl Sink for FastSink {
+            type Error = std::io::Error;
+            fn matched(&mut self, _: &Searcher, m: &SinkMatch<'_>) -> Result<bool, Self::Error> {
+                self.0.push((m.absolute_byte_offset(), m.bytes().to_vec()));
+                Ok(true)
+            }
+            fn context(&mut self, _: &Searcher, c: &SinkContext<'_>) -> Result<bool, Self::Error> {
+                self.0.push((c.absolute_byte_offset(), c.bytes().to_vec()));
+                Ok(true)
+            }
+            fn finish(&mut self, _: &Searcher, f: &SinkFinish) -> Result<(), Self::Error> {
+                (self.1, self.2) = (f.byte_count(), f.binary_byte_offset());
+                Ok(())
+            }
+            fn binary_offset_needed_without_match(&self) -> bool { false }
+        }
+
+        let matcher = RegexMatcherBuilder::new()
+            .line_terminator(Some(b'\n'))
+            .build(r"NEEDLE_\d+")
+            .unwrap();
+        let mut searcher = SearcherBuilder::new()
+            .line_number(false)
+            .after_context(1)
+            .binary_detection(BinaryDetection::quit(0))
+            .build();
+
+        let prefix = "alpha beta gamma\n".repeat(500);
+        let hit_off = prefix.len() as u64;
+        let mut hay = prefix.into_bytes();
+        hay.extend_from_slice(b"NEEDLE_42\ntrailer\nrest\n");
+
+        let mut sink = FastSink::default();
+        searcher.search_slice(&matcher, &hay, &mut sink).unwrap();
+        assert_eq!(sink.0, vec![(hit_off, b"NEEDLE_42\n".to_vec()), (hit_off + 10, b"trailer\n".to_vec())]);
+        assert_eq!((sink.1, sink.2), (hay.len() as u64, None));
+
+        hay[7] = 0;
+        let mut bin_sink = FastSink::default();
+        searcher.search_slice(&matcher, &hay, &mut bin_sink).unwrap();
+        assert!(bin_sink.0.is_empty());
+        assert_eq!((bin_sink.1, bin_sink.2), (0, Some(7)));
+
+        // Verify `[0..first_hit]` is scanned only once even with line numbers + context.
+        struct CountingMatcher<'m, M>(&'m M, std::cell::Cell<usize>);
+        impl<M: Matcher> Matcher for CountingMatcher<'_, M> {
+            type Captures = M::Captures;
+            type Error = M::Error;
+            fn find_at(&self, h: &[u8], at: usize) -> Result<Option<grep_matcher::Match>, Self::Error> {
+                self.0.find_at(h, at)
+            }
+            fn new_captures(&self) -> Result<Self::Captures, Self::Error> {
+                self.0.new_captures()
+            }
+            fn find_candidate_line(&self, h: &[u8]) -> Result<Option<grep_matcher::LineMatchKind>, Self::Error> {
+                self.1.set(self.1.get() + 1);
+                self.0.find_candidate_line(h)
+            }
+            fn line_terminator(&self) -> Option<grep_matcher::LineTerminator> {
+                self.0.line_terminator()
+            }
+        }
+        let mut hay2 = "alpha beta gamma\n".repeat(500).into_bytes();
+        hay2.extend_from_slice(b"NEEDLE_42\n");
+        let counting = CountingMatcher(&matcher, std::cell::Cell::new(0));
+        let mut ln_sink = FastSink::default();
+        let mut ln_searcher = SearcherBuilder::new()
+            .line_number(true)
+            .before_context(1)
+            .after_context(1)
+            .build();
+        ln_searcher.search_slice(&counting, &hay2, &mut ln_sink).unwrap();
+        assert_eq!(counting.1.get(), 1);
+        assert_eq!(ln_sink.0.len(), 2);
+
+        // Fast line-by-line `-v -m 1 -B 1` must not emit orphan before-context.
+        let hay_inv = b"a\nfoo\nb\nfoo\nc\n";
+        let m_fast = RegexMatcherBuilder::new()
+            .line_terminator(Some(b'\n'))
+            .build("foo")
+            .unwrap();
+        let mut sink_fast = KitchenSink::new();
+        SearcherBuilder::new()
+            .line_number(true)
+            .invert_match(true)
+            .max_matches(Some(1))
+            .before_context(1)
+            .build()
+            .search_slice(&m_fast, hay_inv, &mut sink_fast)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(sink_fast.as_bytes().to_vec()).unwrap(),
+            "1:0:a\n\nbyte count:6\n"
+        );
+
+        // Multiline `-U -v -m 1` counts inverted lines and honors `-B 1` / `-A 1`.
+        let m_ml = RegexMatcherBuilder::new().multi_line(true).build("foo\nbar").unwrap();
+        let hay_ml = b"foo\nbar\nfoo\nbar\na\nfoo\nbar\nb\nc\n";
+        let mut sink_ml = KitchenSink::new();
+        SearcherBuilder::new()
+            .line_number(true)
+            .multi_line(true)
+            .invert_match(true)
+            .max_matches(Some(1))
+            .before_context(1)
+            .after_context(1)
+            .build()
+            .search_slice(&m_ml, hay_ml, &mut sink_ml)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(sink_ml.as_bytes().to_vec()).unwrap(),
+            "4-12-bar\n5:16:a\n6-18-foo\n\nbyte count:30\n"
+        );
+
+        let mut sink_off = KitchenSink::new();
+        SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(0))
+            .build()
+            .search_slice_with_offsets(&m_fast, b"foo\x00\n", &mut sink_off, 1000, Some(50))
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(sink_off.as_bytes().to_vec()).unwrap(),
+            "\nbyte count:0\nbinary offset:1003\n"
+        );
     }
 }

@@ -1,4 +1,4 @@
-//! File discovery and incremental matching workloads used by Python tools.
+//! File discovery and gitignore matching workloads used by Python tools.
 #![feature(test)]
 
 extern crate test;
@@ -6,7 +6,7 @@ extern crate test;
 use std::{
     fs,
     hint::black_box,
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         Mutex,
         atomic::{AtomicUsize, Ordering},
@@ -242,65 +242,6 @@ fn uv_scripts_source_archive(b: &mut test::Bencher) {
 }
 
 #[bench]
-fn incremental_cold(b: &mut test::Bencher) {
-    let ws = Workspace::new(16, 4, 4, true);
-    let builder = ws.builder();
-    b.iter(|| {
-        let mut matchers = builder.build_matchers();
-        for path in &ws.paths {
-            assert!(!matchers[0].matched(black_box(path), false).is_ignore());
-        }
-    });
-}
-
-#[bench]
-fn incremental_warm(b: &mut test::Bencher) {
-    let ws = Workspace::new(16, 4, 4, true);
-    let mut matchers = ws.builder().build_matchers();
-    for path in &ws.paths {
-        assert!(!matchers[0].matched(path, false).is_ignore());
-    }
-    b.iter(|| {
-        for path in &ws.paths {
-            assert!(!matchers[0].matched(black_box(path), false).is_ignore());
-        }
-    });
-}
-
-#[bench]
-fn incremental_warm_noncanonical(b: &mut test::Bencher) {
-    let ws = Workspace::new(16, 4, 4, true);
-    let paths: Vec<_> = ws
-        .paths
-        .iter()
-        .map(|path| {
-            Path::new("packages/.")
-                .join(path.strip_prefix("packages").unwrap())
-        })
-        .collect();
-    let mut matchers = ws.builder().build_matchers();
-    for path in &paths {
-        assert!(!matchers[0].matched(path, false).is_ignore());
-    }
-    b.iter(|| {
-        for path in &paths {
-            assert!(!matchers[0].matched(black_box(path), false).is_ignore());
-        }
-    });
-}
-
-#[bench]
-fn incremental_ignored(b: &mut test::Bencher) {
-    let ws = Workspace::new(0, 0, 0, false);
-    let mut matchers = ws.builder().build_matchers();
-    let path = Path::new(".venv/lib/python3.13/site-packages/dependency.py");
-    assert!(matchers[0].matched(path, false).is_ignore());
-    b.iter(|| {
-        assert!(matchers[0].matched(black_box(path), false).is_ignore())
-    });
-}
-
-#[bench]
 fn build_empty_gitignore(b: &mut test::Bencher) {
     let builder = GitignoreBuilder::new("workspace/packages/example");
     b.iter(|| black_box(builder.build().unwrap()));
@@ -348,45 +289,6 @@ fn match_python_gitignore(b: &mut test::Bencher) {
     });
 }
 
-#[bench]
-fn incremental_warm_deep(b: &mut test::Bencher) {
-    let ws = Workspace::new(16, 12, 4, true);
-    let mut matchers = ws.builder().build_matchers();
-    for path in &ws.paths {
-        assert!(!matchers[0].matched(path, false).is_ignore());
-    }
-    b.iter(|| {
-        for path in &ws.paths {
-            assert!(!matchers[0].matched(black_box(path), false).is_ignore());
-        }
-    });
-}
-
-#[bench]
-fn incremental_ignored_nested(b: &mut test::Bencher) {
-    let ws = Workspace::new(1, 1, 1, false);
-    let path = Path::new(
-        "packages/pkg0/level0/.venv/lib/python3.13/site-packages/dependency.py",
-    );
-    ws.write(path.to_str().unwrap(), "");
-    let mut matchers = ws.builder().build_matchers();
-    assert!(matchers[0].matched(path, false).is_ignore());
-    b.iter(|| {
-        assert!(matchers[0].matched(black_box(path), false).is_ignore())
-    });
-}
-
-#[bench]
-fn incremental_ignored_parent(b: &mut test::Bencher) {
-    let ws = Workspace::new(0, 0, 0, false);
-    let mut matchers = ws.builder().build_matchers();
-    let path = Path::new(".venv/dependency.py");
-    assert!(matchers[0].matched(path, false).is_ignore());
-    b.iter(|| {
-        assert!(matchers[0].matched(black_box(path), false).is_ignore())
-    });
-}
-
 /// Create a deep tree with ignore rules at every package level.
 fn dense_ignore_workspace() -> Workspace {
     let ws = Workspace::new(16, 12, 16, true);
@@ -418,32 +320,6 @@ fn walk_dense_ignore_serial(b: &mut test::Bencher) {
 #[bench]
 fn walk_dense_ignore_parallel_12(b: &mut test::Bencher) {
     dense_ignore_walk(b, 12);
-}
-
-#[bench]
-fn incremental_dense_ignore_cold(b: &mut test::Bencher) {
-    let ws = dense_ignore_workspace();
-    let builder = ws.builder();
-    b.iter(|| {
-        let mut matchers = builder.build_matchers();
-        for path in &ws.paths {
-            assert!(!matchers[0].matched(black_box(path), false).is_ignore());
-        }
-    });
-}
-
-#[bench]
-fn incremental_dense_ignore_warm(b: &mut test::Bencher) {
-    let ws = dense_ignore_workspace();
-    let mut matchers = ws.builder().build_matchers();
-    for path in &ws.paths {
-        assert!(!matchers[0].matched(path, false).is_ignore());
-    }
-    b.iter(|| {
-        for path in &ws.paths {
-            assert!(!matchers[0].matched(black_box(path), false).is_ignore());
-        }
-    });
 }
 
 fn multiple_roots_walk(b: &mut test::Bencher, threads: usize) {
@@ -557,22 +433,6 @@ fn walk_gitignore_only_parallel_12(b: &mut test::Bencher) {
     let expected = ws.python_files + 1;
     assert_eq!(walk(&builder, 12), expected);
     b.iter(|| assert_eq!(walk(black_box(&builder), 12), expected));
-}
-
-#[bench]
-fn incremental_gitignore_only(b: &mut test::Bencher) {
-    let ws = Workspace::new(16, 4, 4, false);
-    fs::remove_file(ws.root.join(".ignore")).unwrap();
-    fs::remove_file(ws.root.join(".git/info/exclude")).unwrap();
-    let mut matchers = ws.builder().build_matchers();
-    for path in &ws.paths {
-        assert!(!matchers[0].matched(path, false).is_ignore());
-    }
-    b.iter(|| {
-        for path in &ws.paths {
-            assert!(!matchers[0].matched(black_box(path), false).is_ignore());
-        }
-    });
 }
 
 #[bench]

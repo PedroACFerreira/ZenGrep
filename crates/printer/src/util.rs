@@ -454,28 +454,43 @@ pub(crate) struct DecimalFormatter {
     start: usize,
 }
 
+const DEC_DIGITS_LUT: &[u8; 200] = b"\
+0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
 impl DecimalFormatter {
     /// Discovered via `u64::MAX.to_string().len()`.
     const MAX_U64_LEN: usize = 20;
 
     /// Create a new decimal formatter for the given 64-bit unsigned integer.
+    #[inline]
     pub(crate) fn new(mut n: u64) -> DecimalFormatter {
         let mut buf = [0; Self::MAX_U64_LEN];
-        let mut i = buf.len();
-        loop {
+        let mut i = Self::MAX_U64_LEN;
+        while n >= 100 {
+            let rem = ((n % 100) as usize) * 2;
+            n /= 100;
+            i -= 2;
+            buf[i] = DEC_DIGITS_LUT[rem];
+            buf[i + 1] = DEC_DIGITS_LUT[rem + 1];
+        }
+        if n >= 10 {
+            let rem = (n as usize) * 2;
+            i -= 2;
+            buf[i] = DEC_DIGITS_LUT[rem];
+            buf[i + 1] = DEC_DIGITS_LUT[rem + 1];
+        } else {
             i -= 1;
-
-            let digit = u8::try_from(n % 10).unwrap();
-            n /= 10;
-            buf[i] = b'0' + digit;
-            if n == 0 {
-                break;
-            }
+            buf[i] = b'0' + (n as u8);
         }
         DecimalFormatter { buf, start: i }
     }
 
     /// Return the decimal formatted as an ASCII byte string.
+    #[inline]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.buf[self.start..]
     }
@@ -558,25 +573,28 @@ where
         trim_line_terminator(searcher, bytes, &mut m);
         &bytes[..m.end()]
     };
-    let mut found = false;
-    matcher
-        .find_iter_at(capped, range.start, |m| {
-            if m.start() >= range.end {
-                return false;
-            }
-            found = true;
-            matched(m)
-        })
-        .map_err(io::Error::error_message)?;
-    if !found && is_multi_line && capped.len() < bytes.len() {
+    let check_utf8 = searcher.gnu_utf8_only_match_check();
+    let mut find_in = |hay: &[u8]| -> io::Result<bool> {
+        let mut found = false;
         matcher
-            .find_iter_at(bytes, range.start, |m| {
+            .find_iter_at(hay, range.start, |m| {
                 if m.start() >= range.end {
+                    return false;
+                }
+                found = true;
+                if check_utf8
+                    && !grep_searcher::is_glibc_utf8(&hay[m.start()..m.end()])
+                {
+                    searcher.set_gnu_only_matching_binary_hit();
                     return false;
                 }
                 matched(m)
             })
             .map_err(io::Error::error_message)?;
+        Ok(found)
+    };
+    if !find_in(capped)? && is_multi_line && capped.len() < bytes.len() {
+        find_in(bytes)?;
     }
     Ok(())
 }
@@ -652,8 +670,33 @@ mod tests {
         };
         let std = |n: u64| n.to_string();
 
-        let ints = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 20, 100, 123, u64::MAX];
+        let ints = [
+            0,
+            1,
+            2,
+            3,
+            9,
+            10,
+            11,
+            19,
+            20,
+            99,
+            100,
+            101,
+            123,
+            999,
+            1_000,
+            9_999,
+            10_000,
+            99_999,
+            100_000,
+            u64::from(u32::MAX),
+            u64::MAX,
+        ];
         for n in ints {
+            assert_eq!(std(n), fmt(n));
+        }
+        for n in 0..=250 {
             assert_eq!(std(n), fmt(n));
         }
     }

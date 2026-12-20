@@ -14,12 +14,20 @@ use {
 use crate::{
     line_buffer::{
         self, BufferAllocation, DEFAULT_BUFFER_CAPACITY, LineBuffer,
-        LineBufferBuilder, LineBufferReader, alloc_error,
+        LineBufferBuilder, LineBufferReader, MAX_RETAINED_BUFFER_CAPACITY,
+        alloc_error,
     },
     searcher::glue::{MultiLine, ReadByLine, SliceByLine},
     sink::{Sink, SinkError},
 };
 
+/// The largest file, in bytes, that the single-read fast path will try to
+/// hold in memory. One extra byte is read so that a file that is exactly this
+/// size is still distinguishable from a larger one.
+#[cfg(unix)]
+const MAX_SMALL: usize = 65_536;
+
+pub use self::core::is_glibc_utf8;
 pub use self::mmap::MmapChoice;
 
 mod core;
@@ -184,6 +192,19 @@ pub struct Config {
     max_matches: Option<u64>,
     /// The maximum number of bytes that should be read from any source.
     max_bytes: Option<u64>,
+    /// Default rolling line-buffer capacity in bytes.
+    line_buffer_capacity: usize,
+    /// When true, lines after `max_matches` are always reported as after-context
+    /// (GNU `grep -m` semantics) rather than re-tested as matches.
+    strict_after_context_on_limit: bool,
+    /// When true, matched or contextual lines containing invalid UTF-8 are
+    /// suppressed individually and flagged via `Sink::utf8_binary_line` while
+    /// continuing to emit valid UTF-8 lines (GNU `grep` UTF-8 locale semantics).
+    gnu_utf8_line_check: bool,
+    /// Validate each `-o` (`only_matching`) slice for valid UTF-8 (GNU `grep`).
+    gnu_utf8_only_match_check: bool,
+    /// Fixed chunk read size per `LineBuffer::fill` read call (GNU `grep` `fillbuf`).
+    gnu_block_read_size: Option<usize>,
 }
 
 impl Default for Config {
@@ -204,6 +225,11 @@ impl Default for Config {
             stop_on_nonmatch: false,
             max_matches: None,
             max_bytes: None,
+            line_buffer_capacity: DEFAULT_BUFFER_CAPACITY,
+            strict_after_context_on_limit: false,
+            gnu_utf8_line_check: false,
+            gnu_utf8_only_match_check: false,
+            gnu_block_read_size: None,
         }
     }
 }
@@ -221,15 +247,15 @@ impl Config {
     fn line_buffer(&self) -> LineBuffer {
         let mut builder = LineBufferBuilder::new();
         builder
+            .capacity(self.line_buffer_capacity)
+            .gnu_block_read_size(self.gnu_block_read_size)
             .line_terminator(self.line_term.as_byte())
             .binary_detection(self.binary.0);
 
         if let Some(limit) = self.heap_limit {
-            let (capacity, additional) = if limit <= DEFAULT_BUFFER_CAPACITY {
-                (limit, 0)
-            } else {
-                (DEFAULT_BUFFER_CAPACITY, limit - DEFAULT_BUFFER_CAPACITY)
-            };
+            let base = self.line_buffer_capacity;
+            let (capacity, additional) =
+                if limit <= base { (limit, 0) } else { (base, limit - base) };
             builder
                 .capacity(capacity)
                 .buffer_alloc(BufferAllocation::Error(additional));
@@ -333,10 +359,56 @@ impl SearcherBuilder {
         Searcher {
             config,
             decode_builder,
-            decode_buffer: RefCell::new(vec![0; 8 * (1 << 10)]),
+            decode_buffer: RefCell::new(Vec::new()),
             line_buffer: RefCell::new(self.config.line_buffer()),
             multi_line_buffer: RefCell::new(vec![]),
+            #[cfg(unix)]
+            small_file_buf: Vec::new(),
+            gnu_only_matching_binary_hit: std::cell::Cell::new(false),
         }
+    }
+
+    /// Set the rolling line-buffer initial capacity in bytes.
+    pub fn line_buffer_capacity(
+        &mut self,
+        capacity: usize,
+    ) -> &mut SearcherBuilder {
+        self.config.line_buffer_capacity = capacity.max(4096);
+        self
+    }
+
+    /// Treat all lines emitted after `max_matches` strictly as after-context.
+    pub fn strict_after_context_on_limit(
+        &mut self,
+        yes: bool,
+    ) -> &mut SearcherBuilder {
+        self.config.strict_after_context_on_limit = yes;
+        self
+    }
+
+    /// Suppress invalid-UTF-8 matched/context lines individually while continuing
+    /// to emit valid UTF-8 lines.
+    pub fn gnu_utf8_line_check(&mut self, yes: bool) -> &mut SearcherBuilder {
+        self.config.gnu_utf8_line_check = yes;
+        self
+    }
+
+    /// Validate individual `-o` (`only_matching`) output slices for UTF-8.
+    pub fn gnu_utf8_only_match_check(
+        &mut self,
+        yes: bool,
+    ) -> &mut SearcherBuilder {
+        self.config.gnu_utf8_only_match_check = yes;
+        self
+    }
+
+    /// Read fixed-size chunks on each rolling line-buffer `fill` call.
+    pub fn gnu_block_read_size(
+        &mut self,
+        block_size: Option<usize>,
+    ) -> &mut SearcherBuilder {
+        self.config.gnu_block_read_size = block_size;
+        self
     }
 
     /// Set the line terminator that is used by the searcher.
@@ -637,6 +709,11 @@ pub struct Searcher {
     /// performed incrementally, and need the entire haystack in memory at
     /// once.
     multi_line_buffer: RefCell<Vec<u8>>,
+    /// Reusable `64 KiB` scratch buffer for one-syscall small-file searches.
+    #[cfg(unix)]
+    small_file_buf: Vec<u8>,
+    /// Latched when an `-o` (`only_matching`) slice is suppressed as invalid UTF-8.
+    gnu_only_matching_binary_hit: std::cell::Cell<bool>,
 }
 
 impl Searcher {
@@ -668,7 +745,7 @@ impl Searcher {
     {
         let path = path.as_ref();
         let file = File::open(path).map_err(S::Error::error_io)?;
-        self.search_file_maybe_path(matcher, Some(path), &file, write_to)
+        self.search_file_maybe_path(matcher, Some(path), &file, None, write_to)
     }
 
     /// Execute a search over a file and write the results to the given sink.
@@ -687,7 +764,55 @@ impl Searcher {
         M: Matcher,
         S: Sink,
     {
-        self.search_file_maybe_path(matcher, None, file, write_to)
+        self.search_file_maybe_path(matcher, None, file, None, write_to)
+    }
+
+    /// Execute a search over an already-opened file while preserving `path`
+    /// for pseudo-fs guards, BOM/mmap heuristics, and diagnostics.
+    pub fn search_file_with_path<P, M, S>(
+        &mut self,
+        matcher: M,
+        path: P,
+        file: &File,
+        write_to: S,
+    ) -> Result<(), S::Error>
+    where
+        P: AsRef<Path>,
+        M: Matcher,
+        S: Sink,
+    {
+        self.search_file_maybe_path(
+            matcher,
+            Some(path.as_ref()),
+            file,
+            None,
+            write_to,
+        )
+    }
+
+    /// Like `search_file_with_path`, using a recently `fstat`ed `known_len`
+    /// hint to avoid a redundant EOF `pread` (or buffer setup on empty files)
+    /// when the file has not changed size.
+    pub fn search_file_with_path_and_len<P, M, S>(
+        &mut self,
+        matcher: M,
+        path: P,
+        file: &File,
+        known_len: Option<u64>,
+        write_to: S,
+    ) -> Result<(), S::Error>
+    where
+        P: AsRef<Path>,
+        M: Matcher,
+        S: Sink,
+    {
+        self.search_file_maybe_path(
+            matcher,
+            Some(path.as_ref()),
+            file,
+            known_len,
+            write_to,
+        )
     }
 
     fn search_file_maybe_path<M, S>(
@@ -695,6 +820,7 @@ impl Searcher {
         matcher: M,
         path: Option<&Path>,
         file: &File,
+        known_len: Option<u64>,
         write_to: S,
     ) -> Result<(), S::Error>
     where
@@ -727,18 +853,99 @@ impl Searcher {
                 "{:?}: reading entire file on to heap for multiline",
                 path
             );
-            self.fill_multi_line_buffer_from_file::<S>(file)?;
+            let max_bytes = self.config.max_bytes.unwrap_or(u64::MAX);
+            {
+                let mut decode_buffer = self.decode_buffer.borrow_mut();
+                if decode_buffer.len() < 8192 {
+                    decode_buffer.resize(8192, 0);
+                }
+                let mut rdr = self
+                    .decode_builder
+                    .build_with_buffer(file.take(max_bytes), &mut *decode_buffer)
+                    .map_err(S::Error::error_io)?;
+                self.fill_multi_line_buffer::<S>(&mut rdr, Some((file, max_bytes)))?;
+            }
             log::trace!("{:?}: searching via multiline strategy", path);
-            MultiLine::new(
-                self,
-                matcher,
-                &*self.multi_line_buffer.borrow(),
-                write_to,
-            )
-            .run()
+            return self.run_multi_line_buffer(matcher, write_to);
         } else {
             log::trace!("{:?}: searching using generic reader", path);
+            if known_len == Some(0)
+                && self.config.encoding.is_none()
+                && path.is_some_and(|p| !mmap::is_pseudo_fs(p))
+            {
+                return self.search_slice(matcher, &[], write_to);
+            }
+            #[cfg(unix)]
+            if self.config.encoding.is_none()
+                && self.config.max_bytes.is_none()
+                && path.is_some_and(|p| !mmap::is_pseudo_fs(p))
+            {
+                let mut buf = std::mem::take(&mut self.small_file_buf);
+                if buf.is_empty() {
+                    buf.resize(MAX_SMALL + 1, 0);
+                }
+                let res = match pread_up_to(file, &mut buf, known_len) {
+                    Ok(n) if n <= MAX_SMALL => {
+                        let data = &buf[..n];
+                        match self.small_file_plan(data) {
+                            SmallFilePlan::Reader => {
+                                self.search_reader(matcher, data, write_to)
+                            }
+                            SmallFilePlan::Slice { check_binary } => self
+                                .search_slice_with_binary(
+                                    matcher,
+                                    data,
+                                    write_to,
+                                    check_binary,
+                                ),
+                        }
+                    }
+                    // Continue after the bytes already read instead of
+                    // re-reading them from offset 0.
+                    Ok(n)
+                        if io::Seek::seek(
+                            &mut &*file,
+                            io::SeekFrom::Start(n as u64),
+                        )
+                        .is_ok() =>
+                    {
+                        let rdr = io::Cursor::new(&buf[..n]).chain(file);
+                        self.search_reader(matcher, rdr, write_to)
+                    }
+                    _ => self.search_reader(matcher, file, write_to),
+                };
+                self.small_file_buf = buf;
+                return res;
+            }
             self.search_reader(matcher, file, write_to)
+        }
+    }
+
+    /// Choose between incremental reader and in-memory slice search for a
+    /// small file (`<= 64 KiB`), recording when `data` was already proven free
+    /// of binary bytes so `SliceByLine` skips re-scanning it.
+    #[cfg(unix)]
+    fn small_file_plan(&self, data: &[u8]) -> SmallFilePlan {
+        if let Some(cb) = self.config.binary.convert_byte() {
+            if memchr::memchr(cb, data).is_some() {
+                SmallFilePlan::Reader
+            } else {
+                SmallFilePlan::Slice { check_binary: false }
+            }
+        } else if let Some(qb) = self.config.binary.quit_byte() {
+            if data.len() <= 3
+                || memchr::memchr(qb, &data[..3]).is_some()
+                || memchr::memchr(self.config.line_term.as_byte(), &data[..3])
+                    .is_none()
+            {
+                SmallFilePlan::Slice { check_binary: true }
+            } else if memchr::memchr(qb, &data[3..]).is_some() {
+                SmallFilePlan::Reader
+            } else {
+                SmallFilePlan::Slice { check_binary: false }
+            }
+        } else {
+            SmallFilePlan::Slice { check_binary: false }
         }
     }
 
@@ -784,7 +991,6 @@ impl Searcher {
     {
         self.check_config(&matcher).map_err(S::Error::error_config)?;
 
-        let mut decode_buffer = self.decode_buffer.borrow_mut();
         let max_bytes = self.config.max_bytes.unwrap_or(u64::MAX);
         if max_bytes != u64::MAX {
             log::trace!(
@@ -792,29 +998,64 @@ impl Searcher {
                 max_bytes
             );
         }
-        let decoder = self
-            .decode_builder
-            .build_with_buffer(read_from.take(max_bytes), &mut *decode_buffer)
-            .map_err(S::Error::error_io)?;
+        struct FirstPeek3Reader<R> {
+            inner: R,
+            peek_3: bool,
+        }
+        impl<R: io::Read> io::Read for FirstPeek3Reader<R> {
+            #[inline]
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.peek_3 {
+                    self.peek_3 = false;
+                    let cap = buf.len().min(3);
+                    return self.inner.read(&mut buf[..cap]);
+                }
+                self.inner.read(buf)
+            }
+        }
+        let mut raw_rdr;
+        let mut decode_buffer;
+        let mut decoder;
+        let rdr: &mut dyn io::Read =
+            if self.config.encoding.is_none() && !self.config.bom_sniffing {
+                raw_rdr = FirstPeek3Reader {
+                    inner: read_from.take(max_bytes),
+                    peek_3: self.config.gnu_block_read_size.is_none(),
+                };
+                &mut raw_rdr
+            } else {
+                decode_buffer = self.decode_buffer.borrow_mut();
+                if decode_buffer.len() < 8192 {
+                    decode_buffer.resize(8192, 0);
+                }
+                decoder = self
+                    .decode_builder
+                    .build_with_buffer(
+                        read_from.take(max_bytes),
+                        &mut *decode_buffer,
+                    )
+                    .map_err(S::Error::error_io)?;
+                &mut decoder
+            };
 
         if self.multi_line_with_matcher(&matcher) {
             log::trace!(
                 "generic reader: reading everything to heap for multiline"
             );
-            self.fill_multi_line_buffer_from_reader::<_, S>(decoder)?;
+            self.fill_multi_line_buffer::<S>(rdr, None)?;
             log::trace!("generic reader: searching via multiline strategy");
-            MultiLine::new(
-                self,
-                matcher,
-                &*self.multi_line_buffer.borrow(),
-                write_to,
-            )
-            .run()
+            self.run_multi_line_buffer(matcher, write_to)
         } else {
             let mut line_buffer = self.line_buffer.borrow_mut();
-            let rdr = LineBufferReader::new(decoder, &mut *line_buffer);
+            let rdr = LineBufferReader::new(rdr, &mut *line_buffer);
             log::trace!("generic reader: searching via roll buffer strategy");
-            ReadByLine::new(self, matcher, rdr, write_to).run()
+            let res = ReadByLine::new(self, matcher, rdr, write_to).run();
+            line_buffer.shrink_if_oversized(
+                self.config
+                    .line_buffer_capacity
+                    .max(MAX_RETAINED_BUFFER_CAPACITY),
+            );
+            res
         }
     }
 
@@ -830,12 +1071,37 @@ impl Searcher {
         M: Matcher,
         S: Sink,
     {
+        self.search_slice_with_binary(matcher, slice, write_to, true)
+    }
+
+    fn search_slice_with_binary<M, S>(
+        &mut self,
+        matcher: M,
+        slice: &[u8],
+        write_to: S,
+        check_binary: bool,
+    ) -> Result<(), S::Error>
+    where
+        M: Matcher,
+        S: Sink,
+    {
         self.check_config(&matcher).map_err(S::Error::error_config)?;
 
-        // We can search the slice directly, unless we need to do transcoding.
-        if self.slice_needs_transcoding(slice) {
+        // We can search the slice directly, unless we need to do transcoding
+        // or GNU grep UTF-8 / fixed-block binary chunk semantics are active.
+        let has_gnu_block_binary = check_binary
+            && self.config.gnu_block_read_size.is_some()
+            && self
+                .config
+                .binary
+                .convert_byte()
+                .or_else(|| self.config.binary.quit_byte())
+                .is_some_and(|b| memchr::memchr(b, slice).is_some());
+        if self.slice_needs_transcoding(slice)
+            || (has_gnu_block_binary && !self.multi_line_with_matcher(&matcher))
+        {
             log::trace!(
-                "slice reader: needs transcoding, using generic reader"
+                "slice reader: needs transcoding or gnu block binary, using generic reader"
             );
             return self.search_reader(matcher, slice, write_to);
         }
@@ -844,8 +1110,97 @@ impl Searcher {
             MultiLine::new(self, matcher, slice, write_to).run()
         } else {
             log::trace!("slice reader: searching via slice-by-line strategy");
-            SliceByLine::new(self, matcher, slice, write_to).run()
+            SliceByLine::new(self, matcher, slice, write_to, check_binary).run()
         }
+    }
+
+    /// Execute a line-oriented search over a pre-verified UTF-8/ASCII slice
+    /// starting at `(initial_byte_offset, initial_line_number)`.
+    pub fn search_slice_with_offsets<M, S>(
+        &mut self,
+        matcher: M,
+        slice: &[u8],
+        write_to: S,
+        initial_byte_offset: u64,
+        initial_line_number: Option<u64>,
+    ) -> Result<(), S::Error>
+    where
+        M: Matcher,
+        S: Sink,
+    {
+        self.check_config(&matcher).map_err(S::Error::error_config)?;
+        SliceByLine::with_offsets(
+            self,
+            matcher,
+            slice,
+            write_to,
+            initial_byte_offset,
+            initial_line_number,
+        )
+        .run()
+    }
+
+    /// Replay pre-matched line slices collected in parallel chunk order through
+    /// a single `Sink` (`Standard`, `Summary`, or `JSON`) without copying line
+    /// bytes into intermediate per-line buffers.
+    pub fn replay_matched_iter<'a, S, I>(
+        &mut self,
+        lines: I,
+        total_byte_count: u64,
+        mut write_to: S,
+    ) -> Result<(), S::Error>
+    where
+        S: Sink,
+        I: IntoIterator<Item = (&'a [u8], u64, Option<u64>)>,
+    {
+        use crate::sink::{SinkFinish, SinkMatch};
+
+        if write_to.begin(self)? {
+            for (bytes, absolute_byte_offset, line_number) in lines {
+                let keepgoing = write_to.matched(
+                    self,
+                    &SinkMatch {
+                        line_term: self.config.line_term,
+                        bytes,
+                        absolute_byte_offset,
+                        line_number,
+                        buffer: bytes,
+                        bytes_range_in_buffer: 0..bytes.len(),
+                    },
+                )?;
+                if !keepgoing {
+                    break;
+                }
+            }
+        }
+        write_to.finish(
+            self,
+            &SinkFinish {
+                byte_count: total_byte_count,
+                binary_byte_offset: None,
+            },
+        )
+    }
+
+    /// Finish a summary `Sink` with a precomputed line/match count without
+    /// buffering or replaying individual line slices.
+    pub fn finish_sink_only<S: Sink>(
+        &mut self,
+        total_byte_count: u64,
+        mut write_to: S,
+        prepare: impl FnOnce(&mut S),
+    ) -> Result<(), S::Error> {
+        use crate::sink::SinkFinish;
+        if write_to.begin(self)? {
+            prepare(&mut write_to);
+        }
+        write_to.finish(
+            self,
+            &SinkFinish {
+                byte_count: total_byte_count,
+                binary_byte_offset: None,
+            },
+        )
     }
 
     /// Set the binary detection method used on this searcher.
@@ -926,6 +1281,32 @@ impl Searcher {
         self.config.stop_on_nonmatch
     }
 
+    /// Returns true when GNU `grep` UTF-8 per-line / per-match validation is
+    /// enabled on this searcher.
+    #[inline]
+    pub fn gnu_utf8_line_check(&self) -> bool {
+        self.config.gnu_utf8_line_check
+    }
+
+    /// Returns true when GNU `grep` UTF-8 validation on `-o` match slices is
+    /// enabled on this searcher.
+    #[inline]
+    pub fn gnu_utf8_only_match_check(&self) -> bool {
+        self.config.gnu_utf8_only_match_check
+    }
+
+    /// Record that an `-o` match slice was suppressed as non-UTF-8 binary data.
+    #[inline]
+    pub fn set_gnu_only_matching_binary_hit(&self) {
+        self.gnu_only_matching_binary_hit.set(true);
+    }
+
+    /// Take and clear the latched `-o` non-UTF-8 binary slice flag.
+    #[inline]
+    pub fn take_gnu_only_matching_binary_hit(&self) -> bool {
+        self.gnu_only_matching_binary_hit.replace(false)
+    }
+
     /// Returns the maximum number of matches emitted by this searcher, if
     /// such a limit was set.
     ///
@@ -948,24 +1329,15 @@ impl Searcher {
     /// matches over multiple lines, but where the matcher guarantees that it
     /// will never produce a match over multiple lines.
     pub fn multi_line_with_matcher<M: Matcher>(&self, matcher: M) -> bool {
-        if !self.multi_line() {
-            return false;
-        }
-        if let Some(line_term) = matcher.line_terminator() {
-            if line_term == self.line_terminator() {
-                return false;
-            }
-        }
-        if let Some(non_matching) = matcher.non_matching_bytes() {
-            // If the line terminator is CRLF, we don't actually need to care
-            // whether the regex can match `\r` or not. Namely, a `\r` is
-            // neither necessary nor sufficient to terminate a line. A `\n` is
-            // always required.
-            if non_matching.contains(self.line_terminator().as_byte()) {
-                return false;
-            }
-        }
-        true
+        self.multi_line() && !self.matcher_is_single_line(matcher)
+    }
+
+    #[inline]
+    pub(crate) fn matcher_is_single_line<M: Matcher>(&self, matcher: M) -> bool {
+        matcher.line_terminator() == Some(self.line_terminator())
+            || matcher
+                .non_matching_bytes()
+                .is_some_and(|nm| nm.contains(self.line_terminator().as_byte()))
     }
 
     /// Returns the number of "after" context lines to report. When context
@@ -988,87 +1360,84 @@ impl Searcher {
         self.config.passthru
     }
 
-    /// Fill the buffer for use with multi-line searching from the given file.
-    /// This reads from the file until EOF or until an error occurs. If the
-    /// contents exceed the configured heap limit, then an error is returned.
-    fn fill_multi_line_buffer_from_file<S: Sink>(
+    fn run_multi_line_buffer<M: Matcher, S: Sink>(
         &self,
-        file: &File,
+        matcher: M,
+        write_to: S,
     ) -> Result<(), S::Error> {
-        assert!(self.config.multi_line);
-
-        let mut decode_buffer = self.decode_buffer.borrow_mut();
-        let max_bytes = self.config.max_bytes.unwrap_or(u64::MAX);
-        if max_bytes != u64::MAX {
-            log::trace!(
-                "multiline reader: only analyzing the first {} bytes",
-                max_bytes
-            );
+        let res = {
+            let buf = self.multi_line_buffer.borrow();
+            MultiLine::new(self, matcher, &*buf, write_to).run()
+        };
+        let mut buf = self.multi_line_buffer.borrow_mut();
+        if buf.capacity() > MAX_RETAINED_BUFFER_CAPACITY {
+            *buf = Vec::new();
         }
-        let mut read_from = self
-            .decode_builder
-            .build_with_buffer(file.take(max_bytes), &mut *decode_buffer)
-            .map_err(S::Error::error_io)?;
-
-        // If we don't have a heap limit, then we can defer to std's
-        // read_to_end implementation. fill_multi_line_buffer_from_reader will
-        // do this too, but since we have a File, we can be a bit smarter about
-        // pre-allocating here.
-        //
-        // If we're transcoding, then our pre-allocation might not be exact,
-        // but is probably still better than nothing.
-        if self.config.heap_limit.is_none() {
-            let mut buf = self.multi_line_buffer.borrow_mut();
-            buf.clear();
-            let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-            let capped_len = if max_bytes == u64::MAX {
-                file_len
-            } else {
-                std::cmp::min(file_len, max_bytes)
-            };
-            let cap = usize::try_from(capped_len.saturating_add(1))
-                .unwrap_or(usize::MAX);
-            buf.reserve(cap);
-            read_from.read_to_end(&mut *buf).map_err(S::Error::error_io)?;
-            return Ok(());
-        }
-        self.fill_multi_line_buffer_from_reader::<_, S>(read_from)
+        res
     }
 
-    /// Fill the buffer for use with multi-line searching from the given
-    /// reader. This reads from the reader until EOF or until an error occurs.
-    /// If the contents exceed the configured heap limit, then an error is
-    /// returned.
-    fn fill_multi_line_buffer_from_reader<R: io::Read, S: Sink>(
+    /// Fill the buffer for use with multi-line searching from `read_from`
+    /// until EOF or until the configured heap limit is exceeded.
+    fn fill_multi_line_buffer<S: Sink>(
         &self,
-        mut read_from: R,
+        read_from: &mut dyn io::Read,
+        file_cap: Option<(&File, u64)>,
     ) -> Result<(), S::Error> {
         assert!(self.config.multi_line);
 
         let mut buf = self.multi_line_buffer.borrow_mut();
         buf.clear();
 
-        // If we don't have a heap limit, then we can defer to std's
-        // read_to_end implementation...
-        let heap_limit = match self.config.heap_limit {
-            Some(heap_limit) => heap_limit,
-            None => {
-                read_from
-                    .read_to_end(&mut *buf)
-                    .map_err(S::Error::error_io)?;
+        let Some(heap_limit) = self.config.heap_limit else {
+            if let Some(quit_byte) = self.config.binary.quit_byte()
+                && peek_multi_line_quit_byte(
+                    read_from,
+                    &mut buf,
+                    quit_byte,
+                    DEFAULT_BUFFER_CAPACITY,
+                )
+                .map_err(S::Error::error_io)?
+            {
                 return Ok(());
             }
+            if let Some((file, max_bytes)) = file_cap {
+                let file_len = file.metadata().map_or(0, |m| m.len());
+                let remaining = cmp::min(file_len, max_bytes)
+                    .saturating_sub(buf.len() as u64);
+                buf.reserve(
+                    usize::try_from(remaining.saturating_add(1))
+                        .unwrap_or(usize::MAX),
+                );
+            }
+            read_from.read_to_end(&mut *buf).map_err(S::Error::error_io)?;
+            return Ok(());
         };
         if heap_limit == 0 {
             return Err(S::Error::error_io(alloc_error(heap_limit)));
         }
+        if let Some(quit_byte) = self.config.binary.quit_byte()
+            && peek_multi_line_quit_byte(
+                read_from,
+                &mut buf,
+                quit_byte,
+                cmp::min(DEFAULT_BUFFER_CAPACITY, heap_limit),
+            )
+            .map_err(S::Error::error_io)?
+        {
+            return Ok(());
+        }
 
-        // ... otherwise we need to roll our own. This is likely quite a bit
-        // slower than what is optimal, but we avoid worry about memory safety
-        // until there's a compelling reason to speed this up.
-        buf.resize(cmp::min(DEFAULT_BUFFER_CAPACITY, heap_limit), 0);
-        let mut pos = 0;
+        let mut pos = buf.len();
+        if pos == 0 {
+            buf.resize(cmp::min(DEFAULT_BUFFER_CAPACITY, heap_limit), 0);
+        }
         loop {
+            if pos == buf.len() {
+                if pos == heap_limit {
+                    return Err(S::Error::error_io(alloc_error(heap_limit)));
+                }
+                buf.resize(cmp::min(pos.saturating_mul(2), heap_limit), 0);
+            }
             let nread = match read_from.read(&mut buf[pos..]) {
                 Ok(nread) => nread,
                 Err(ref err) if err.kind() == io::ErrorKind::Interrupted => {
@@ -1077,22 +1446,77 @@ impl Searcher {
                 Err(err) => return Err(S::Error::error_io(err)),
             };
             if nread == 0 {
-                buf.resize(pos, 0);
+                buf.truncate(pos);
                 return Ok(());
             }
-
             pos += nread;
-            if buf[pos..].is_empty() {
-                let additional = heap_limit - buf.len();
-                if additional == 0 {
-                    return Err(S::Error::error_io(alloc_error(heap_limit)));
-                }
-                let limit = buf.len() + additional;
-                let doubled = 2 * buf.len();
-                buf.resize(cmp::min(doubled, limit), 0);
-            }
         }
     }
+}
+
+#[cfg(unix)]
+enum SmallFilePlan {
+    Reader,
+    Slice { check_binary: bool },
+}
+
+#[cfg(unix)]
+fn pread_up_to(
+    file: &File,
+    buf: &mut [u8],
+    known_len: Option<u64>,
+) -> io::Result<usize> {
+    use std::os::unix::fs::FileExt;
+    let mut off = 0;
+    while off < buf.len() {
+        match file.read_at(&mut buf[off..], off as u64) {
+            Ok(0) => break,
+            Ok(n) => {
+                off += n;
+                if known_len.is_some_and(|len| off as u64 == len) {
+                    break;
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(off)
+}
+
+fn peek_multi_line_quit_byte(
+    read_from: &mut dyn io::Read,
+    buf: &mut Vec<u8>,
+    quit_byte: u8,
+    max_peek: usize,
+) -> io::Result<bool> {
+    const INIT_PEEK: usize = 8 * (1 << 10);
+    let mut target_peek = INIT_PEEK.min(max_peek);
+    buf.resize(target_peek, 0);
+    let mut pos = 0;
+    while pos < max_peek {
+        if pos == target_peek && target_peek < max_peek {
+            target_peek = max_peek;
+            buf.resize(target_peek, 0);
+        }
+        let nread = match read_from.read(&mut buf[pos..target_peek]) {
+            Ok(nread) => nread,
+            Err(ref err) if err.kind() == io::ErrorKind::Interrupted => {
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if nread == 0 {
+            buf.truncate(pos);
+            return Ok(true);
+        }
+        if memchr::memchr(quit_byte, &buf[pos..pos + nread]).is_some() {
+            buf.truncate(pos + nread);
+            return Ok(true);
+        }
+        pos += nread;
+    }
+    Ok(false)
 }
 
 /// Returns true if and only if the given slice begins with a UTF-8 or UTF-16
@@ -1151,5 +1575,126 @@ mod tests {
 
         let sink_output = String::from_utf8(sink.as_bytes().to_vec()).unwrap();
         assert_eq!(sink_output, "1:0:foo\nbyte count:3\n");
+    }
+
+    #[test]
+    fn multiline_binary_quit_aborts_within_64k() {
+        struct GiantBinaryStream {
+            emitted: usize,
+            total: usize,
+        }
+        impl io::Read for GiantBinaryStream {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                let start = self.emitted;
+                if start >= self.total {
+                    return Ok(0);
+                }
+                let n = cmp::min(out.len(), self.total - start);
+                out[..n].fill(b'x');
+                if start <= 12 && 12 < start + n {
+                    out[12 - start] = 0; // NUL byte at stream offset 12
+                }
+                self.emitted += n;
+                Ok(n)
+            }
+        }
+
+        // Pattern with `\n` forces true MultiLine strategy (`multi_line_with_matcher == true`).
+        let matcher = RegexMatcher::new("needle\nworld");
+        let mut sink = KitchenSink::new();
+        let mut searcher = SearcherBuilder::new()
+            .multi_line(true)
+            .binary_detection(BinaryDetection::quit(0))
+            .build();
+        let mut stream = GiantBinaryStream {
+            emitted: 0,
+            total: 512 * 1024 * 1024, // 512 MiB virtual binary blob
+        };
+        searcher.search_reader(&matcher, &mut stream, &mut sink).unwrap();
+
+        assert!(
+            stream.emitted <= DEFAULT_BUFFER_CAPACITY + 8192,
+            "expected early abort within ~64 KiB, read {} bytes",
+            stream.emitted
+        );
+        assert!(
+            searcher.multi_line_buffer.borrow().capacity()
+                <= MAX_RETAINED_BUFFER_CAPACITY
+        );
+        let sink_output = String::from_utf8(sink.as_bytes().to_vec()).unwrap();
+        assert_eq!(sink_output, "\nbyte count:0\nbinary offset:12\n");
+
+        // Also verify `heap_limit(Some(_))` quits cleanly on binary NUL instead of `alloc_error`.
+        let mut sink_hl = KitchenSink::new();
+        let mut searcher_hl = SearcherBuilder::new()
+            .multi_line(true)
+            .heap_limit(Some(1024 * 1024))
+            .binary_detection(BinaryDetection::quit(0))
+            .build();
+        let mut stream_hl = GiantBinaryStream { emitted: 0, total: 64 * 1024 * 1024 };
+        searcher_hl.search_reader(&matcher, &mut stream_hl, &mut sink_hl).unwrap();
+        assert!(stream_hl.emitted <= DEFAULT_BUFFER_CAPACITY + 8192);
+        assert_eq!(
+            String::from_utf8(sink_hl.as_bytes().to_vec()).unwrap(),
+            "\nbyte count:0\nbinary offset:12\n"
+        );
+
+        // Oversized line & multiline buffers shrink back to <= 64 KiB after large files.
+        let matcher_line = RegexMatcher::new("needle");
+        let mut long_line = vec![b'a'; 3 * 1024 * 1024];
+        long_line[1_500_000..1_500_006].copy_from_slice(b"needle");
+        let mut sink_lb = KitchenSink::new();
+        let mut searcher_lb = SearcherBuilder::new().build();
+        searcher_lb.search_reader(&matcher_line, long_line.as_slice(), &mut sink_lb).unwrap();
+        assert!(searcher_lb.line_buffer.borrow().capacity() <= MAX_RETAINED_BUFFER_CAPACITY);
+
+        let matcher_ml = RegexMatcher::new("needle\nworld");
+        long_line[1_500_006..1_500_012].copy_from_slice(b"\nworld");
+        let mut sink_ml = KitchenSink::new();
+        let mut searcher_ml = SearcherBuilder::new().multi_line(true).build();
+        searcher_ml.search_reader(&matcher_ml, long_line.as_slice(), &mut sink_ml).unwrap();
+        assert!(searcher_ml.multi_line_buffer.borrow().capacity() <= MAX_RETAINED_BUFFER_CAPACITY);
+
+        let mut med_line = vec![b'x'; 150 * 1024];
+        med_line.push(b'\n');
+        searcher_lb.search_reader(&matcher_line, med_line.as_slice(), &mut sink_lb).unwrap();
+        let retained_cap = searcher_lb.line_buffer.borrow().capacity();
+        assert!(retained_cap > 64 * 1024 && retained_cap <= MAX_RETAINED_BUFFER_CAPACITY);
+        searcher_lb.search_reader(&matcher_line, &b"short\n"[..], &mut sink_lb).unwrap();
+        assert_eq!(searcher_lb.line_buffer.borrow().capacity(), retained_cap);
+
+        #[cfg(unix)]
+        {
+            let mut data = Vec::new();
+            for i in 0..4_000 {
+                data.extend_from_slice(format!("line {i:05} filler text\n").as_bytes());
+            }
+            for at in [30, 65_520, data.len() - 40] {
+                data[at..at + 6].copy_from_slice(b"needle");
+            }
+            let scratch_base = std::env::var_os("TMPDIR")
+                .map(std::path::PathBuf::from)
+                .filter(|p| !p.starts_with("/tmp") && p.is_dir())
+                .unwrap_or_else(|| std::path::PathBuf::from("/var/tmp"));
+            let path = scratch_base.join(format!("grep-searcher-once-{}.txt", std::process::id()));
+            std::fs::write(&path, &data).unwrap();
+
+            let mut expected = KitchenSink::new();
+            SearcherBuilder::new().build().search_slice(&matcher_line, &data, &mut expected).unwrap();
+            let rchar = || -> Option<u64> {
+                let io = std::fs::read_to_string("/proc/thread-self/io").ok()?;
+                io.lines().find_map(|l| l.strip_prefix("rchar: ")?.parse().ok())
+            };
+            let mut got = KitchenSink::new();
+            let before = rchar();
+            SearcherBuilder::new().build().search_path(&matcher_line, &path, &mut got).unwrap();
+            let after = rchar();
+            std::fs::remove_file(&path).unwrap();
+
+            assert_eq!(got.as_bytes(), expected.as_bytes());
+            if let (Some(before), Some(after)) = (before, after) {
+                assert!(after - before < data.len() as u64 + 4096);
+            }
+        }
     }
 }

@@ -84,10 +84,10 @@ searches stdin.
 #![deny(missing_docs)]
 
 pub use crate::{
-    lines::{LineIter, LineStep},
+    lines::{LineIter, LineStep, scan_nul_and_count_lf},
     searcher::{
         BinaryDetection, ConfigError, Encoding, MmapChoice, Searcher,
-        SearcherBuilder,
+        SearcherBuilder, is_glibc_utf8,
     },
     sink::{
         Sink, SinkContext, SinkContextKind, SinkError, SinkFinish, SinkMatch,

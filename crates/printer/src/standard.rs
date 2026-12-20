@@ -534,7 +534,7 @@ impl<W: WriteColor> Standard<W> {
             replacer: Replacer::new(),
             interpolator,
             path: None,
-            start_time: Instant::now(),
+            start_time: None,
             match_count: 0,
             binary_byte_offset: None,
             stats,
@@ -571,7 +571,7 @@ impl<W: WriteColor> Standard<W> {
             replacer: Replacer::new(),
             interpolator,
             path: Some(ppath),
-            start_time: Instant::now(),
+            start_time: None,
             match_count: 0,
             binary_byte_offset: None,
             stats,
@@ -651,7 +651,7 @@ pub struct StandardSink<'p, 's, M: Matcher, W> {
     replacer: Replacer<M>,
     interpolator: hyperlink::Interpolator,
     path: Option<PrinterPath<'p>>,
-    start_time: Instant,
+    start_time: Option<Instant>,
     match_count: u64,
     binary_byte_offset: Option<u64>,
     stats: Option<Stats>,
@@ -849,7 +849,7 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
 
     fn begin(&mut self, _searcher: &Searcher) -> Result<bool, io::Error> {
         self.standard.wtr.borrow_mut().reset_count();
-        self.start_time = Instant::now();
+        self.start_time = self.stats.is_some().then(Instant::now);
         self.match_count = 0;
         self.binary_byte_offset = None;
         Ok(true)
@@ -864,7 +864,9 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
             StandardImpl::new(searcher, self).write_binary_message(offset)?;
         }
         if let Some(stats) = self.stats.as_mut() {
-            stats.add_elapsed(self.start_time.elapsed());
+            if let Some(start_time) = self.start_time {
+                stats.add_elapsed(start_time.elapsed());
+            }
             stats.add_searches(1);
             if self.match_count > 0 {
                 stats.add_searches_with_match(1);
@@ -1466,9 +1468,9 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         line_number: Option<u64>,
         column: Option<u64>,
     ) -> io::Result<hyperlink::InterpolatorStatus> {
-        if self.config().hyperlink.format().is_empty() {
-            return Ok(hyperlink::InterpolatorStatus::inactive());
-        }
+        if !self.sink.interpolator.is_active(&*self.wtr().borrow()) {
+                    return Ok(hyperlink::InterpolatorStatus::inactive());
+                }
         let Some(hyperpath) = path.as_hyperlink() else {
             return Ok(hyperlink::InterpolatorStatus::inactive());
         };

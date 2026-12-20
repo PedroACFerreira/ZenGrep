@@ -116,26 +116,17 @@ The following features are available:
 
 #![deny(missing_docs)]
 
-use std::{
-    borrow::Cow,
-    panic::{RefUnwindSafe, UnwindSafe},
-    path::Path,
-    sync::Arc,
-};
+use std::{borrow::Cow, path::Path};
 
 use {
     aho_corasick::AhoCorasick,
-    bstr::{B, ByteSlice, ByteVec},
-    regex_automata::{
-        PatternSet,
-        meta::Regex,
-        util::pool::{Pool, PoolGuard},
-    },
+    bstr::{ByteSlice, ByteVec},
+    regex_automata::{PatternSet, meta::Regex},
 };
 
 use crate::{
     glob::MatchStrategy,
-    pathutil::{file_name, file_name_ext, normalize_path},
+    pathutil::{file_name_ext_start, file_name_start, normalize_path},
 };
 
 pub use crate::glob::{Glob, GlobBuilder, GlobMatcher};
@@ -629,22 +620,23 @@ impl GlobSetBuilder {
 #[derive(Clone)]
 pub struct Candidate<'a> {
     path: Cow<'a, [u8]>,
-    basename: Cow<'a, [u8]>,
-    ext: Cow<'a, [u8]>,
+    basename_start: usize,
+    ext_start: usize,
 }
 
 impl<'a> std::fmt::Debug for Candidate<'a> {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         f.debug_struct("Candidate")
             .field("path", &self.path.as_bstr())
-            .field("basename", &self.basename.as_bstr())
-            .field("ext", &self.ext.as_bstr())
+            .field("basename", &self.basename().as_bstr())
+            .field("ext", &self.ext().as_bstr())
             .finish()
     }
 }
 
 impl<'a> Candidate<'a> {
     /// Create a new candidate for matching from the given path.
+    #[inline]
     pub fn new<P: AsRef<Path> + ?Sized>(path: &'a P) -> Candidate<'a> {
         Self::from_cow(Vec::from_path_lossy(path.as_ref()))
     }
@@ -657,15 +649,34 @@ impl<'a> Candidate<'a> {
     /// invalid UTF-8. However, if the bytes are in some other encoding that
     /// isn't ASCII compatible (for example, UTF-16), then the results of
     /// matching are unspecified.
+    #[inline]
     pub fn from_bytes<P: AsRef<[u8]> + ?Sized>(path: &'a P) -> Candidate<'a> {
         Self::from_cow(Cow::Borrowed(path.as_ref()))
     }
 
+    #[inline]
     fn from_cow(path: Cow<'a, [u8]>) -> Candidate<'a> {
         let path = normalize_path(path);
-        let basename = file_name(&path).unwrap_or(Cow::Borrowed(B("")));
-        let ext = file_name_ext(&basename).unwrap_or(Cow::Borrowed(B("")));
-        Candidate { path, basename, ext }
+        let plen = path.len();
+        let (basename_start, ext_start) = match file_name_start(&path) {
+            Some(bs) => {
+                let es =
+                    file_name_ext_start(&path[bs..]).map_or(plen, |d| bs + d);
+                (bs, es)
+            }
+            None => (plen, plen),
+        };
+        Candidate { path, basename_start, ext_start }
+    }
+
+    #[inline]
+    pub(crate) fn basename(&self) -> &[u8] {
+        &self.path[self.basename_start..]
+    }
+
+    #[inline]
+    pub(crate) fn ext(&self) -> &[u8] {
+        &self.path[self.ext_start..]
     }
 
     fn path_prefix(&self, max: usize) -> &[u8] {
@@ -673,13 +684,10 @@ impl<'a> Candidate<'a> {
     }
 
     /// Returns the final component, including `..` for regex matching.
-    fn basename_for_regex(&self) -> &[u8] {
+    pub(crate) fn basename_for_regex(&self) -> &[u8] {
         // Literal basename strategies skip `..`, but a regex can match it.
-        if self.basename.is_empty() && self.path.ends_with(b"..") {
-            b".."
-        } else {
-            &self.basename
-        }
+        let b = self.basename();
+        if b.is_empty() && self.path.ends_with(b"..") { b".." } else { b }
     }
 
     fn path_suffix(&self, max: usize) -> &[u8] {
@@ -708,8 +716,8 @@ impl GlobSetMatchStrategy {
         match *self {
             Literal(ref s) => s.is_match(candidate.path.as_bytes()),
             BasenameLiteral(ref s) => {
-                !candidate.basename.is_empty()
-                    && s.is_match(candidate.basename.as_bytes())
+                let b = candidate.basename();
+                !b.is_empty() && s.is_match(b)
             }
             Extension(ref s) => s.is_match(candidate),
             Prefix(ref s) => s.is_match(candidate),
@@ -730,8 +738,9 @@ impl GlobSetMatchStrategy {
                 s.matches_into(candidate.path.as_bytes(), matches)
             }
             BasenameLiteral(ref s) => {
-                if !candidate.basename.is_empty() {
-                    s.matches_into(candidate.basename.as_bytes(), matches);
+                let b = candidate.basename();
+                if !b.is_empty() {
+                    s.matches_into(b, matches);
                 }
             }
             Extension(ref s) => s.matches_into(candidate, matches),
@@ -747,8 +756,8 @@ impl GlobSetMatchStrategy {
         match *self {
             Literal(ref s) => s.matches_all(candidate.path.as_bytes()),
             BasenameLiteral(ref s) => {
-                !candidate.basename.is_empty()
-                    && s.matches_all(candidate.basename.as_bytes())
+                let b = candidate.basename();
+                !b.is_empty() && s.matches_all(b)
             }
             Extension(ref s) => s.matches_all(candidate),
             Prefix(ref s) => s.matches_all(candidate),
@@ -816,10 +825,8 @@ impl ExtensionStrategy {
     }
 
     fn is_match(&self, candidate: &Candidate<'_>) -> bool {
-        if candidate.ext.is_empty() {
-            return false;
-        }
-        self.0.contains_key(candidate.ext.as_bytes())
+        let ext = candidate.ext();
+        !ext.is_empty() && self.0.contains_key(ext)
     }
 
     fn matches_all(&self, candidate: &Candidate<'_>) -> bool {
@@ -832,10 +839,11 @@ impl ExtensionStrategy {
         candidate: &Candidate<'_>,
         matches: &mut Vec<usize>,
     ) {
-        if candidate.ext.is_empty() {
+        let ext = candidate.ext();
+        if ext.is_empty() {
             return;
         }
-        if let Some(hits) = self.0.get(candidate.ext.as_bytes()) {
+        if let Some(hits) = self.0.get(ext) {
             matches.extend(hits);
         }
     }
@@ -936,10 +944,11 @@ struct RequiredExtensionStrategy(fnv::HashMap<Vec<u8>, Vec<(usize, Regex)>>);
 
 impl RequiredExtensionStrategy {
     fn is_match(&self, candidate: &Candidate<'_>) -> bool {
-        if candidate.ext.is_empty() {
+        let ext = candidate.ext();
+        if ext.is_empty() {
             return false;
         }
-        match self.0.get(candidate.ext.as_bytes()) {
+        match self.0.get(ext) {
             None => false,
             Some(regexes) => {
                 for &(_, ref re) in regexes {
@@ -953,10 +962,11 @@ impl RequiredExtensionStrategy {
     }
 
     fn matches_all(&self, candidate: &Candidate<'_>) -> bool {
-        if self.0.len() != 1 || candidate.ext.is_empty() {
+        let ext = candidate.ext();
+        if self.0.len() != 1 || ext.is_empty() {
             return false;
         }
-        if let Some(regexes) = self.0.get(candidate.ext.as_bytes()) {
+        if let Some(regexes) = self.0.get(ext) {
             for &(_, ref re) in regexes {
                 if !re.is_match(candidate.path.as_bytes()) {
                     return false;
@@ -974,10 +984,11 @@ impl RequiredExtensionStrategy {
         candidate: &Candidate<'_>,
         matches: &mut Vec<usize>,
     ) {
-        if candidate.ext.is_empty() {
+        let ext = candidate.ext();
+        if ext.is_empty() {
             return;
         }
-        if let Some(regexes) = self.0.get(candidate.ext.as_bytes()) {
+        if let Some(regexes) = self.0.get(ext) {
             for &(global_index, ref re) in regexes {
                 if re.is_match(candidate.path.as_bytes()) {
                     matches.push(global_index);
@@ -987,27 +998,41 @@ impl RequiredExtensionStrategy {
     }
 }
 
+#[inline]
+fn with_patset_scratch<R>(
+    capacity: usize,
+    f: impl FnOnce(&mut PatternSet) -> R,
+) -> R {
+    thread_local! {
+        static PATSET_SCRATCH: std::cell::Cell<Option<PatternSet>> =
+            const { std::cell::Cell::new(None) };
+    }
+    PATSET_SCRATCH.with(|cell| {
+        let mut patset = match cell.take() {
+            Some(mut ps) if ps.capacity() >= capacity => {
+                ps.clear();
+                ps
+            }
+            _ => PatternSet::new(capacity.next_power_of_two()),
+        };
+        let out = f(&mut patset);
+        if patset.capacity() <= 4096 {
+            cell.set(Some(patset));
+        }
+        out
+    })
+}
+
 #[derive(Clone, Debug)]
 struct RegexSetStrategy {
     matcher: Regex,
     map: Vec<usize>,
     basename: bool,
-    // We use a pool of PatternSets to hopefully allocating a fresh one on each
-    // call.
-    //
-    // TODO: In the next semver breaking release, we should drop this pool and
-    // expose an opaque type that wraps PatternSet. Then callers can provide
-    // it to `matches_into` directly. Callers might still want to use a pool
-    // or similar to amortize allocation, but that matches the status quo and
-    // absolves us of needing to do it here.
-    patset: Arc<Pool<PatternSet, PatternSetPoolFn>>,
 }
-
-type PatternSetPoolFn =
-    Box<dyn Fn() -> PatternSet + Send + Sync + UnwindSafe + RefUnwindSafe>;
 
 impl RegexSetStrategy {
     /// Returns the part of the path matched by these regexes.
+    #[inline]
     fn haystack<'a>(&self, candidate: &'a Candidate<'_>) -> &'a [u8] {
         if self.basename {
             candidate.basename_for_regex()
@@ -1020,20 +1045,16 @@ impl RegexSetStrategy {
         self.matcher.is_match(self.haystack(candidate))
     }
 
-    fn find_matches(
-        &self,
-        candidate: &Candidate<'_>,
-    ) -> PoolGuard<'_, PatternSet, PatternSetPoolFn> {
-        let input = regex_automata::Input::new(self.haystack(candidate));
-        let mut patset = self.patset.get();
-        patset.clear();
-        self.matcher.which_overlapping_matches(&input, &mut patset);
-        patset
-    }
-
     fn matches_all(&self, candidate: &Candidate<'_>) -> bool {
-        let patset = self.find_matches(candidate);
-        patset.is_full()
+        if self.map.len() == 1 {
+            return self.is_match(candidate);
+        }
+        let input = regex_automata::Input::new(self.haystack(candidate));
+        let pat_len = self.matcher.pattern_len();
+        with_patset_scratch(pat_len, |patset| {
+            self.matcher.which_overlapping_matches(&input, patset);
+            patset.len() == pat_len
+        })
     }
 
     fn matches_into(
@@ -1041,11 +1062,19 @@ impl RegexSetStrategy {
         candidate: &Candidate<'_>,
         matches: &mut Vec<usize>,
     ) {
-        let patset = self.find_matches(candidate);
-        for i in patset.iter() {
-            matches.push(self.map[i]);
+        if self.map.len() == 1 {
+            if self.is_match(candidate) {
+                matches.push(self.map[0]);
+            }
+            return;
         }
-        PoolGuard::put(patset);
+        let input = regex_automata::Input::new(self.haystack(candidate));
+        with_patset_scratch(self.matcher.pattern_len(), |patset| {
+            self.matcher.which_overlapping_matches(&input, patset);
+            for i in patset.iter() {
+                matches.push(self.map[i]);
+            }
+        });
     }
 }
 
@@ -1087,15 +1116,7 @@ impl MultiStrategyBuilder {
 
     fn regex_set(self) -> Result<RegexSetStrategy, Error> {
         let matcher = new_regex_set(self.literals)?;
-        let pattern_len = matcher.pattern_len();
-        let create: PatternSetPoolFn =
-            Box::new(move || PatternSet::new(pattern_len));
-        Ok(RegexSetStrategy {
-            matcher,
-            map: self.map,
-            basename: false,
-            patset: Arc::new(Pool::new(create)),
-        })
+        Ok(RegexSetStrategy { matcher, map: self.map, basename: false })
     }
 
     fn is_empty(&self) -> bool {

@@ -634,6 +634,16 @@ impl Interpolator {
         Interpolator { config: config.clone(), buf: RefCell::new(vec![]) }
     }
 
+    /// Returns true if and only if hyperlinks are configured and supported by
+    /// `wtr`. Callers should check this before computing `HyperlinkPath` so
+    /// disabled hyperlinks never call `Path::canonicalize()`.
+    #[inline]
+    pub(crate) fn is_active<W: WriteColor>(&self, wtr: &W) -> bool {
+        !self.config.format().is_empty()
+            && wtr.supports_hyperlinks()
+            && wtr.supports_color()
+    }
+
     /// Start interpolation with the given values by writing a hyperlink
     /// to `wtr`. Subsequent writes to `wtr`, until `Interpolator::end` is
     /// called, are the label for the hyperlink.
@@ -648,10 +658,7 @@ impl Interpolator {
         values: &Values,
         mut wtr: W,
     ) -> io::Result<InterpolatorStatus> {
-        if self.config.format().is_empty()
-            || !wtr.supports_hyperlinks()
-            || !wtr.supports_color()
-        {
+        if !self.is_active(&wtr) {
             return Ok(InterpolatorStatus::inactive());
         }
         let mut buf = self.buf.borrow_mut();
@@ -878,7 +885,7 @@ impl HyperlinkPath {
 
     /// For other platforms (not windows, not unix), return None and log a debug message.
     #[cfg(not(any(windows, unix)))]
-    pub(crate) fn from_path(original_path: &Path) -> Option<HyperlinkPath> {
+    pub(crate) fn from_path(_original_path: &Path) -> Option<HyperlinkPath> {
         log::debug!("hyperlinks are not supported on this platform");
         None
     }
@@ -898,6 +905,7 @@ impl HyperlinkPath {
     ///
     /// Bytes that are not part of valid UTF-8 are always percent-encoded,
     /// since they can't appear in a URI as is.
+    #[cfg(any(windows, unix))]
     fn encode(input: &[u8]) -> HyperlinkPath {
         fn percent_encode(byte: u8, result: &mut Vec<u8>) {
             const HEX: &[u8] = b"0123456789ABCDEF";

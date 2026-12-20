@@ -48,7 +48,10 @@ See the documentation for `WalkBuilder` for many other options.
 
 use std::path::{Path, PathBuf};
 
-pub use crate::incremental::{IncrementalIgnore, IncrementalMatch};
+#[doc(hidden)]
+pub use crate::dir::{
+    resolve_verified_git_dirs, verify_submodule_gitdir_for_index,
+};
 pub use crate::walk::{
     DirEntry, ParallelVisitor, ParallelVisitorBuilder, Walk, WalkBuilder,
     WalkParallel, WalkState,
@@ -57,7 +60,6 @@ pub use crate::walk::{
 mod default_types;
 mod dir;
 pub mod gitignore;
-mod incremental;
 pub mod overrides;
 mod pathutil;
 pub mod types;
@@ -478,6 +480,26 @@ impl<T> Match<T> {
     }
 }
 
+/// Borrows a reusable thread-local `Vec<usize>` scratch buffer for multi-glob
+/// matching without cross-thread `Pool` mutex/CAS contention.
+#[inline]
+pub(crate) fn with_matches_scratch<R>(
+    f: impl FnOnce(&mut Vec<usize>) -> R,
+) -> R {
+    thread_local! {
+        static MATCHES_SCRATCH: std::cell::Cell<Vec<usize>> =
+            const { std::cell::Cell::new(Vec::new()) };
+    }
+    MATCHES_SCRATCH.with(|cell| {
+        let mut buf = cell.take();
+        let out = f(&mut buf);
+        if buf.capacity() <= 4096 {
+            cell.set(buf);
+        }
+        out
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
@@ -518,10 +540,21 @@ mod tests {
             static TRIES: usize = 100;
             static COUNTER: AtomicUsize = AtomicUsize::new(0);
 
-            let tmpdir = env::temp_dir();
+            let tmpdir = env::var_os("TMPDIR")
+                .map(PathBuf::from)
+                .filter(|p| !p.starts_with("/tmp") && p.is_dir())
+                .unwrap_or_else(|| {
+                    if cfg!(unix) && Path::new("/var/tmp").is_dir() {
+                        PathBuf::from("/var/tmp")
+                    } else {
+                        env::temp_dir()
+                    }
+                });
+            let pid = std::process::id();
             for _ in 0..TRIES {
                 let count = COUNTER.fetch_add(1, Ordering::Relaxed);
-                let path = tmpdir.join("rust-ignore").join(count.to_string());
+                let path =
+                    tmpdir.join("rust-ignore").join(format!("{pid}-{count}"));
                 if path.is_dir() {
                     continue;
                 }

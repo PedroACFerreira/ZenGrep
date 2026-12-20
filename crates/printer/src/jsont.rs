@@ -46,7 +46,7 @@ impl<'a> serde::Serialize for Message<'a> {
 }
 
 pub(crate) struct Begin<'a> {
-    pub(crate) path: Option<&'a Path>,
+    pub(crate) path: Option<&'a Data<'a>>,
 }
 
 impl<'a> serde::Serialize for Begin<'a> {
@@ -57,13 +57,13 @@ impl<'a> serde::Serialize for Begin<'a> {
         use serde::ser::SerializeStruct;
 
         let mut state = s.serialize_struct("Begin", 1)?;
-        state.serialize_field("path", &self.path.map(Data::from_path))?;
+        state.serialize_field("path", &self.path)?;
         state.end()
     }
 }
 
 pub(crate) struct End<'a> {
-    pub(crate) path: Option<&'a Path>,
+    pub(crate) path: Option<&'a Data<'a>>,
     pub(crate) binary_offset: Option<u64>,
     pub(crate) stats: crate::stats::Stats,
 }
@@ -76,7 +76,7 @@ impl<'a> serde::Serialize for End<'a> {
         use serde::ser::SerializeStruct;
 
         let mut state = s.serialize_struct("End", 3)?;
-        state.serialize_field("path", &self.path.map(Data::from_path))?;
+        state.serialize_field("path", &self.path)?;
         state.serialize_field("binary_offset", &self.binary_offset)?;
         state.serialize_field("stats", &self.stats)?;
         state.end()
@@ -84,7 +84,7 @@ impl<'a> serde::Serialize for End<'a> {
 }
 
 pub(crate) struct Match<'a> {
-    pub(crate) path: Option<&'a Path>,
+    pub(crate) path: Option<&'a Data<'a>>,
     pub(crate) lines: &'a [u8],
     pub(crate) line_number: Option<u64>,
     pub(crate) absolute_offset: u64,
@@ -99,7 +99,7 @@ impl<'a> serde::Serialize for Match<'a> {
         use serde::ser::SerializeStruct;
 
         let mut state = s.serialize_struct("Match", 5)?;
-        state.serialize_field("path", &self.path.map(Data::from_path))?;
+        state.serialize_field("path", &self.path)?;
         state.serialize_field("lines", &Data::from_bytes(self.lines))?;
         state.serialize_field("line_number", &self.line_number)?;
         state.serialize_field("absolute_offset", &self.absolute_offset)?;
@@ -109,7 +109,7 @@ impl<'a> serde::Serialize for Match<'a> {
 }
 
 pub(crate) struct Context<'a> {
-    pub(crate) path: Option<&'a Path>,
+    pub(crate) path: Option<&'a Data<'a>>,
     pub(crate) lines: &'a [u8],
     pub(crate) line_number: Option<u64>,
     pub(crate) absolute_offset: u64,
@@ -124,7 +124,7 @@ impl<'a> serde::Serialize for Context<'a> {
         use serde::ser::SerializeStruct;
 
         let mut state = s.serialize_struct("Context", 5)?;
-        state.serialize_field("path", &self.path.map(Data::from_path))?;
+        state.serialize_field("path", &self.path)?;
         state.serialize_field("lines", &Data::from_bytes(self.lines))?;
         state.serialize_field("line_number", &self.line_number)?;
         state.serialize_field("absolute_offset", &self.absolute_offset)?;
@@ -166,7 +166,7 @@ impl<'a> serde::Serialize for SubMatch<'a> {
 /// it is natively supported by JSON. When invalid UTF-8 is found, then it is
 /// represented as arbitrary bytes and base64 encoded.
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
-enum Data<'a> {
+pub(crate) enum Data<'a> {
     Text { text: Cow<'a, str> },
     Bytes { bytes: &'a [u8] },
 }
@@ -180,7 +180,7 @@ impl<'a> Data<'a> {
     }
 
     #[cfg(unix)]
-    fn from_path(path: &Path) -> Data<'_> {
+    pub(crate) fn from_path(path: &Path) -> Data<'_> {
         use std::os::unix::ffi::OsStrExt;
 
         match path.to_str() {
@@ -190,7 +190,7 @@ impl<'a> Data<'a> {
     }
 
     #[cfg(not(unix))]
-    fn from_path(path: &Path) -> Data<'_> {
+    pub(crate) fn from_path(path: &Path) -> Data<'_> {
         // Using lossy conversion means some paths won't round trip precisely,
         // but it's not clear what we should actually do. Serde rejects
         // non-UTF-8 paths, and OsStr's are serialized as a sequence of UTF-16
@@ -232,7 +232,7 @@ fn base64_standard(bytes: &[u8]) -> String {
     const ALPHABET: &[u8] =
         b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     let mut it = bytes.chunks_exact(3);
     while let Some(chunk) = it.next() {
         let group24 = (usize::from(chunk[0]) << 16)

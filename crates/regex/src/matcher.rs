@@ -4,12 +4,17 @@ use {
         NoError,
     },
     regex_automata::{
-        Input, PatternID, meta::Regex,
+        Anchored, Input, PatternID, meta::Regex,
         util::captures::Captures as AutomataCaptures,
     },
 };
 
-use crate::{config::Config, error::Error, literal::InnerLiterals};
+use crate::{
+    config::Config,
+    error::Error,
+    literal::InnerLiterals,
+    simd_accel::{Avx512CaseFoldPrefilter, TrigramPlan},
+};
 
 /// A builder for constructing a `Matcher` using regular expressions.
 ///
@@ -23,6 +28,14 @@ use crate::{config::Config, error::Error, literal::InnerLiterals};
 #[derive(Clone, Debug)]
 pub struct RegexMatcherBuilder {
     config: Config,
+}
+
+#[inline]
+fn is_gnu_grep_compat() -> bool {
+    static COMPAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COMPAT.get_or_init(|| {
+        std::env::var_os("ZRG_GNU_GREP_COMPAT").is_some_and(|v| v == "1")
+    })
 }
 
 impl Default for RegexMatcherBuilder {
@@ -46,6 +59,16 @@ impl RegexMatcherBuilder {
         self.build_many(&[pattern])
     }
 
+    /// Parse `pattern` into HIR and extract its [`TrigramPlan`] without
+    /// compiling any NFA or DFA engines.
+    pub fn build_trigram_plan(
+        &self,
+        pattern: &str,
+    ) -> Result<TrigramPlan, Error> {
+        let chir = self.config.build_many(&[pattern])?;
+        Ok(TrigramPlan::from_hir(chir.hir()))
+    }
+
     /// Build a new matcher using the current configuration for the provided
     /// patterns. The resulting matcher behaves as if all of the patterns
     /// given are joined together into a single alternation. That is, it
@@ -55,40 +78,82 @@ impl RegexMatcherBuilder {
         patterns: &[P],
     ) -> Result<RegexMatcher, Error> {
         let mut chir = self.config.build_many(patterns)?;
-        // 'whole_line' is a strict subset of 'word', so when it is enabled,
-        // we don't need to both with any specific to word matching.
+        let trigram_plan = TrigramPlan::from_hir(chir.hir());
+        let gnu_word_utf8_compat = self.config.word
+            && !self.config.whole_line
+            && self.config.unicode
+            && is_gnu_grep_compat();
+        let gnu_word_regexes = if gnu_word_utf8_compat {
+            Some((chir.to_regex()?, chir.to_regex_longest()?))
+        } else {
+            None
+        };
         if chir.config().whole_line {
             chir = chir.into_whole_line();
         } else if chir.config().word {
             chir = chir.into_word();
         }
-        let regex = chir.to_regex()?;
-        log::trace!("final regex: {:?}", chir.hir().to_string());
-
-        let non_matching_bytes = chir.non_matching_bytes();
-        // If we can pick out some literals from the regex, then we might be
-        // able to build a faster regex that quickly identifies candidate
-        // matching lines. The regex engine will do what it can on its own, but
-        // we can specifically do a little more when a line terminator is set.
-        // For example, for a regex like `\w+foo\w+`, we can look for `foo`,
-        // and when a match is found, look for the line containing `foo` and
-        // then run the original regex on only that line. (In this case, the
-        // regex engine is likely to handle this case for us since it's so
-        // simple, but the idea applies.)
-        let fast_line_regex = InnerLiterals::new(&chir, &regex).one_regex()?;
-
-        // We override the line terminator in case the configured HIR doesn't
-        // support it.
-        let mut config = self.config.clone();
+        let mut config = chir.config().clone();
         config.line_terminator = chir.line_terminator();
-        Ok(RegexMatcher { config, regex, fast_line_regex, non_matching_bytes })
+
+        if !gnu_word_utf8_compat
+            && let regex_syntax::hir::HirKind::Literal(ref lit) =
+                *chir.hir().kind()
+            && !lit.0.is_empty()
+            && lit.0.len() <= self.config.size_limit
+            && self.config.ban.is_none_or(|b| !lit.0.contains(&b))
+        {
+            return Ok(RegexMatcher {
+                config,
+                plain_literal: Some(
+                    memchr::memmem::Finder::new(&lit.0).into_owned(),
+                ),
+                regex: None,
+                fast_line_regex: None,
+                case_fold_prefilter: None,
+                trigram_plan,
+                non_matching_bytes: chir.non_matching_bytes(),
+                gnu_word_regexes: None,
+            });
+        }
+
+        Self::finish_automata_matcher(config, chir, trigram_plan, gnu_word_regexes)
+    }
+
+    #[inline(never)]
+    fn finish_automata_matcher(
+        config: Config,
+        chir: crate::config::ConfiguredHIR,
+        trigram_plan: TrigramPlan,
+        gnu_word_regexes: Option<(Regex, Regex)>,
+    ) -> Result<RegexMatcher, Error> {
+        let non_matching_bytes = chir.non_matching_bytes();
+        let case_fold_prefilter = Avx512CaseFoldPrefilter::from_hir(
+            chir.hir(),
+            config.line_terminator.is_some(),
+            config.case_insensitive,
+        );
+        let regex = chir.to_regex_opts(case_fold_prefilter.is_some())?;
+        log::trace!("final regex: {:?}", chir.hir().to_string());
+        let fast_line_regex = if case_fold_prefilter.is_some() {
+            None
+        } else {
+            InnerLiterals::new(&chir, &regex).one_regex()?
+        };
+
+        Ok(RegexMatcher {
+            config,
+            plain_literal: None,
+            regex: Some(regex),
+            fast_line_regex,
+            case_fold_prefilter,
+            trigram_plan,
+            non_matching_bytes,
+            gnu_word_regexes,
+        })
     }
 
     /// Build a new matcher from a plain alternation of literals.
-    ///
-    /// Depending on the configuration set by the builder, this may be able to
-    /// build a matcher substantially faster than by joining the patterns with
-    /// a `|` and calling `build`.
     pub fn build_literals<B: AsRef<str>>(
         &self,
         literals: &[B],
@@ -97,49 +162,24 @@ impl RegexMatcherBuilder {
     }
 
     /// Set the value for the case insensitive (`i`) flag.
-    ///
-    /// When enabled, letters in the pattern will match both upper case and
-    /// lower case variants.
     pub fn case_insensitive(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.config.case_insensitive = yes;
         self
     }
 
     /// Whether to enable "smart case" or not.
-    ///
-    /// When smart case is enabled, the builder will automatically enable
-    /// case insensitive matching based on how the pattern is written. Namely,
-    /// case insensitive mode is enabled when both of the following things
-    /// are true:
-    ///
-    /// 1. The pattern contains at least one literal character. For example,
-    ///    `a\w` contains a literal (`a`) but `\w` does not.
-    /// 2. Of the literals in the pattern, none of them are considered to be
-    ///    uppercase according to Unicode. For example, `foo\pL` has no
-    ///    uppercase literals but `Foo\pL` does.
     pub fn case_smart(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.config.case_smart = yes;
         self
     }
 
     /// Set the value for the multi-line matching (`m`) flag.
-    ///
-    /// When enabled, `^` matches the beginning of lines and `$` matches the
-    /// end of lines.
-    ///
-    /// By default, they match beginning/end of the input.
     pub fn multi_line(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.config.multi_line = yes;
         self
     }
 
-    /// Set the value for the any character (`s`) flag, where in `.` matches
-    /// anything when `s` is set and matches anything except for new line when
-    /// it is not set (the default).
-    ///
-    /// N.B. "matches anything" means "any byte" when Unicode is disabled and
-    /// means "any valid UTF-8 encoding of any Unicode scalar value" when
-    /// Unicode is enabled.
+    /// Set the value for the any character (`s`) flag.
     pub fn dot_matches_new_line(
         &mut self,
         yes: bool,
@@ -149,21 +189,12 @@ impl RegexMatcherBuilder {
     }
 
     /// Set the value for the greedy swap (`U`) flag.
-    ///
-    /// When enabled, a pattern like `a*` is lazy (tries to find shortest
-    /// match) and `a*?` is greedy (tries to find longest match).
-    ///
-    /// By default, `a*` is greedy and `a*?` is lazy.
     pub fn swap_greed(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.config.swap_greed = yes;
         self
     }
 
     /// Set the value for the ignore whitespace (`x`) flag.
-    ///
-    /// When enabled, whitespace such as new lines and spaces will be ignored
-    /// between expressions of the pattern, and `#` can be used to start a
-    /// comment until the next new line.
     pub fn ignore_whitespace(
         &mut self,
         yes: bool,
@@ -173,53 +204,24 @@ impl RegexMatcherBuilder {
     }
 
     /// Set the value for the Unicode (`u`) flag.
-    ///
-    /// Enabled by default. When disabled, character classes such as `\w` only
-    /// match ASCII word characters instead of all Unicode word characters.
     pub fn unicode(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.config.unicode = yes;
         self
     }
 
     /// Whether to support octal syntax or not.
-    ///
-    /// Octal syntax is a little-known way of uttering Unicode codepoints in
-    /// a regular expression. For example, `a`, `\x61`, `\u0061` and
-    /// `\141` are all equivalent regular expressions, where the last example
-    /// shows octal syntax.
-    ///
-    /// While supporting octal syntax isn't in and of itself a problem, it does
-    /// make good error messages harder. That is, in PCRE based regex engines,
-    /// syntax like `\0` invokes a backreference, which is explicitly
-    /// unsupported in Rust's regex engine. However, many users expect it to
-    /// be supported. Therefore, when octal support is disabled, the error
-    /// message will explicitly mention that backreferences aren't supported.
-    ///
-    /// Octal syntax is disabled by default.
     pub fn octal(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.config.octal = yes;
         self
     }
 
     /// Set the approximate size limit of the compiled regular expression.
-    ///
-    /// This roughly corresponds to the number of bytes occupied by a single
-    /// compiled program. If the program exceeds this number, then a
-    /// compilation error is returned.
     pub fn size_limit(&mut self, bytes: usize) -> &mut RegexMatcherBuilder {
         self.config.size_limit = bytes;
         self
     }
 
     /// Set the approximate size of the cache used by the DFA.
-    ///
-    /// This roughly corresponds to the number of bytes that the DFA will
-    /// use while searching.
-    ///
-    /// Note that this is a *per thread* limit. There is no way to set a global
-    /// limit. In particular, if a regex is used from multiple threads
-    /// simultaneously, then each thread may use up to the number of bytes
-    /// specified here.
     pub fn dfa_size_limit(
         &mut self,
         bytes: usize,
@@ -229,55 +231,12 @@ impl RegexMatcherBuilder {
     }
 
     /// Set the nesting limit for this parser.
-    ///
-    /// The nesting limit controls how deep the abstract syntax tree is allowed
-    /// to be. If the AST exceeds the given limit (e.g., with too many nested
-    /// groups), then an error is returned by the parser.
-    ///
-    /// The purpose of this limit is to act as a heuristic to prevent stack
-    /// overflow for consumers that do structural induction on an `Ast` using
-    /// explicit recursion. While this crate never does this (instead using
-    /// constant stack space and moving the call stack to the heap), other
-    /// crates may.
-    ///
-    /// This limit is not checked until the entire Ast is parsed. Therefore,
-    /// if callers want to put a limit on the amount of heap space used, then
-    /// they should impose a limit on the length, in bytes, of the concrete
-    /// pattern string. In particular, this is viable since this parser
-    /// implementation will limit itself to heap space proportional to the
-    /// length of the pattern string.
-    ///
-    /// Note that a nest limit of `0` will return a nest limit error for most
-    /// patterns but not all. For example, a nest limit of `0` permits `a` but
-    /// not `ab`, since `ab` requires a concatenation, which results in a nest
-    /// depth of `1`. In general, a nest limit is not something that manifests
-    /// in an obvious way in the concrete syntax, therefore, it should not be
-    /// used in a granular way.
     pub fn nest_limit(&mut self, limit: u32) -> &mut RegexMatcherBuilder {
         self.config.nest_limit = limit;
         self
     }
 
     /// Set an ASCII line terminator for the matcher.
-    ///
-    /// The purpose of setting a line terminator is to enable a certain class
-    /// of optimizations that can make line oriented searching faster. Namely,
-    /// when a line terminator is enabled, then the builder will guarantee that
-    /// the resulting matcher will never be capable of producing a match that
-    /// contains the line terminator. Because of this guarantee, users of the
-    /// resulting matcher do not need to slowly execute a search line by line
-    /// for line oriented search.
-    ///
-    /// If the aforementioned guarantee about not matching a line terminator
-    /// cannot be made because of how the pattern was written, then the builder
-    /// will return an error when attempting to construct the matcher. For
-    /// example, the pattern `a\sb` will be transformed such that it can never
-    /// match `a\nb` (when `\n` is the line terminator), but the pattern `a\nb`
-    /// will result in an error since the `\n` cannot be easily removed without
-    /// changing the fundamental intent of the pattern.
-    ///
-    /// If the given line terminator isn't an ASCII byte (`<=127`), then the
-    /// builder will return an error when constructing the matcher.
     pub fn line_terminator(
         &mut self,
         line_term: Option<u8>,
@@ -287,16 +246,6 @@ impl RegexMatcherBuilder {
     }
 
     /// Ban a byte from occurring in a regular expression pattern.
-    ///
-    /// If this byte is found in the regex pattern, then an error will be
-    /// returned at construction time.
-    ///
-    /// This is useful when binary detection is enabled. Callers will likely
-    /// want to ban the same byte that is used to detect binary data, i.e.,
-    /// the NUL byte. The reason for this is that when binary detection is
-    /// enabled, it's impossible to match a NUL byte because binary detection
-    /// will either quit when one is found, or will convert NUL bytes to line
-    /// terminators to avoid exorbitant heap usage.
     pub fn ban_byte(&mut self, byte: Option<u8>) -> &mut RegexMatcherBuilder {
         self.config.ban = byte;
         self
@@ -304,57 +253,25 @@ impl RegexMatcherBuilder {
 
     /// Set the line terminator to `\r\n` and enable CRLF matching for `$` in
     /// regex patterns.
-    ///
-    /// This method sets two distinct settings:
-    ///
-    /// 1. It causes the line terminator for the matcher to be `\r\n`. Namely,
-    ///    this prevents the matcher from ever producing a match that contains
-    ///    a `\r` or `\n`.
-    /// 2. It enables CRLF mode for `^` and `$`. This means that line anchors
-    ///    will treat both `\r` and `\n` as line terminators, but will never
-    ///    match between a `\r` and `\n`.
-    ///
-    /// Note that if you do not wish to set the line terminator but would
-    /// still like `$` to match `\r\n` line terminators, then it is valid to
-    /// call `crlf(true)` followed by `line_terminator(None)`. Ordering is
-    /// important, since `crlf` sets the line terminator, but `line_terminator`
-    /// does not touch the `crlf` setting.
     pub fn crlf(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
-        if yes {
-            self.config.line_terminator = Some(LineTerminator::crlf());
-        } else {
-            self.config.line_terminator = None;
-        }
+        self.config.line_terminator = yes.then(LineTerminator::crlf);
         self.config.crlf = yes;
         self
     }
 
     /// Require that all matches occur on word boundaries.
-    ///
-    /// Enabling this option is subtly different than putting `\b` assertions
-    /// on both sides of your pattern. In particular, a `\b` assertion requires
-    /// that one side of it match a word character while the other match a
-    /// non-word character. This option, in contrast, merely requires that
-    /// one side match a non-word character.
-    ///
-    /// For example, `\b-2\b` will not match `foo -2 bar` since `-` is not a
-    /// word character. However, `-2` with this `word` option enabled will
-    /// match the `-2` in `foo -2 bar`.
     pub fn word(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.config.word = yes;
         self
     }
 
-    /// Whether the patterns should be treated as literal strings or not. When
-    /// this is active, all characters, including ones that would normally be
-    /// special regex meta characters, are matched literally.
+    /// Whether the patterns should be treated as literal strings or not.
     pub fn fixed_strings(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.config.fixed_strings = yes;
         self
     }
 
-    /// Whether each pattern should match the entire line or not. This is
-    /// equivalent to surrounding the pattern with `(?m:^)` and `(?m:$)`.
+    /// Whether each pattern should match the entire line or not.
     pub fn whole_line(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.config.whole_line = yes;
         self
@@ -365,21 +282,43 @@ impl RegexMatcherBuilder {
 /// library.
 #[derive(Clone, Debug)]
 pub struct RegexMatcher {
-    /// The configuration specified by the caller.
     config: Config,
-    /// The regular expression compiled from the pattern provided by the
-    /// caller.
-    regex: Regex,
-    /// A regex that never reports false negatives but may report false
-    /// positives that is believed to be capable of being matched more quickly
-    /// than `regex`. Typically, this is a single literal or an alternation
-    /// of literals.
+    plain_literal: Option<memchr::memmem::Finder<'static>>,
+    regex: Option<Regex>,
     fast_line_regex: Option<Regex>,
-    /// A set of bytes that will never appear in a match.
+    case_fold_prefilter: Option<Avx512CaseFoldPrefilter>,
+    trigram_plan: TrigramPlan,
     non_matching_bytes: ByteSet,
+    gnu_word_regexes: Option<(Regex, Regex)>,
+}
+
+#[inline]
+fn is_gnu_word_char(ch: char) -> bool {
+    if ch.is_ascii() {
+        return ch.is_ascii_alphanumeric() || ch == '_';
+    }
+    if ch == '_' {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn iswalnum(wc: u32) -> std::os::raw::c_int;
+        }
+        unsafe { iswalnum(ch as u32) != 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        ch.is_alphanumeric()
+    }
 }
 
 impl RegexMatcher {
+    /// Returns the sound trigram query plan extracted from this regex's HIR.
+    pub fn trigram_plan(&self) -> &TrigramPlan {
+        &self.trigram_plan
+    }
+
     /// Create a new matcher from the given pattern using the default
     /// configuration.
     pub fn new(pattern: &str) -> Result<RegexMatcher, Error> {
@@ -388,24 +327,333 @@ impl RegexMatcher {
 
     /// Create a new matcher from the given pattern using the default
     /// configuration, but matches lines terminated by `\n`.
-    ///
-    /// This is meant to be a convenience constructor for
-    /// using a `RegexMatcherBuilder` and setting its
-    /// [`line_terminator`](RegexMatcherBuilder::method.line_terminator) to
-    /// `\n`. The purpose of using this constructor is to permit special
-    /// optimizations that help speed up line oriented search. These types of
-    /// optimizations are only appropriate when matches span no more than one
-    /// line. For this reason, this constructor will return an error if the
-    /// given pattern contains a literal `\n`. Other uses of `\n` (such as in
-    /// `\s`) are removed transparently.
     pub fn new_line_matcher(pattern: &str) -> Result<RegexMatcher, Error> {
         RegexMatcherBuilder::new().line_terminator(Some(b'\n')).build(pattern)
     }
 }
 
-// This implementation just dispatches on the internal matcher impl except
-// for the line terminator optimization, which is possibly executed via
-// `fast_line_regex`.
+struct GnuWordSegCursor<'h> {
+    haystack: &'h [u8],
+    pos: usize,
+    sub: &'h str,
+    step_past: usize,
+    next_term_pos: Option<usize>,
+    done: bool,
+}
+
+impl<'h> GnuWordSegCursor<'h> {
+    #[inline]
+    fn new(haystack: &'h [u8]) -> Self {
+        let mut c = Self {
+            haystack,
+            pos: 0,
+            sub: "",
+            step_past: 0,
+            next_term_pos: None,
+            done: haystack.is_empty(),
+        };
+        if !c.done {
+            c.set_pos(0);
+        }
+        c
+    }
+
+    #[inline]
+    fn set_pos(&mut self, pos: usize) {
+        self.pos = pos;
+        self.next_term_pos = None;
+        match std::str::from_utf8(&self.haystack[pos..]) {
+            Ok(s) => {
+                self.sub = s;
+                self.step_past = self.haystack.len();
+            }
+            Err(err) => {
+                let vlen = err.valid_up_to();
+                let ilen = err
+                    .error_len()
+                    .unwrap_or(self.haystack.len() - pos - vlen)
+                    .max(1);
+                self.sub =
+                    std::str::from_utf8(&self.haystack[pos..pos + vlen])
+                        .unwrap_or("");
+                self.step_past = pos + vlen + ilen;
+            }
+        }
+    }
+
+    #[inline]
+    fn advance_segment(&mut self) {
+        if self.step_past <= self.pos || self.step_past >= self.haystack.len() {
+            self.done = true;
+        } else {
+            self.set_pos(self.step_past);
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IterStep {
+    Emit,
+    SkipDuplicateEmpty,
+    Stop,
+}
+
+#[inline]
+fn advance_empty_match(
+    haystack: &[u8],
+    m: Match,
+    utf8_step: bool,
+    last_end: &mut usize,
+    last_match: &mut Option<usize>,
+) -> IterStep {
+    if m.is_empty() {
+        let step = if utf8_step {
+            let tail = &haystack[m.end()..haystack.len().min(m.end().saturating_add(4))];
+            match std::str::from_utf8(tail) {
+                Ok(s) => s.chars().next().map_or(1, char::len_utf8),
+                Err(e) if e.valid_up_to() > 0 => {
+                    std::str::from_utf8(&tail[..e.valid_up_to()])
+                        .ok()
+                        .and_then(|s| s.chars().next())
+                        .map_or(1, char::len_utf8)
+                }
+                Err(_) => 1,
+            }
+        } else {
+            1
+        };
+        let Some(next) = m.end().checked_add(step) else {
+            return IterStep::Stop;
+        };
+        *last_end = next;
+        if Some(m.end()) == *last_match {
+            return IterStep::SkipDuplicateEmpty;
+        }
+    } else {
+        *last_end = m.end();
+    }
+    *last_match = Some(m.end());
+    IterStep::Emit
+}
+
+impl RegexMatcher {
+    #[inline]
+    fn verify_gnu_word_span(
+        inner_re: &Regex,
+        haystack: &[u8],
+        abs_s: usize,
+        abs_e: usize,
+    ) -> bool {
+        let inp =
+            Input::new(haystack).span(abs_s..abs_e).anchored(Anchored::Yes);
+        inner_re.find(inp).is_some_and(|m| m.start() == abs_s && m.end() == abs_e)
+    }
+
+    fn find_in_gnu_word_utf8_segment(
+        &self,
+        haystack: &[u8],
+        sub: &str,
+        pos: usize,
+        start_local_at: usize,
+        next_term_pos: &mut Option<usize>,
+    ) -> Option<Match> {
+        let (ref inner_re, ref span_re) = *self.gnu_word_regexes.as_ref()?;
+        let term_byte = self.config.line_terminator.map(|lt| lt.as_byte());
+        let mut local_at = start_local_at;
+        while local_at <= sub.len() {
+            while local_at < sub.len() && !sub.is_char_boundary(local_at) {
+                local_at += 1;
+            }
+            let inp = Input::new(sub).span(local_at..sub.len());
+            let Some(m) = inner_re.find(inp) else {
+                break;
+            };
+            let ms = m.start();
+            let left_ok = !sub[..ms]
+                .chars()
+                .next_back()
+                .is_some_and(is_gnu_word_char);
+            if left_ok {
+                let rec_end = match term_byte {
+                    Some(tb) => match *next_term_pos {
+                        Some(tp) if ms <= tp => tp,
+                        _ => {
+                            let tp = memchr::memchr(tb, &sub.as_bytes()[ms..])
+                                .map_or(sub.len(), |i| ms + i);
+                            *next_term_pos = Some(tp);
+                            tp
+                        }
+                    },
+                    None => sub.len(),
+                };
+                if let Some(max_m) = span_re.find(
+                    Input::new(haystack)
+                        .span((pos + ms)..(pos + rec_end))
+                        .anchored(Anchored::Yes),
+                ) {
+                    let max_me = max_m.end() - pos;
+                    if !sub[max_me..]
+                        .chars()
+                        .next()
+                        .is_some_and(is_gnu_word_char)
+                    {
+                        return Some(Match::new(pos + ms, pos + max_me));
+                    }
+                    for cand_end in (ms..max_me).rev() {
+                        if !sub.is_char_boundary(cand_end)
+                            || sub[cand_end..]
+                                .chars()
+                                .next()
+                                .is_some_and(is_gnu_word_char)
+                        {
+                            continue;
+                        }
+                        if Self::verify_gnu_word_span(
+                            span_re,
+                            haystack,
+                            pos + ms,
+                            pos + cand_end,
+                        ) {
+                            return Some(Match::new(pos + ms, pos + cand_end));
+                        }
+                    }
+                }
+            }
+            let step = sub[ms..].chars().next().map_or(1, char::len_utf8);
+            let Some(next) = ms.checked_add(step) else {
+                break;
+            };
+            local_at = next;
+        }
+        None
+    }
+
+    /// Finds the next GNU `-w` match at or after `at`, scanning the valid UTF-8
+    /// segments of `cursor`'s haystack in order.
+    #[inline]
+    fn find_next_gnu_word(
+        &self,
+        cursor: &mut GnuWordSegCursor<'_>,
+        at: usize,
+    ) -> Option<Match> {
+        while !cursor.done {
+            if cursor.pos + cursor.sub.len() >= at
+                && let Some(m) = self.find_in_gnu_word_utf8_segment(
+                    cursor.haystack,
+                    cursor.sub,
+                    cursor.pos,
+                    at.saturating_sub(cursor.pos),
+                    &mut cursor.next_term_pos,
+                )
+            {
+                return Some(m);
+            }
+            cursor.advance_segment();
+        }
+        None
+    }
+
+    #[inline(always)]
+    fn find_plain_at(
+        finder: &memchr::memmem::Finder<'_>,
+        haystack: &[u8],
+        at: usize,
+    ) -> Option<Match> {
+        let off = finder.find(haystack.get(at..)?)?;
+        Some(Match::new(at + off, at + off + finder.needle().len()))
+    }
+
+    #[inline]
+    fn populate_gnu_captures(
+        &self,
+        haystack: &[u8],
+        m: Match,
+        caps: &mut RegexCaptures,
+    ) -> bool {
+        let (Some((inner_re, _)), Some(gc)) =
+            (self.gnu_word_regexes.as_ref(), caps.gnu_caps.as_mut())
+        else {
+            return false;
+        };
+        let inp = Input::new(haystack)
+            .span(m.start()..m.end())
+            .anchored(Anchored::Yes);
+        inner_re.search_captures(&inp, gc);
+        caps.use_gnu = true;
+        gc.is_match()
+    }
+
+    #[inline]
+    fn try_iter_at<E>(
+        &self,
+        haystack: &[u8],
+        at: usize,
+        mut caps: Option<&mut RegexCaptures>,
+        mut on_match: impl FnMut(Match, Option<&mut RegexCaptures>) -> Result<bool, E>,
+    ) -> Result<Result<(), E>, NoError> {
+        if let Some(ref finder) = self.plain_literal {
+            if let Some(ref mut c) = caps {
+                c.plain_match = None;
+            }
+            if at > haystack.len() {
+                return Ok(Ok(()));
+            }
+            let nlen = finder.needle().len();
+            for off in finder.find_iter(&haystack[at..]) {
+                let m = Match::new(at + off, at + off + nlen);
+                if let Some(ref mut c) = caps {
+                    c.plain_match = Some(m);
+                }
+                match on_match(m, caps.as_deref_mut()) {
+                    Ok(true) => continue,
+                    Ok(false) => return Ok(Ok(())),
+                    Err(err) => return Ok(Err(err)),
+                }
+            }
+            return Ok(Ok(()));
+        }
+        let use_gnu = self.gnu_word_regexes.is_some() && !haystack.is_ascii();
+        let mut cursor =
+            GnuWordSegCursor::new(if use_gnu { haystack } else { &[] });
+        let (mut last_end, mut last_match) = (at, None);
+        while last_end <= haystack.len() {
+            let opt_m = match (use_gnu, caps.as_deref_mut()) {
+                (true, Some(c)) => match self.find_next_gnu_word(&mut cursor, last_end) {
+                    Some(m) if self.populate_gnu_captures(haystack, m, c) => Some(m),
+                    _ => {
+                        c.use_gnu = false;
+                        None
+                    }
+                },
+                (true, None) => self.find_next_gnu_word(&mut cursor, last_end),
+                (false, Some(c)) => {
+                    c.use_gnu = false;
+                    let input = Input::new(haystack).span(last_end..haystack.len());
+                    self.regex.as_ref().unwrap().search_captures(&input, c.captures_mut());
+                    c.get(0)
+                }
+                (false, None) => self
+                    .regex
+                    .as_ref()
+                    .unwrap()
+                    .find(Input::new(haystack).span(last_end..haystack.len()))
+                    .map(|rm| Match::new(rm.start(), rm.end())),
+            };
+            let Some(m) = opt_m else { break };
+            match advance_empty_match(haystack, m, use_gnu, &mut last_end, &mut last_match) {
+                IterStep::Emit => match on_match(m, caps.as_deref_mut()) {
+                    Ok(true) => {}
+                    Ok(false) => return Ok(Ok(())),
+                    Err(err) => return Ok(Err(err)),
+                },
+                IterStep::SkipDuplicateEmpty => continue,
+                IterStep::Stop => break,
+            }
+        }
+        Ok(Ok(()))
+    }
+}
+
 impl Matcher for RegexMatcher {
     type Captures = RegexCaptures;
     type Error = NoError;
@@ -416,42 +664,87 @@ impl Matcher for RegexMatcher {
         haystack: &[u8],
         at: usize,
     ) -> Result<Option<Match>, NoError> {
+        if let Some(ref finder) = self.plain_literal {
+            return Ok(Self::find_plain_at(finder, haystack, at));
+        }
+        if self.gnu_word_regexes.is_some() && !haystack.is_ascii() {
+            let mut cursor = GnuWordSegCursor::new(haystack);
+            return Ok(self.find_next_gnu_word(&mut cursor, at));
+        }
+        let re = self.regex.as_ref().unwrap();
         let input = Input::new(haystack).span(at..haystack.len());
-        Ok(self.regex.find(input).map(|m| Match::new(m.start(), m.end())))
+        Ok(re.find(input).map(|m| Match::new(m.start(), m.end())))
     }
 
     #[inline]
     fn new_captures(&self) -> Result<RegexCaptures, NoError> {
-        Ok(RegexCaptures::new(self.regex.create_captures()))
+        if self.plain_literal.is_some() {
+            return Ok(RegexCaptures::new_plain());
+        }
+        let re = self.regex.as_ref().unwrap();
+        Ok(RegexCaptures::new(
+            re.create_captures(),
+            self.gnu_word_regexes.as_ref().map(|(r, _)| r.create_captures()),
+        ))
     }
 
     #[inline]
     fn capture_count(&self) -> usize {
-        self.regex.captures_len()
+        if self.plain_literal.is_some() {
+            return 1;
+        }
+        self.regex.as_ref().unwrap().captures_len()
     }
 
     #[inline]
     fn capture_index(&self, name: &str) -> Option<usize> {
-        self.regex.group_info().to_index(PatternID::ZERO, name)
+        if self.plain_literal.is_some() {
+            return None;
+        }
+        self.regex
+            .as_ref()
+            .unwrap()
+            .group_info()
+            .to_index(PatternID::ZERO, name)
     }
 
     #[inline]
     fn try_find_iter<F, E>(
         &self,
         haystack: &[u8],
+        matched: F,
+    ) -> Result<Result<(), E>, NoError>
+    where
+        F: FnMut(Match) -> Result<bool, E>,
+    {
+        self.try_find_iter_at(haystack, 0, matched)
+    }
+
+    #[inline]
+    fn try_find_iter_at<F, E>(
+        &self,
+        haystack: &[u8],
+        at: usize,
         mut matched: F,
     ) -> Result<Result<(), E>, NoError>
     where
         F: FnMut(Match) -> Result<bool, E>,
     {
-        for m in self.regex.find_iter(haystack) {
-            match matched(Match::new(m.start(), m.end())) {
-                Ok(true) => continue,
-                Ok(false) => return Ok(Ok(())),
-                Err(err) => return Ok(Err(err)),
-            }
-        }
-        Ok(Ok(()))
+        self.try_iter_at(haystack, at, None, |m, _| matched(m))
+    }
+
+    #[inline]
+    fn try_captures_iter_at<F, E>(
+        &self,
+        haystack: &[u8],
+        at: usize,
+        caps: &mut RegexCaptures,
+        mut matched: F,
+    ) -> Result<Result<(), E>, NoError>
+    where
+        F: FnMut(&RegexCaptures) -> Result<bool, E>,
+    {
+        self.try_iter_at(haystack, at, Some(caps), |_, c| matched(c.unwrap()))
     }
 
     #[inline]
@@ -461,9 +754,24 @@ impl Matcher for RegexMatcher {
         at: usize,
         caps: &mut RegexCaptures,
     ) -> Result<bool, NoError> {
+        if let Some(ref finder) = self.plain_literal {
+            caps.plain_match = Self::find_plain_at(finder, haystack, at);
+            return Ok(caps.plain_match.is_some());
+        }
+        if self.gnu_word_regexes.is_some() && !haystack.is_ascii() {
+            let mut cursor = GnuWordSegCursor::new(haystack);
+            let Some(m) = self.find_next_gnu_word(&mut cursor, at) else {
+                caps.use_gnu = false;
+                return Ok(false);
+            };
+            if caps.gnu_caps.is_some() {
+                return Ok(self.populate_gnu_captures(haystack, m, caps));
+            }
+        }
+        caps.use_gnu = false;
         let input = Input::new(haystack).span(at..haystack.len());
         let caps = caps.captures_mut();
-        self.regex.search_captures(&input, caps);
+        self.regex.as_ref().unwrap().search_captures(&input, caps);
         Ok(caps.is_match())
     }
 
@@ -473,8 +781,20 @@ impl Matcher for RegexMatcher {
         haystack: &[u8],
         at: usize,
     ) -> Result<Option<usize>, NoError> {
+        if let Some(ref finder) = self.plain_literal {
+            return Ok(Self::find_plain_at(finder, haystack, at).map(|m| m.end()));
+        }
+        if self.gnu_word_regexes.is_some() && !haystack.is_ascii() {
+            let mut cursor = GnuWordSegCursor::new(haystack);
+            return Ok(self.find_next_gnu_word(&mut cursor, at).map(|m| m.end()));
+        }
         let input = Input::new(haystack).span(at..haystack.len());
-        Ok(self.regex.search_half(&input).map(|hm| hm.offset()))
+        Ok(self
+            .regex
+            .as_ref()
+            .unwrap()
+            .search_half(&input)
+            .map(|hm| hm.offset()))
     }
 
     #[inline]
@@ -492,13 +812,21 @@ impl Matcher for RegexMatcher {
         &self,
         haystack: &[u8],
     ) -> Result<Option<LineMatchKind>, NoError> {
+        if let Some(ref finder) = self.plain_literal {
+            let nlen = finder.needle().len();
+            return Ok(finder
+                .find(haystack)
+                .map(|off| LineMatchKind::Confirmed(off + nlen)));
+        }
+        if let Some(ref pre) = self.case_fold_prefilter {
+            return Ok(pre
+                .find_candidate(haystack)
+                .map(LineMatchKind::Candidate));
+        }
         Ok(match self.fast_line_regex {
-            Some(ref regex) => {
-                let input = Input::new(haystack);
-                regex
-                    .search_half(&input)
-                    .map(|hm| LineMatchKind::Candidate(hm.offset()))
-            }
+            Some(ref regex) => regex
+                .search_half(&Input::new(haystack))
+                .map(|hm| LineMatchKind::Candidate(hm.offset())),
             None => {
                 self.shortest_match(haystack)?.map(LineMatchKind::Confirmed)
             }
@@ -507,46 +835,64 @@ impl Matcher for RegexMatcher {
 }
 
 /// Represents the match offsets of each capturing group in a match.
-///
-/// The first, or `0`th capture group, always corresponds to the entire match
-/// and is guaranteed to be present when a match occurs. The next capture
-/// group, at index `1`, corresponds to the first capturing group in the regex,
-/// ordered by the position at which the left opening parenthesis occurs.
-///
-/// Note that not all capturing groups are guaranteed to be present in a match.
-/// For example, in the regex, `(?P<foo>\w)|(?P<bar>\W)`, only one of `foo`
-/// or `bar` will ever be set in any given match.
-///
-/// In order to access a capture group by name, you'll need to first find the
-/// index of the group using the corresponding matcher's `capture_index`
-/// method, and then use that index with `RegexCaptures::get`.
 #[derive(Clone, Debug)]
 pub struct RegexCaptures {
-    /// Where the captures are stored.
-    caps: AutomataCaptures,
+    caps: Option<AutomataCaptures>,
+    plain_match: Option<Match>,
+    gnu_caps: Option<AutomataCaptures>,
+    use_gnu: bool,
 }
 
 impl Captures for RegexCaptures {
     #[inline]
     fn len(&self) -> usize {
-        self.caps.group_info().all_group_len()
+        match self.caps {
+            Some(ref c) => c.group_info().all_group_len(),
+            None => 1,
+        }
     }
 
     #[inline]
     fn get(&self, i: usize) -> Option<Match> {
-        self.caps.get_group(i).map(|sp| Match::new(sp.start, sp.end))
+        let Some(ref base_caps) = self.caps else {
+            return if i == 0 { self.plain_match } else { None };
+        };
+        let active = if self.use_gnu {
+            self.gnu_caps.as_ref().unwrap_or(base_caps)
+        } else {
+            base_caps
+        };
+        active.get_group(i).map(|sp| Match::new(sp.start, sp.end))
     }
 }
 
 impl RegexCaptures {
     #[inline]
-    pub(crate) fn new(caps: AutomataCaptures) -> RegexCaptures {
-        RegexCaptures { caps }
+    pub(crate) fn new_plain() -> RegexCaptures {
+        RegexCaptures {
+            caps: None,
+            plain_match: None,
+            gnu_caps: None,
+            use_gnu: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn new(
+        caps: AutomataCaptures,
+        gnu_caps: Option<AutomataCaptures>,
+    ) -> RegexCaptures {
+        RegexCaptures {
+            caps: Some(caps),
+            plain_match: None,
+            gnu_caps,
+            use_gnu: false,
+        }
     }
 
     #[inline]
     pub(crate) fn captures_mut(&mut self) -> &mut AutomataCaptures {
-        &mut self.caps
+        self.caps.as_mut().unwrap()
     }
 }
 
@@ -554,8 +900,6 @@ impl RegexCaptures {
 mod tests {
     use super::*;
 
-    // Test that enabling word matches does the right thing and demonstrate
-    // the difference between it and surrounding the regex in `\b`.
     #[test]
     fn word() {
         let matcher =
@@ -567,15 +911,11 @@ mod tests {
         assert!(!matcher.is_match(b"abc -2 foo").unwrap());
     }
 
-    // Test that enabling a line terminator prevents it from matching through
-    // said line terminator.
     #[test]
     fn line_terminator() {
-        // This works, because there's no line terminator specified.
         let matcher = RegexMatcherBuilder::new().build(r"abc\sxyz").unwrap();
         assert!(matcher.is_match(b"abc\nxyz").unwrap());
 
-        // This doesn't.
         let matcher = RegexMatcherBuilder::new()
             .line_terminator(Some(b'\n'))
             .build(r"abc\sxyz")
@@ -583,8 +923,6 @@ mod tests {
         assert!(!matcher.is_match(b"abc\nxyz").unwrap());
     }
 
-    // Ensure that the builder returns an error if a line terminator is set
-    // and the regex could not be modified to remove a line terminator.
     #[test]
     fn line_terminator_error() {
         assert!(
@@ -592,27 +930,18 @@ mod tests {
                 .line_terminator(Some(b'\n'))
                 .build(r"a\nz")
                 .is_err()
-        )
+        );
     }
 
-    // Test that enabling CRLF permits `$` to match at the end of a line.
     #[test]
     fn line_terminator_crlf() {
-        // Test normal use of `$` with a `\n` line terminator.
         let matcher = RegexMatcherBuilder::new()
             .multi_line(true)
             .build(r"abc$")
             .unwrap();
         assert!(matcher.is_match(b"abc\n").unwrap());
-
-        // Test that `$` doesn't match at `\r\n` boundary normally.
-        let matcher = RegexMatcherBuilder::new()
-            .multi_line(true)
-            .build(r"abc$")
-            .unwrap();
         assert!(!matcher.is_match(b"abc\r\n").unwrap());
 
-        // Now check the CRLF handling.
         let matcher = RegexMatcherBuilder::new()
             .multi_line(true)
             .crlf(true)
@@ -621,8 +950,6 @@ mod tests {
         assert!(matcher.is_match(b"abc\r\n").unwrap());
     }
 
-    // Test that a NUL line terminator is honored by line anchors. This is
-    // what `--null-data` needs so the searcher can keep the fast path.
     #[test]
     fn line_terminator_nul() {
         let matcher = RegexMatcherBuilder::new()
@@ -643,7 +970,6 @@ mod tests {
         assert!(!matcher.is_match(b"foobar\x00").unwrap());
     }
 
-    // Test that smart case works.
     #[test]
     fn case_smart() {
         let matcher =
@@ -652,41 +978,64 @@ mod tests {
 
         let matcher =
             RegexMatcherBuilder::new().case_smart(true).build(r"aBc").unwrap();
+        assert!(matcher.plain_literal.is_some());
+        assert!(matcher.is_match(b"aBc").unwrap());
         assert!(!matcher.is_match(b"ABC").unwrap());
+
+        // `ignore_whitespace(true)` must strip spaces even when no meta characters appear,
+        // while `fixed_strings(true)` must keep spaces literal even with `case_insensitive(true)`.
+        let ws_re = RegexMatcherBuilder::new()
+            .ignore_whitespace(true)
+            .build("foo bar")
+            .unwrap();
+        assert!(ws_re.is_match(b"foobar").unwrap());
+        assert!(!ws_re.is_match(b"foo bar").unwrap());
+
+        let ws_fixed = RegexMatcherBuilder::new()
+            .fixed_strings(true)
+            .case_insensitive(true)
+            .ignore_whitespace(true)
+            .build("foo bar")
+            .unwrap();
+        assert!(ws_fixed.is_match(b"FOO BAR").unwrap());
+        assert!(!ws_fixed.is_match(b"FOOBAR").unwrap());
+
+        // `ban_byte` must reject banned bytes across multi-literal alternations too.
+        let banned = RegexMatcherBuilder::new()
+            .ban_byte(Some(b'\x00'))
+            .build_many(&["clean", "bad\x00lit"]);
+        assert!(matches!(banned.unwrap_err().kind(), crate::ErrorKind::Banned(0)));
+
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        for pat in [r"(fatal|panic|oom|timeout)\s+[0-9]+", r"error.*connection"] {
+            let m_suf = RegexMatcherBuilder::new()
+                .case_insensitive(true)
+                .line_terminator(Some(b'\n'))
+                .build(pat)
+                .unwrap();
+            if crate::simd_accel::detect_simd_tier() != crate::simd_accel::SimdTier::Scalar {
+                assert!(m_suf.case_fold_prefilter.is_some() && m_suf.fast_line_regex.is_none(), "pat={pat}");
+            }
+            for line in [&b"ok line\n"[..], b"FATAL   503 reset\n", b"Panic 42\n", b"fatal no_digits\n", b"ERROR: lost Connection\n"] {
+                if m_suf.is_match(line).unwrap() {
+                    assert!(m_suf.find_candidate_line(line).unwrap().is_some(), "missed candidate on {line:?}");
+                }
+            }
+        }
     }
 
-    // Test that finding candidate lines works as expected.
-    // FIXME: Re-enable this test once inner literal extraction works.
     #[test]
     #[ignore]
     fn candidate_lines() {
-        fn is_confirmed(m: LineMatchKind) -> bool {
-            match m {
-                LineMatchKind::Confirmed(_) => true,
-                _ => false,
-            }
-        }
-        fn is_candidate(m: LineMatchKind) -> bool {
-            match m {
-                LineMatchKind::Candidate(_) => true,
-                _ => false,
-            }
-        }
-
-        // With no line terminator set, we can't employ any optimizations,
-        // so we get a confirmed match.
         let matcher = RegexMatcherBuilder::new().build(r"\wfoo\s").unwrap();
         let m = matcher.find_candidate_line(b"afoo ").unwrap().unwrap();
-        assert!(is_confirmed(m));
+        assert!(matches!(m, LineMatchKind::Confirmed(_)));
 
-        // With a line terminator and a regex specially crafted to have an
-        // easy-to-detect inner literal, we can apply an optimization that
-        // quickly finds candidate matches.
         let matcher = RegexMatcherBuilder::new()
             .line_terminator(Some(b'\n'))
             .build(r"\wfoo\s")
             .unwrap();
         let m = matcher.find_candidate_line(b"afoo ").unwrap().unwrap();
-        assert!(is_candidate(m));
+        assert!(matches!(m, LineMatchKind::Candidate(_)));
     }
 }

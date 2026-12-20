@@ -13,7 +13,7 @@ readme = "README.md"
 keywords = ["regex", "glob", "multiple", "set", "pattern"]
 license = "Unlicense OR MIT"
 edition.workspace = true
-rust-version = "1.88"
+rust-version.workspace = true
 
 [lib]
 name = "globset"

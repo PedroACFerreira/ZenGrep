@@ -12,7 +12,7 @@ readme = "README.md"
 keywords = ["glob", "ignore", "gitignore", "pattern", "file"]
 license = "Unlicense OR MIT"
 edition.workspace = true
-rust-version = "1.88"
+rust-version.workspace = true
 
 [lib]
 name = "ignore"
@@ -26,10 +26,8 @@ memchr = "2.6.3"
 same-file = "1.0.6"
 walkdir = "2.4.0"
 
-[dependencies.regex-automata]
-version = "0.4.18"
-default-features = false
-features = ["std", "perf", "syntax", "meta", "nfa", "hybrid", "dfa-onepass"]
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies.winapi-util]
 version = "0.1.2"
