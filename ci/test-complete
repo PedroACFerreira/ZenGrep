@@ -18,11 +18,11 @@ get_comp_args() {
 
 main() {
     local diff
-    local  rg=${ZSH_ARGZERO:a:h}/../${TARGET_DIR:-target}/release/rg
+    local  rg=${ZSH_ARGZERO:a:h}/../${TARGET_DIR:-target}/release/zrg
     local _rg=${ZSH_ARGZERO:a:h}/../crates/core/flags/complete/rg.zsh
     local -a help_args comp_args
 
-    [[ -e $rg ]] || rg=${rg/%\/release\/rg/\/debug\/rg}
+    [[ -e $rg ]] || rg=${rg/%\/release\/zrg/\/debug\/zrg}
 
      rg=${rg:a}
     _rg=${_rg:a}

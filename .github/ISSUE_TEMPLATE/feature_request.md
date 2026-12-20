@@ -1,20 +1,13 @@
 ---
 name: Feature request
-about: Suggest a new feature for ripgrep
+about: Suggest an enhancement or optimization for ZenGrep (zrg)
 title: ''
 labels: ''
 assignees: ''
 ---
 
+### Problem or Bottleneck
+Describe the search workload, corpus shape, or agent integration problem you want to solve.
 
-#### Describe your feature request
-
-Please describe the behavior you want and the motivation. Please also provide
-examples of how ripgrep would be used if your feature request were added.
-
-If you're not sure what to write here, then try imagining what the ideal
-documentation of your new feature would look like in ripgrep's man page. Then
-try to write it.
-
-If you're requesting the addition or change of default file types, please open
-a PR. We can discuss it there if necessary.
+### Proposed Behavior
+Show how `zrg` or `zrg-grep-shim` would work, keeping 100% `ripgrep 16.0.0` drop-in compatibility.

@@ -1908,3 +1908,34 @@ rgtest!(r3593, |dir: Dir, mut cmd: TestCommand| {
             .stdout()
     );
 });
+
+rgtest!(r_zrg_invert_multiline_and_fifo, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("b.log", "a\nfoo\nb\nfoo\nc\n");
+    eqnice!("1:a\n", cmd.args(&["-n", "-v", "-m", "1", "-B", "1", "foo", "b.log"]).stdout());
+
+    dir.create("ml.log", "foo\nbar\nfoo\nbar\na\nfoo\nbar\nb\nc\n");
+    let mut cmd2 = dir.command();
+    eqnice!(
+        "4-bar\n5:a\n6-foo\n",
+        cmd2.args(&["-U", "-n", "-v", "-m", "1", "-B", "1", "-A", "1", "foo\nbar", "ml.log"]).stdout()
+    );
+
+    #[cfg(unix)]
+    {
+        let fifo = dir.path().join("stream.fifo");
+        assert!(std::process::Command::new("mkfifo").arg(&fifo).status().is_ok_and(|s| s.success()));
+        let fifo_w = fifo.clone();
+        let writer = std::thread::spawn(move || std::fs::write(fifo_w, "alpha\nneedle_one\nomega\n").unwrap());
+        let mut cmd3 = dir.command();
+        eqnice!("2:needle_one\n", cmd3.args(&["-n", "needle", "stream.fifo"]).stdout());
+        writer.join().unwrap();
+
+        let sym = dir.path().join("link.fifo");
+        std::os::unix::fs::symlink(&fifo, &sym).unwrap();
+        let fifo_w2 = fifo.clone();
+        let writer2 = std::thread::spawn(move || std::fs::write(fifo_w2, "first\nneedle_two\n").unwrap());
+        let mut cmd4 = dir.command();
+        eqnice!("2:needle_two\n", cmd4.args(&["-n", "needle", "link.fifo"]).stdout());
+        writer2.join().unwrap();
+    }
+});

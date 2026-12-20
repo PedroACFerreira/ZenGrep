@@ -1,392 +1,253 @@
 name: release
-
-# Only do the release on x.y.z tags.
 on:
+  workflow_dispatch:
   push:
     tags:
-    - "[0-9]+.[0-9]+.[0-9]+"
-  workflow_dispatch:
-    inputs:
-      version:
-        description: 'Release version'
-        required: true
-        type: string
+      - "v[0-9]*.[0-9]*.[0-9]*"
 
-# We need this to be able to create releases.
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+  ZRG_TELEMETRY: "0"
+  PCRE2_SYS_STATIC: "1"
+
 permissions:
-  contents: write
-  id-token: write # for build provenance signing
-  attestations: write # to record the attestation
+  contents: read
 
 jobs:
-  # The create-release job runs purely to initialize the GitHub release itself,
-  # and names the release after the `x.y.z` tag that was pushed. It's separate
-  # from building the release so that we only create the release once.
-  create-release:
-    name: create-release
-    runs-on: ubuntu-latest
+  release-gate:
+    name: release-readiness-gate
+    runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v7
-      - name: Get the release version from the tag
-        if: env.VERSION == ''
-        run: echo "VERSION=${{ inputs.version || github.ref_name }}" >> $GITHUB_ENV
-      - name: Show the version
-        run: |
-          echo "version is: $VERSION"
-      - name: Check that tag version and Cargo.toml version are the same
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Verify repository slug, docs sync, & test suite
         shell: bash
-        if: inputs.version == ''
         run: |
-          if ! grep -q "version = \"$VERSION\"" Cargo.toml; then
-            echo "version does not match Cargo.toml" >&2
+          ./scripts/set-repo-url.sh --check
+          if grep -Eq 'github\.com/your-org/[Zz]en[Gg]rep' Cargo.toml; then
+            echo "error: placeholder repository slug is still set in Cargo.toml; run ./scripts/set-repo-url.sh <owner>/<repo> before tagging a release" >&2
             exit 1
           fi
-      - name: Create GitHub release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        if: inputs.version == ''
-        run: gh release create $VERSION --draft --verify-tag --title $VERSION
-      - name: Create GitHub release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        if: inputs.version != ''
-        run: gh release create $VERSION --draft --title $VERSION
-    outputs:
-      version: ${{ env.VERSION }}
+          python3 -B site/build_singlefile.py --check
+          python3 -B bench/reproduce.py --audit
+          cargo test --locked --workspace --features pcre2
 
-  build-release:
-    name: build-release
-    needs: ['create-release']
+  build-archive:
+    name: release-${{ matrix.target }}
+    needs: release-gate
     runs-on: ${{ matrix.os }}
-    env:
-      # For some builds, we use cross to test on 32-bit and big-endian
-      # systems.
-      CARGO: cargo
-      # When CARGO is set to CROSS, this is set to `--target matrix.target`.
-      TARGET_FLAGS:
-      # When CARGO is set to CROSS, TARGET_DIR includes matrix.target.
-      TARGET_DIR: ./target
-      # Bump this as appropriate. We pin to a version to make sure CI
-      # continues to work as cross releases in the past have broken things
-      # in subtle ways.
-      CROSS_VERSION: 0.2.5
-      # Emit backtraces on panics.
-      RUST_BACKTRACE: 1
-      # Build static releases with PCRE2.
-      PCRE2_SYS_STATIC: 1
     strategy:
       fail-fast: false
       matrix:
         include:
-        - build: linux
-          os: ubuntu-latest
-          rust: nightly
-          target: x86_64-unknown-linux-musl
-        - build: linux
-          os: ubuntu-latest
-          rust: nightly
-          target: x86_64-unknown-linux-gnu
-        - build: stable-x86
-          os: ubuntu-latest
-          rust: stable
-          target: i686-unknown-linux-gnu
-          qemu: i386
-        - build: stable-aarch64
-          os: ubuntu-latest
-          rust: stable
-          target: aarch64-unknown-linux-gnu
-          qemu: qemu-aarch64
-        - build: stable-aarch64-musl
-          os: ubuntu-latest
-          rust: stable
-          target: aarch64-unknown-linux-musl
-          qemu: qemu-aarch64
-        - build: stable-arm-gnueabihf
-          os: ubuntu-latest
-          rust: stable
-          target: armv7-unknown-linux-gnueabihf
-          qemu: qemu-arm
-        - build: stable-arm-musleabihf
-          os: ubuntu-latest
-          rust: stable
-          target: armv7-unknown-linux-musleabihf
-          qemu: qemu-arm
-        - build: stable-arm-musleabi
-          os: ubuntu-latest
-          rust: stable
-          target: armv7-unknown-linux-musleabi
-          qemu: qemu-arm
-        - build: stable-s390x
-          os: ubuntu-latest
-          rust: stable
-          target: s390x-unknown-linux-gnu
-          qemu: qemu-s390x
-        - build: macos
-          os: macos-latest
-          rust: nightly
-          target: x86_64-apple-darwin
-        - build: macos
-          os: macos-latest
-          rust: nightly
-          target: aarch64-apple-darwin
-        - build: win-msvc
-          os: windows-latest
-          rust: nightly
-          target: x86_64-pc-windows-msvc
-        - build: win-gnu
-          os: windows-latest
-          rust: nightly-x86_64-gnu
-          target: x86_64-pc-windows-gnu
-        - build: winaarch64-msvc
-          os: windows-11-arm
-          rust: nightly
-          target: aarch64-pc-windows-msvc
-        - build: win32-msvc
-          os: windows-latest
-          rust: nightly
-          target: i686-pc-windows-msvc
-        - build: stable-riscv64
-          os: ubuntu-latest
-          rust: stable
-          target: riscv64gc-unknown-linux-gnu
-          qemu: qemu-riscv64
-
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            musl: true
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            musl: false
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            musl: false
+          - os: macos-15
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            musl: false
+          - os: macos-15
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            musl: false
+          - os: windows-2022
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            musl: false
+          - os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            archive: zip
+            musl: false
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install musl toolchain (Linux static targets)
+        if: matrix.musl
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - name: Build release-lto binaries
+        shell: bash
+        run: |
+          if [ "${{ matrix.musl }}" = "true" ]; then
+            export CC_x86_64_unknown_linux_musl=/usr/bin/musl-gcc
+            export CC_aarch64_unknown_linux_musl=/usr/bin/musl-gcc
+          fi
+          cargo build --locked --profile release-lto --target ${{ matrix.target }} --features pcre2
+          cargo build --locked --profile release-lto -p zrg-grep-shim --target ${{ matrix.target }}
+      - name: Verify linkage, ad-hoc signature, & package release archive
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            VERSION="16.0.0-dryrun"
+          fi
+          STAGE="zengrep-${VERSION}-${{ matrix.target }}"
+          mkdir -p "$STAGE/doc" "$STAGE/complete"
+          cp README.md COPYING LICENSE-MIT UNLICENSE CHANGELOG.md "$STAGE/"
+          cp GUIDE.md FAQ.md "$STAGE/doc/"
+          cp scripts/install.sh "$STAGE/install.sh"
+          EXT=""
+          [ "${{ runner.os }}" = "Windows" ] && EXT=".exe"
+          cp "target/${{ matrix.target }}/release-lto/zrg${EXT}" "$STAGE/"
+          cp "target/${{ matrix.target }}/release-lto/zrg-grep-shim${EXT}" "$STAGE/"
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            codesign --force --sign - "$STAGE/zrg" "$STAGE/zrg-grep-shim"
+            codesign --verify --verbose "$STAGE/zrg" "$STAGE/zrg-grep-shim"
+            for bin in "$STAGE/zrg" "$STAGE/zrg-grep-shim"; do
+              if otool -L "$bin" | grep -qi pcre2; then
+                echo "error: macOS $bin dynamically linked libpcre2 instead of static PCRE2" >&2
+                exit 1
+              fi
+            done
+          elif [ "${{ runner.os }}" = "Linux" ]; then
+            for bin in "$STAGE/zrg" "$STAGE/zrg-grep-shim"; do
+              if [ "${{ matrix.musl }}" = "true" ]; then
+                if ldd "$bin" 2>&1 | grep -Eq '=> /'; then
+                  echo "error: musl $bin is not statically linked" >&2
+                  ldd "$bin" >&2 || true
+                  exit 1
+                fi
+              elif ldd "$bin" | grep -qi pcre2; then
+                echo "error: Linux $bin dynamically linked libpcre2 instead of static PCRE2" >&2
+                exit 1
+              fi
+            done
+          fi
+          "$STAGE/zrg${EXT}" --version
+          "$STAGE/zrg${EXT}" --generate man > "$STAGE/doc/zrg.1"
+          for pair in complete-bash:zrg.bash complete-fish:zrg.fish complete-zsh:_zrg complete-nushell:zrg.nu complete-powershell:_zrg.ps1; do
+            "$STAGE/zrg${EXT}" --generate "${pair%%:*}" > "$STAGE/complete/${pair#*:}"
+          done
+          if [ -n "$EXT" ]; then
+            if command -v 7z >/dev/null 2>&1; then
+              7z a "${STAGE}.zip" "$STAGE"
+            else
+              powershell.exe -NoProfile -Command "Compress-Archive -Path '${STAGE}' -DestinationPath '${STAGE}.zip' -Force"
+            fi
+            (sha256sum "${STAGE}.zip" 2>/dev/null || shasum -a 256 "${STAGE}.zip") | tr -d '\r' | sed 's/ \*/  /' > "${STAGE}.zip.sha256"
+          else
+            tar czf "${STAGE}.tar.gz" "$STAGE"
+            (sha256sum "${STAGE}.tar.gz" 2>/dev/null || shasum -a 256 "${STAGE}.tar.gz") | tr -d '\r' | sed 's/ \*/  /' > "${STAGE}.tar.gz.sha256"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: |
+            zengrep-*.${{ matrix.archive }}
+            zengrep-*.${{ matrix.archive }}.sha256
+          if-no-files-found: error
 
-    - name: Install packages (Ubuntu)
-      if: matrix.os == 'ubuntu-latest'
-      shell: bash
-      run: |
-        ci/ubuntu-install-packages
-
-    - name: Install Rust
-      uses: dtolnay/rust-toolchain@master
-      with:
-        toolchain: ${{ matrix.rust }}
-        target: ${{ matrix.target }}
-
-    - name: Use Cross
-      if: matrix.os == 'ubuntu-latest' && matrix.target != ''
-      shell: bash
-      run: |
-        # In the past, new releases of 'cross' have broken CI. So for now, we
-        # pin it. We also use their pre-compiled binary releases because cross
-        # has over 100 dependencies and takes a bit to compile.
-        dir="$RUNNER_TEMP/cross-download"
-        mkdir "$dir"
-        echo "$dir" >> $GITHUB_PATH
-        cd "$dir"
-        curl -LO "https://github.com/cross-rs/cross/releases/download/v$CROSS_VERSION/cross-x86_64-unknown-linux-musl.tar.gz"
-        tar xf cross-x86_64-unknown-linux-musl.tar.gz
-        echo "CARGO=cross" >> $GITHUB_ENV
-
-    - name: Set target variables
-      shell: bash
-      run: |
-        echo "TARGET_FLAGS=--target ${{ matrix.target }}" >> $GITHUB_ENV
-        echo "TARGET_DIR=./target/${{ matrix.target }}" >> $GITHUB_ENV
-
-    - name: Show command used for Cargo
-      shell: bash
-      run: |
-        echo "cargo command is: ${{ env.CARGO }}"
-        echo "target flag is: ${{ env.TARGET_FLAGS }}"
-        echo "target dir is: ${{ env.TARGET_DIR }}"
-
-    - name: Build release binary
-      shell: bash
-      run: |
-        ${{ env.CARGO }} build --verbose --profile release-lto --features pcre2 ${{ env.TARGET_FLAGS }}
-        if [[ "${{ matrix.os }}" == windows-* ]]; then
-          bin="target/${{ matrix.target }}/release-lto/rg.exe"
-        else
-          bin="target/${{ matrix.target }}/release-lto/rg"
-        fi
-        echo "BIN=$bin" >> $GITHUB_ENV
-
-    - name: Determine archive name
-      shell: bash
-      run: |
-        version="${{ needs.create-release.outputs.version }}"
-        echo "ARCHIVE=ripgrep-$version-${{ matrix.target }}" >> $GITHUB_ENV
-
-    - name: Creating directory for archive
-      shell: bash
-      run: |
-        mkdir -p "$ARCHIVE"/{complete,doc}
-        cp "$BIN" "$ARCHIVE"/
-        cp {README.md,COPYING,UNLICENSE,LICENSE-MIT} "$ARCHIVE"/
-        cp {CHANGELOG.md,FAQ.md,GUIDE.md} "$ARCHIVE"/doc/
-
-    - name: Generate man page and completions (no emulation)
-      if: matrix.qemu == ''
-      shell: bash
-      run: |
-        "$BIN" --version
-        "$BIN" --generate complete-bash > "$ARCHIVE/complete/rg.bash"
-        "$BIN" --generate complete-fish > "$ARCHIVE/complete/rg.fish"
-        "$BIN" --generate complete-nushell > "$ARCHIVE/complete/rg-completions.nu"
-        "$BIN" --generate complete-powershell > "$ARCHIVE/complete/_rg.ps1"
-        "$BIN" --generate complete-zsh > "$ARCHIVE/complete/_rg"
-        "$BIN" --generate man > "$ARCHIVE/doc/rg.1"
-
-    - name: Generate man page and completions (emulation)
-      if: matrix.qemu != ''
-      shell: bash
-      run: |
-        docker run --rm -v \
-          "$PWD/target:/target:Z" \
-          "ghcr.io/cross-rs/${{ matrix.target }}:$CROSS_VERSION" \
-          "${{ matrix.qemu }}" "/$BIN" --version
-        docker run --rm -v \
-          "$PWD/target:/target:Z" \
-          "ghcr.io/cross-rs/${{ matrix.target }}:$CROSS_VERSION" \
-          "${{ matrix.qemu }}" "/$BIN" \
-            --generate complete-bash > "$ARCHIVE/complete/rg.bash"
-        docker run --rm -v \
-          "$PWD/target:/target:Z" \
-          "ghcr.io/cross-rs/${{ matrix.target }}:$CROSS_VERSION" \
-          "${{ matrix.qemu }}" "/$BIN" \
-            --generate complete-fish > "$ARCHIVE/complete/rg.fish"
-        docker run --rm -v \
-          "$PWD/target:/target:Z" \
-          "ghcr.io/cross-rs/${{ matrix.target }}:$CROSS_VERSION" \
-          "${{ matrix.qemu }}" "/$BIN" \
-            --generate complete-nushell > "$ARCHIVE/complete/rg-completions.nu"
-        docker run --rm -v \
-          "$PWD/target:/target:Z" \
-          "ghcr.io/cross-rs/${{ matrix.target }}:$CROSS_VERSION" \
-          "${{ matrix.qemu }}" "/$BIN" \
-            --generate complete-powershell > "$ARCHIVE/complete/_rg.ps1"
-        docker run --rm -v \
-          "$PWD/target:/target:Z" \
-          "ghcr.io/cross-rs/${{ matrix.target }}:$CROSS_VERSION" \
-          "${{ matrix.qemu }}" "/$BIN" \
-            --generate complete-zsh > "$ARCHIVE/complete/_rg"
-        docker run --rm -v \
-          "$PWD/target:/target:Z" \
-          "ghcr.io/cross-rs/${{ matrix.target }}:$CROSS_VERSION" \
-          "${{ matrix.qemu }}" "/$BIN" \
-            --generate man > "$ARCHIVE/doc/rg.1"
-
-    - name: Build archive (Windows)
-      shell: bash
-      if: startsWith(matrix.os, 'windows')
-      run: |
-        7z a "$ARCHIVE.zip" "$ARCHIVE"
-        certutil -hashfile "$ARCHIVE.zip" SHA256 > "$ARCHIVE.zip.sha256"
-        echo "ASSET=$ARCHIVE.zip" >> $GITHUB_ENV
-        echo "ASSET_SUM=$ARCHIVE.zip.sha256" >> $GITHUB_ENV
-
-    - name: Build archive (Unix)
-      shell: bash
-      if: ${{ !startsWith(matrix.os, 'windows') }}
-      run: |
-        tar czf "$ARCHIVE.tar.gz" "$ARCHIVE"
-        shasum -a 256 "$ARCHIVE.tar.gz" > "$ARCHIVE.tar.gz.sha256"
-        echo "ASSET=$ARCHIVE.tar.gz" >> $GITHUB_ENV
-        echo "ASSET_SUM=$ARCHIVE.tar.gz.sha256" >> $GITHUB_ENV
-
-    - name: Attest build provenance
-      uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
-      with:
-        subject-path: ${{ env.ASSET }}
-
-    - name: Upload release archive
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      shell: bash
-      run: |
-        version="${{ needs.create-release.outputs.version }}"
-        gh release upload "$version" ${{ env.ASSET }} ${{ env.ASSET_SUM }}
-
-  build-release-deb:
-    name: build-release-deb
-    needs: ['create-release']
-    runs-on: ubuntu-latest
-    env:
-      TARGET: x86_64-unknown-linux-musl
-      # Emit backtraces on panics.
-      RUST_BACKTRACE: 1
-      # Since we're distributing the dpkg, we don't know whether the user will
-      # have PCRE2 installed, so just do a static build.
-      PCRE2_SYS_STATIC: 1
-
+  publish-github-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [release-gate, build-archive]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v7
-
-    - name: Install packages (Ubuntu)
-      shell: bash
-      run: |
-        ci/ubuntu-install-packages
-
-    - name: Install Rust
-      uses: dtolnay/rust-toolchain@master
-      with:
-        toolchain: nightly
-        target: ${{ env.TARGET }}
-
-    - name: Install cargo-deb
-      shell: bash
-      run: |
-        cargo install cargo-deb --version 3.8.0
-
-    # 'cargo deb' does not seem to provide a way to specify an asset that is
-    # created at build time, such as ripgrep's man page. To work around this,
-    # we force a debug build, copy out the man page (and shell completions)
-    # produced from that build, put it into a predictable location and then
-    # build the deb, which knows where to look.
-    - name: Build debug binary to create release assets
-      shell: bash
-      run: |
-        cargo build --target ${{ env.TARGET }}
-        bin="target/${{ env.TARGET }}/debug/rg"
-        echo "BIN=$bin" >> $GITHUB_ENV
-
-    - name: Create deployment directory
-      shell: bash
-      run: |
-        dir=deployment/deb
-        mkdir -p "$dir"
-        echo "DEPLOY_DIR=$dir" >> $GITHUB_ENV
-
-    - name: Generate man page
-      shell: bash
-      run: |
-        "$BIN" --generate man > "$DEPLOY_DIR/rg.1"
-
-    - name: Generate shell completions
-      shell: bash
-      run: |
-        "$BIN" --generate complete-bash > "$DEPLOY_DIR/rg.bash"
-        "$BIN" --generate complete-fish > "$DEPLOY_DIR/rg.fish"
-        "$BIN" --generate complete-nushell > "$DEPLOY_DIR/rg-completions.nu"
-        "$BIN" --generate complete-zsh > "$DEPLOY_DIR/_rg"
-
-    - name: Build release binary
-      shell: bash
-      run: |
-        cargo deb --profile deb --target ${{ env.TARGET }}
-        version="${{ needs.create-release.outputs.version }}"
-        echo "DEB_DIR=target/${{ env.TARGET }}/debian" >> $GITHUB_ENV
-        echo "DEB_NAME=ripgrep_$version-1_amd64.deb" >> $GITHUB_ENV
-
-    - name: Create sha256 sum of deb file
-      shell: bash
-      run: |
-        cd "$DEB_DIR"
-        sum="$DEB_NAME.sha256"
-        shasum -a 256 "$DEB_NAME" > "$sum"
-        echo "SUM=$sum" >> $GITHUB_ENV
-
-    - name: Upload release archive
-      env:
-        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      shell: bash
-      run: |
-        cd "$DEB_DIR"
-        version="${{ needs.create-release.outputs.version }}"
-        gh release upload "$version" "$DEB_NAME" "$SUM"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA256SUMS & extract release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd artifacts
+            shopt -s nullglob
+            files=(zengrep-*.tar.gz zengrep-*.zip)
+            shas=(zengrep-*.sha256)
+            if [ "${#files[@]}" -ne 8 ] || [ "${#shas[@]}" -ne 8 ]; then
+              echo "error: expected 8 release archives and 8 .sha256 sidecars, got ${#files[@]} archives and ${#shas[@]} sidecars" >&2
+              exit 1
+            fi
+            cat "${shas[@]}" | tr -d '\r' | sed 's/ \*/  /' | LC_ALL=C sort -k2 > SHA256SUMS
+            rm -f "${shas[@]}"
+            sha256sum -c SHA256SUMS
+          )
+          VERSION="${GITHUB_REF_NAME#v}"
+          awk -v ver="$VERSION" '
+            function matches_ver(s,   t, c) {
+              t = s
+              sub(/^ZenGrep[[:space:]]+/, "", t)
+              sub(/^\[/, "", t)
+              if (substr(t, 1, length(ver)) != ver) return 0
+              c = substr(t, length(ver) + 1, 1)
+              return (c == "" || c == " " || c == "\t" || c == "]" || c == "(")
+            }
+            /^```/ { in_fence = !in_fence }
+            !found {
+              if (!in_fence && /^===+$/ && has_prev && matches_ver(prev)) {
+                found = 1; mode = "setext"; has_prev = 0; next
+              }
+              if (!in_fence && /^##?[[:space:]]+/) {
+                hdr = $0; sub(/^##?[[:space:]]+/, "", hdr)
+                if (matches_ver(hdr)) {
+                  found = 1; mode = (substr($0, 1, 2) == "##" ? "atx2" : "atx1"); has_prev = 0; next
+                }
+              }
+              prev = $0; has_prev = 1; next
+            }
+            found {
+              if (!in_fence && /^===+$/ && has_prev && prev != "") { has_prev = 0; exit }
+              if (!in_fence && (/^#[[:space:]]+/ || (mode == "atx2" && /^##[[:space:]]+/))) {
+                if (has_prev) out[++n] = prev
+                has_prev = 0; exit
+              }
+              if (has_prev) out[++n] = prev
+              prev = $0; has_prev = 1
+            }
+            END {
+              if (found && has_prev) out[++n] = prev
+              s = 1; while (s <= n && out[s] ~ /^[[:space:]]*$/) s++
+              e = n; while (e >= s && out[e] ~ /^[[:space:]]*$/) e--
+              for (i = s; i <= e; i++) print out[i]
+            }
+          ' CHANGELOG.md > RELEASE_NOTES.md
+          test -s RELEASE_NOTES.md
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          PRERELEASE_ARGS=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            PRERELEASE_ARGS=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "ZenGrep $GITHUB_REF_NAME" \
+            --notes-file RELEASE_NOTES.md \
+            --verify-tag \
+            "${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}" \
+            artifacts/zengrep-*.tar.gz \
+            artifacts/zengrep-*.zip \
+            artifacts/SHA256SUMS

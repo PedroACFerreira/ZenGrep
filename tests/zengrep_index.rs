@@ -1,0 +1,563 @@
+//! Condensed index, live-watcher, and parallel-search integration tests.
+//!
+//! Cold walk vs warm `.zidx` parity, `--files` catalogs, PCRE2 lookarounds,
+//! linked Git worktrees, `.zidx` corruption recovery, live OS watcher filters,
+//! and parallel intra-file arena/dense/NUL invariants.
+
+use std::fs::{self, File};
+use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::{Command, Output};
+use std::time::{Duration, UNIX_EPOCH};
+
+use crate::util::{TestEnv, init_git_stub, write_tree};
+
+#[cfg(unix)]
+fn assert_indexed(env: &TestEnv, cwd: &Path, args: &[&str]) -> Output {
+    let tel = env.cache.with_extension("tel");
+    fs::create_dir_all(&tel).unwrap();
+    let _ = fs::remove_file(tel.join("events.tsv"));
+    let out = env.cmd_in(cwd).env("ZRG_TELEMETRY", "1").env("ZRG_TELEMETRY_DIR", &tel).args(args).output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let events = fs::read_to_string(tel.join("events.tsv")).unwrap();
+    assert!(events.contains("\tindexed_selective\t") || events.contains("\tindexed_fused\t"), "{events}");
+    out
+}
+
+#[cfg(unix)]
+fn zidx_files(cache: &Path) -> Vec<PathBuf> {
+    if !cache.is_dir() {
+        return Vec::new();
+    }
+    fs::read_dir(cache).unwrap().map(|e| e.unwrap().path()).filter(|p| p.extension().is_some_and(|e| e == "zidx")).collect()
+}
+
+fn set_mtime(path: &Path, secs: u64) {
+    File::options().write(true).open(path).unwrap().set_modified(UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+}
+
+#[cfg(unix)]
+fn git(cwd: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .current_dir(cwd)
+        .env("GIT_AUTHOR_NAME", "Example Owner")
+        .env("GIT_AUTHOR_EMAIL", "example-owner@example.com")
+        .env("GIT_COMMITTER_NAME", "Example Owner")
+        .env("GIT_COMMITTER_EMAIL", "example-owner@example.com")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// Cold walk and warm `.zidx` agree across flags, `--files` sorting, PCRE2 lookarounds, and linked worktrees.
+#[test]
+fn files_and_cold_vs_warm_index_parity() {
+    let env = TestEnv::new("zidx_core_parity");
+    let (root, repo) = (env.dir.path(), env.path("repo"));
+    init_git_stub(&repo);
+    write_tree(
+        &repo,
+        &[
+            (".gitignore", "*.bak\n"),
+            (".git/info/visible_note.txt", "dotgit visible note\n"),
+            (".git/skip.bak", "hidden bak\n"),
+            ("src/alpha.txt", "alpha beta\nAlphabet soup\nalphabet\nALPHA_ONLY_TOKEN\n"),
+            ("src/beta.txt", "beta only\nfixed.string\n"),
+            ("src/nested/gamma.txt", "gamma word\n"),
+            ("notes/small.txt", "small OVERSIZE_NEEDLE\n"),
+            ("src/skip.bak", "SHOULD_STAY_IGNORED\n"),
+        ],
+    );
+    let mut big = vec![b'x'; 180];
+    big.extend_from_slice(b"\nOVERSIZE_NEEDLE\n");
+    fs::write(repo.join("notes/big.bin"), &big).unwrap();
+
+    for (rel, body, secs) in [
+        ("src/oldest.rs", "fn oldest() {}\n", 1_700_000_100),
+        ("src/tie_a.rs", "fn tie_a() {}\n", 1_700_000_200),
+        ("src/tie_b.rs", "fn tie_b() {}\n", 1_700_000_200),
+        ("src/doomed.rs", "fn doomed() {}\n", 1_700_000_250),
+        ("src/newest.rs", "fn newest() {}\n", 1_700_000_300),
+    ] {
+        write_tree(&repo, &[(rel, body)]);
+        set_mtime(&repo.join(rel), secs);
+    }
+
+    let (src, nested, alpha) = (repo.join("src"), repo.join("src/nested"), repo.join("src/alpha.txt"));
+    let (repo_s, src_s, nested_s, alpha_s) = (
+        repo.to_str().unwrap(),
+        src.to_str().unwrap(),
+        nested.to_str().unwrap(),
+        alpha.to_str().unwrap(),
+    );
+
+    let warm = env.run_in(root, &["--zrg-warm", repo_s]);
+    assert!(warm.status.success(), "warm failed: {}", String::from_utf8_lossy(&warm.stderr));
+    #[cfg(unix)]
+    assert_eq!(zidx_files(&env.cache).len(), 1);
+
+    for args in [
+        &["--sort", "path", "alpha", repo_s][..],
+        &["--sort", "path", "-F", "fixed.string", repo_s],
+        &["--sort", "path", "-i", "alphabet", repo_s],
+        &["--sort", "path", "-w", "alpha", repo_s],
+        &["--sort", "path", "-v", "alpha", alpha_s],
+        &["--sort", "path", "-c", "alpha", repo_s],
+        &["--sort", "path", "-l", "gamma", repo_s],
+        &["--sort", "path", "gamma", nested_s],
+        &["--sort", "path", "SHOULD_STAY_IGNORED", repo_s],
+        &["--files", "--sort", "path", repo_s],
+        &["--files", "--sort", "modified", repo_s],
+        &["--files", "--sortr", "modified", repo_s],
+        &["--files", "--sort", "path", src_s],
+    ] {
+        env.index_parity_in(root, args);
+    }
+
+    let sized = env.index_parity_in(root, &["--sort", "path", "-l", "--max-filesize", "40", "OVERSIZE_NEEDLE", repo_s]);
+    assert!(sized.contains("small.txt") && !sized.contains("big.bin"), "{sized}");
+
+    let hidden = env.index_parity_in(root, &["--files", "--hidden", "--sort", "path", repo_s]);
+    assert!(hidden.contains(".git/info/visible_note.txt") && !hidden.contains("skip.bak"), "{hidden}");
+
+    fs::write(repo.join("src/alpha.txt"), "fresh live FRESH_EDIT_TOKEN\n").unwrap();
+    fs::remove_file(repo.join("src/doomed.rs")).unwrap();
+    write_tree(&repo, &[("src/brand_new.rs", "fn brand_new() {}\n")]);
+    set_mtime(&repo.join("src/brand_new.rs"), 1_700_000_400);
+    assert!(env.index_parity_in(root, &["--sort", "path", "FRESH_EDIT_TOKEN", repo_s]).contains("alpha.txt"));
+    assert!(env.index_parity_in(root, &["--sort", "path", "ALPHA_ONLY_TOKEN", repo_s]).is_empty());
+    let after_files = env.index_parity_in(root, &["--files", "--sort", "path", repo_s]);
+    assert!(after_files.contains("brand_new.rs") && !after_files.contains("doomed.rs"), "{after_files}");
+
+    #[cfg(all(unix, feature = "pcre2"))]
+    {
+        write_tree(
+            &repo,
+            &[
+                ("look.py", "def fetch_court_ruling(client: AsyncClient):\n    prod_client = AsyncClient()\n    test_AsyncClient = None\n    dev_client = 1\n    client()\n"),
+                ("bundle.js", &format!("pcre2_head_tok{}pcre2_far_tail\n", "x".repeat(72_000))),
+            ],
+        );
+        assert!(env.run_in(root, &["--zrg-warm", repo_s]).status.success());
+        assert_indexed(&env, root, &["--index", "-P", "--sort", "path", r"(?<=def )fetch_[a-z_]+", repo_s]);
+        for pat in [
+            r"(?<=def )fetch_[a-z_]+",
+            r"fetch_court_\w+(?=\(client:\s*AsyncClient\))",
+            r"(?<!test_)AsyncClient",
+            r"(?<=prod_)client",
+            "pcre2_head_tok(?=.*pcre2_far_tail)",
+        ] {
+            let out = env.index_parity_in(root, &["-P", "--sort", "path", pat, repo_s]);
+            assert!(!out.is_empty(), "{pat}");
+            if pat == r"(?<=prod_)client" {
+                assert!(out.contains("prod_client") && !out.contains("dev_client"), "{out}");
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    if Command::new("git").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let (main_repo, wt_repo) = (env.path("main"), env.path("worker"));
+        fs::create_dir_all(main_repo.join("src")).unwrap();
+        for i in 0..16 {
+            fs::write(main_repo.join(format!("src/mod_{i:02}.rs")), format!("pub fn shared_fn_{i}() {{ \"shared_tok_{i}\" }}\n")).unwrap();
+        }
+        git(&main_repo, &["init", "-q"]);
+        git(&main_repo, &["add", "."]);
+        git(&main_repo, &["commit", "-q", "-m", "initial"]);
+        git(&main_repo, &["worktree", "add", "--detach", "-q", wt_repo.to_str().unwrap()]);
+        write_tree(&wt_repo, &[("src/mod_03.rs", "pub fn edited() { \"wt_local_edit_tok\" }\n"), ("src/untracked.rs", "pub const U: &str = \"wt_untracked_tok\";\n")]);
+        write_tree(&main_repo, &[("src/ita_main.rs", "pub const ITA_M: &str = \"ita_main_tok\";\n")]);
+        git(&main_repo, &["add", "-N", "src/ita_main.rs"]);
+        git(&wt_repo, &["add", "-N", "src/untracked.rs"]);
+
+        for version in ["2", "4"] {
+            git(&main_repo, &["update-index", "--index-version", version]);
+            git(&wt_repo, &["update-index", "--index-version", version]);
+            let v_env = TestEnv { cache: env.path(&format!("cache-v{version}")), ..env.clone() };
+            fs::create_dir_all(&v_env.cache).unwrap();
+            assert!(v_env.run_in(root, &["--zrg-warm", main_repo.to_str().unwrap()]).status.success());
+            let seeded = assert_indexed(&v_env, &wt_repo, &["--sort", "path", "wt_local_edit_tok"]);
+            assert!(String::from_utf8_lossy(&seeded.stdout).contains("mod_03.rs"));
+            for args in [&["--sort", "path", "shared_tok_07"][..], &["--sort", "path", "wt_untracked_tok"][..], &["--files", "--sort", "path"][..]] {
+                v_env.index_parity_in(&wt_repo, args);
+            }
+        }
+
+        let fleet_env = TestEnv { cache: env.path("cache-fleet"), ..env.clone() };
+        let expected = fleet_env.run_in(&wt_repo, &["--no-index", "--sort", "path", "shared_tok_11"]);
+        assert!(fleet_env.run_in(root, &["--zrg-warm", wt_repo.to_str().unwrap()]).status.success());
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    let out = fleet_env.run_in(&wt_repo, &["--sort", "path", "shared_tok_11"]);
+                    assert_eq!((out.status.code(), &out.stdout), (expected.status.code(), &expected.stdout));
+                });
+            }
+        });
+    }
+}
+
+/// Damaged or mutated `.zidx` catalogs never panic and fall back cleanly to cold walks.
+#[cfg(unix)]
+#[test]
+fn corrupt_zidx_recovery_and_cache_lifecycle() {
+    use std::os::unix::fs::symlink;
+
+    let env = TestEnv::new("zidx_corrupt_lifecycle");
+    let (root, cache, repo, vanish) = (env.dir.path(), &env.cache, env.path("repo"), env.path("vanish"));
+    let missing = TestEnv { cache: env.path("missing-cache"), ..env.clone() };
+    init_git_stub(&repo);
+    write_tree(
+        &repo,
+        &[
+            (".gitignore", "*.bak\nsecret/\n"),
+            ("src/alpha.txt", "alpha\nCORRUPT_ZIDX_SURVIVOR\nsecond line\n"),
+            ("src/nested/gamma.txt", "gamma\nCORRUPT_ZIDX_SURVIVOR\n"),
+            ("notes/empty.txt", ""),
+            ("notes/no_nl.txt", "no newline at eof"),
+            ("notes/文件.txt", "unicode\nCORRUPT_ZIDX_SURVIVOR\n"),
+            (".hidden_tok.txt", "HIDDEN_SHOULD_STAY\n"),
+            ("skip.bak", "IGNORED_BAK_TOKEN\n"),
+            ("secret/hidden_dir.txt", "SECRET_DIR_TOKEN\n"),
+        ],
+    );
+    symlink("alpha.txt", repo.join("src/link.txt")).unwrap();
+    write_tree(&vanish, &[("temp.txt", "ephemeral\n")]);
+
+    let repo_s = repo.to_str().unwrap();
+    assert!(missing.run_in(root, &["--zrg-status"]).status.success() && !missing.cache.exists());
+
+    assert!(env.run_in(root, &["--no-watch", "--zrg-warm", repo_s, vanish.to_str().unwrap()]).status.success());
+    fs::remove_dir_all(&vanish).unwrap();
+    let status_txt = String::from_utf8_lossy(&env.run_in(root, &["--zrg-status"]).stdout).into_owned();
+    assert!(status_txt.contains("Cached indexes:") && status_txt.contains("[unmounted/missing]"), "{status_txt}");
+
+    let catalogs = zidx_files(cache);
+    assert!(!catalogs.is_empty());
+    let clean = catalogs.iter().map(|p| fs::read(p).unwrap()).max_by_key(|b| b.len()).unwrap();
+    assert!(clean.len() > 136 && clean.starts_with(b"ZRGIDX08"));
+
+    let sorted_lines = |b: &[u8]| -> Vec<u8> {
+        let mut ls: Vec<&[u8]> = b.split(|&c| c == b'\n').filter(|l| !l.is_empty()).collect();
+        ls.sort_unstable();
+        ls.join(&b'\n')
+    };
+    let modes: [&[&str]; 4] = [
+        &["-n", "-F", "CORRUPT_ZIDX_SURVIVOR", repo_s],
+        &["-l", "-F", "CORRUPT_ZIDX_SURVIVOR", repo_s],
+        &["--files", repo_s],
+        &["--files", "--sort", "path", repo_s],
+    ];
+    let truth: Vec<(Option<i32>, Vec<u8>)> = modes
+        .iter()
+        .map(|args| {
+            let mut full = vec!["--no-index", "--no-watch"];
+            full.extend_from_slice(args);
+            let out = env.run_in(root, &full);
+            (out.status.code(), sorted_lines(&out.stdout))
+        })
+        .collect();
+
+    let mut bad_magic = clean.clone();
+    bad_magic[..4].copy_from_slice(b"XXXX");
+    let mut flipped = clean.clone();
+    flipped[clean.len() / 2] ^= 0xFF;
+    let mut junk = clean.clone();
+    junk.push(0x42);
+
+    let mut payloads: Vec<Vec<u8>> = vec![bad_magic, clean[..16].to_vec(), Vec::new(), flipped, junk];
+    for seed in 0..24u64 {
+        let mut rng = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
+        let mut next = || { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; rng };
+        let mut out = clean.clone();
+        match seed % 4 {
+            0 => out.truncate((next() as usize) % (out.len() + 1)),
+            1 => {
+                let align = if next() & 1 == 0 { 4 } else { 8 };
+                let off = ((next() as usize) % (out.len() / align)) * align;
+                let w: u64 = [u64::MAX, 0x8000_0000, 0, next()][(next() % 4) as usize];
+                out[off..off + align].copy_from_slice(&w.to_ne_bytes()[..align]);
+            }
+            2 => {
+                let at = (next() as usize) % out.len();
+                let bad: &[u8] = [&[0xff][..], &[0xc0, 0xaf], &[0], b".."][(next() % 4) as usize];
+                for (i, &b) in bad.iter().enumerate() {
+                    if let Some(slot) = out.get_mut(at + i) { *slot = b; }
+                }
+            }
+            _ => {
+                for _ in 0..=next() % 8 {
+                    let bit = (next() as usize) % (out.len() * 8);
+                    out[bit / 8] ^= 1 << (bit % 8);
+                }
+            }
+        }
+        payloads.push(out);
+    }
+
+    for (idx, payload) in payloads.iter().enumerate() {
+        for path in &catalogs {
+            fs::write(path, payload).unwrap();
+        }
+        let mode = idx % modes.len();
+        let out = env.cmd_in(root).env("ZRG_WATCH", "0").args(["--no-watch"]).args(modes[mode]).output().unwrap();
+        assert_eq!((out.status.code(), sorted_lines(&out.stdout)), truth[mode], "case {idx}");
+    }
+
+    let keep = cache.join("keep_me_safe.txt");
+    fs::write(&keep, "user file\n").unwrap();
+    assert!(env.run_in(root, &["--zrg-clear-cache"]).status.success());
+    assert!(keep.is_file() && zidx_files(cache).is_empty());
+}
+
+/// Live OS watcher matches `--no-index` across BOM, dotfiles, globs, skipped dirs, `--files`, `--json`, `--stats`, and live edits.
+#[cfg(target_os = "linux")]
+#[test]
+fn live_watcher_scoping_filters_and_live_edits() {
+    use std::os::unix::fs::symlink;
+
+    let env = TestEnv::new("zidx_live_watcher");
+    let repo = env.path("repo");
+    init_git_stub(&repo);
+    write_tree(
+        &repo,
+        &[
+            (".gitignore", "ignored_secret.rs\nvendor/\n.vscode/\n"),
+            ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+            ("a/x.rs", "fn ORDER_CHECK_TOKEN() {}\n"),
+            ("a-b/x.rs", "fn ORDER_CHECK_TOKEN() {}\n"),
+            ("src/main.rs", "fn normal_rust_entry() {}\n"),
+            ("src/.dot_in_src.rs", "fn SUBFOLDER_GLOB_TOKEN() {}\n"),
+            ("src/nested/sub.rs", "fn SUBFOLDER_GLOB_TOKEN() {}\n"),
+            ("src/nested/.vscode/settings.json", "{\"k\":\"SKIPPED_IDE_DIR_TOKEN\"}\n"),
+            ("src/ignored_secret.rs", "fn SUBFOLDER_GLOB_TOKEN() {}\n"),
+            ("ignored_secret.rs", "fn IGNORED_SECRET_RS_TOKEN() {}\n"),
+            ("vendor/skip.rs", "fn IGNORED_SECRET_RS_TOKEN() {}\n"),
+            (".hidden_mod.rs", "fn DOTFILE_TYPE_TOKEN() {}\n"),
+            ("docs/guide/intro.rs", "fn SUBFOLDER_GLOB_TOKEN() {}\n"),
+            ("docs/tests/nested_test.rs", "fn SUBFOLDER_GLOB_TOKEN() {}\n"),
+            ("docs/UPPER_CASE.RS", "fn SUBFOLDER_GLOB_TOKEN() {}\n"),
+            ("submod_file/.git", "gitdir: ../.git/modules/submod_file\n"),
+            ("submod_file/lib.rs", "fn SUBMOD_ENTRY_TOKEN() {}\n"),
+            ("submod_dir/.git/HEAD", "ref: refs/heads/main\n"),
+            ("submod_dir/lib.rs", "fn SUBMOD_ENTRY_TOKEN() {}\n"),
+            ("foo.json/inside.rs", "fn NEG_GLOB_VS_TYPE_TOKEN() {}\n"),
+            ("top.json", "{\"k\":\"NEG_GLOB_VS_TYPE_TOKEN\"}\n"),
+            ("composer.lock", "{\"k\":\"NEG_GLOB_VS_TYPE_TOKEN\"}\n"),
+            ("src/kern.c", "#include \"kern.h\"\nint BRACKET_TYPE_TOKEN = 1;\n"),
+            ("src/kern.H", "// C++ header BRACKET_TYPE_TOKEN\n"),
+            ("src/algo.cpp", "int BRACKET_TYPE_TOKEN() { return 2; }\n"),
+            (".bashrc", "export SH_DOTFILE_TOKEN=1\n"),
+            ("Makefile", "all: # MAKE_BRACKET_TOKEN\n"),
+        ],
+    );
+    let mut bom = vec![0xEF, 0xBB, 0xBF];
+    bom.extend_from_slice(b"fn BOM_ALWAYS_SCAN_TOKEN() {}\n");
+    fs::write(repo.join("src/bom.rs"), &bom).unwrap();
+    fs::write(repo.join("src/blob.rs"), b"fn BIN_PROBE() {}\0binary_tail\n").unwrap();
+    symlink("../Cargo.toml", repo.join("src/cargo_link.toml")).unwrap();
+    symlink("../docs", repo.join("src/docs_link")).unwrap();
+
+    assert!(env.cmd_in(&repo).args(["--zrg-warm", "."]).env("ZRG_WATCH", "1").env("ZRG_WATCH_IDLE_SECS", "5").output().unwrap().status.success());
+    for _ in 0..30 {
+        let st = env.cmd_in(&repo).args(["--zrg-status", "."]).output().unwrap();
+        if String::from_utf8_lossy(&st.stdout).contains("Active ephemeral OS watchers: 1") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    for args in [
+        &["--sort", "path", "-t", "rust", "BOM_ALWAYS_SCAN_TOKEN"][..],
+        &["--sort", "path", "-t", "rust", "DOTFILE_TYPE_TOKEN"],
+        &["-t", "rust", "NONEXISTENT_WATCHER_TOKEN"],
+        &["--sort", "path", "-T", "json", "NEG_GLOB_VS_TYPE_TOKEN"],
+        &["--sort", "path", "-g", "Cargo.toml", "package"],
+        &["--sort", "path", "-g", "!composer.lock", "NEG_GLOB_VS_TYPE_TOKEN"],
+        &["--sort", "path", "-g", "!*.{toml,json}", "NEG_GLOB_VS_TYPE_TOKEN"],
+        &["--sort", "path", "-g", "!src/**", "-t", "rust", "SUBFOLDER_GLOB_TOKEN"],
+        &["--sort", "path", "-g", "*.rs", "IGNORED_SECRET_RS_TOKEN"],
+        &["--sort", "path", "-g", "docs/**/*.rs", "-g", "!**/tests/**", "SUBFOLDER_GLOB_TOKEN"],
+        &["--sort", "path", "--iglob", "SRC/**", "SUBFOLDER_GLOB_TOKEN"],
+        &["--sort", "path", "-t", "c", "BRACKET_TYPE_TOKEN"],
+        &["--sort", "path", "-t", "sh", "SH_DOTFILE_TOKEN"],
+        &["--sort", "path", "-g", "*.[chH]", "BRACKET_TYPE_TOKEN"],
+        &["--sort", "path", "-g", "[Mm]akefile", "MAKE_BRACKET_TOKEN"],
+        &["--sort", "path", "-d", "1", "SUBFOLDER_GLOB_TOKEN", "src"],
+        &["--sort", "path", "-g", "submod_file/**", "gitdir"],
+        &["--sort", "path", "-g", "vendor/**", "IGNORED_SECRET_RS_TOKEN"],
+        &["--sort", "path", "-g", "src/**", "SKIPPED_IDE_DIR_TOKEN"],
+        &["--sort", "path", "-g", "src/**", "-g", "!**/.vscode/**", "SKIPPED_IDE_DIR_TOKEN"],
+        &["--sort", "path", "-g", "{src,docs}/**/*.rs", "SUBFOLDER_GLOB_TOKEN"],
+        &["--files", "--sort", "path", "-d", "2"],
+        &["--files", "--sortr", "path", "src", "docs"],
+        &["--files", "--sort", "path", "-g", "src/**"],
+        &["--files", "--sort", "path", "-g", "{src,docs}/**"],
+        &["--files", "--sort", "modified", "-t", "rust"],
+        &["--files", "--sortr", "modified"],
+    ] {
+        let mut cold_args = vec!["--no-index"];
+        cold_args.extend_from_slice(args);
+        let c = env.cmd_in(&repo).args(&cold_args).output().unwrap();
+        for watch_val in ["1", "0"] {
+            let w = env.cmd_in(&repo).args(args).env("ZRG_WATCH", watch_val).output().unwrap();
+            assert_eq!((w.status.code(), &w.stdout, &w.stderr), (c.status.code(), &c.stdout, &c.stderr), "watch={watch_val} {args:?}");
+        }
+    }
+
+    for fargs in [&["--files"][..], &["--files", "src//", "./docs"], &["--files", "-t", "rust", "-g", "!src/**"], &["--files", "-g", "docs/**/*.rs"]] {
+        let mut cold_args = vec!["--no-index"];
+        cold_args.extend_from_slice(fargs);
+        let w = env.cmd_in(&repo).args(fargs).env("ZRG_WATCH", "1").output().unwrap();
+        let c = env.cmd_in(&repo).args(&cold_args).output().unwrap();
+        let mut wl: Vec<&[u8]> = w.stdout.split(|&b| b == b'\n').filter(|s| !s.is_empty()).collect();
+        let mut cl: Vec<&[u8]> = c.stdout.split(|&b| b == b'\n').filter(|s| !s.is_empty()).collect();
+        wl.sort_unstable();
+        cl.sort_unstable();
+        assert_eq!((w.status.code(), wl), (c.status.code(), cl), "{fargs:?}");
+    }
+
+    let strip_json = |raw: &[u8]| -> Vec<serde_json::Value> {
+        let mut recs: Vec<serde_json::Value> = String::from_utf8_lossy(raw)
+            .lines()
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                if let Some(data) = v.get_mut("data").and_then(|d| d.as_object_mut()) {
+                    data.remove("elapsed_total");
+                    if let Some(st) = data.get_mut("stats").and_then(|s| s.as_object_mut()) {
+                        st.remove("elapsed");
+                    }
+                }
+                v
+            })
+            .collect();
+        recs.sort_by_key(|v| v.to_string());
+        recs
+    };
+    for jargs in [
+        &["--json", "--sort", "path", "BIN_PROBE"][..],
+        &["--json", "--sort", "path", "-g", "{src,docs}/**/*.rs", "SUBFOLDER_GLOB_TOKEN"],
+        &["--json", "-t", "rust", "NONEXISTENT_WATCHER_TOKEN"],
+    ] {
+        let mut cold_args = vec!["--no-index"];
+        cold_args.extend_from_slice(jargs);
+        let w = env.cmd_in(&repo).args(jargs).env("ZRG_WATCH", "1").output().unwrap();
+        let c = env.cmd_in(&repo).args(&cold_args).output().unwrap();
+        assert_eq!((w.status.code(), strip_json(&w.stdout)), (c.status.code(), strip_json(&c.stdout)), "{jargs:?}");
+    }
+
+    let strip_stats = |raw: &[u8]| -> Vec<String> {
+        String::from_utf8_lossy(raw)
+            .lines()
+            .filter(|l| !l.ends_with("seconds spent searching") && !l.ends_with("seconds total"))
+            .map(str::to_owned)
+            .collect()
+    };
+    for sargs in [
+        &["--stats", "--sort", "path", "BIN_PROBE"][..],
+        &["--stats", "-c", "--sort", "path", "-t", "rust", "ORDER_CHECK_TOKEN"],
+        &["--stats", "--sort", "path", "-t", "rust", "-g", "!src/**", "SUBFOLDER_GLOB_TOKEN"],
+    ] {
+        let mut cold_args = vec!["--no-index"];
+        cold_args.extend_from_slice(sargs);
+        let w = env.cmd_in(&repo).args(sargs).env("ZRG_WATCH", "1").output().unwrap();
+        let c = env.cmd_in(&repo).args(&cold_args).output().unwrap();
+        assert_eq!((w.status.code(), strip_stats(&w.stdout)), (c.status.code(), strip_stats(&c.stdout)), "{sargs:?}");
+    }
+
+    // Live file edits, new `.zshrc` dotfile, and `.gitignore` invalidation.
+    fs::write(repo.join("src/main.rs"), "pub const LIVE_EDIT_TOK_771: usize = 1;\n").unwrap();
+    fs::write(repo.join(".zshrc"), "export WATCHER_ZSH_DOT_993=1\n").unwrap();
+    assert_eq!(env.cmd_in(&repo).env("ZRG_WATCH", "1").args(["-l", "LIVE_EDIT_TOK_771"]).output().unwrap().status.code(), Some(0));
+    assert_eq!(env.cmd_in(&repo).env("ZRG_WATCH", "1").args(["-t", "zsh", "-l", "WATCHER_ZSH_DOT_993"]).output().unwrap().status.code(), Some(0));
+    fs::write(repo.join(".gitignore"), "ignored_secret.rs\nvendor/\n.vscode/\nsrc/main.rs\n").unwrap();
+    assert_eq!(env.cmd_in(&repo).env("ZRG_WATCH", "1").args(["-l", "LIVE_EDIT_TOK_771"]).output().unwrap().status.code(), Some(1));
+
+    // Root `.gitignore` added after cold `.zidx` build is honored when watcher attaches on a scoped subdirectory.
+    let repo2 = env.path("repo_scoped");
+    init_git_stub(&repo2);
+    write_tree(&repo2, &[("src/sub/keep.rs", "fn rare_scoped_tok() {}\n"), ("src/sub/secret.log", "rare_scoped_tok\n")]);
+    assert!(env.cmd_in(&repo2).args(["--zrg-warm", "."]).env("ZRG_WATCH", "0").output().unwrap().status.success());
+    write_tree(&repo2, &[(".gitignore", "*.log\n")]);
+    let scoped = repo2.join("src/sub");
+    let out_w = env.cmd_in(&repo2).args(["--sort", "path", "-n", "rare_scoped_tok", scoped.to_str().unwrap()]).env("ZRG_WATCH", "1").output().unwrap();
+    let out_c = env.cmd_in(&repo2).args(["--no-index", "--sort", "path", "-n", "rare_scoped_tok", scoped.to_str().unwrap()]).output().unwrap();
+    assert_eq!((out_w.status.code(), &out_w.stdout), (out_c.status.code(), &out_c.stdout));
+    assert!(!String::from_utf8_lossy(&out_w.stdout).contains("secret.log"));
+
+    let _ = env.cmd_in(&repo).args(["--zrg-watch-internal", "--stop-all"]).output();
+}
+
+/// Parallel intra-file search matches sequential `-j1` byte-for-byte and honors late binary NULs.
+#[cfg(unix)]
+#[test]
+fn parallel_intra_file_arena_dense_and_late_nul_parity() {
+    let env = TestEnv::new("zrg_parallel_file");
+    let root = env.path("logs");
+    fs::create_dir_all(&root).unwrap();
+    let log_path = root.join("service.log");
+    let mut buf = String::with_capacity(1_800_000);
+    for idx in 0..28_000usize {
+        if idx == 3_300 {
+            buf.push_str(&"X".repeat(42_000));
+            buf.push_str(" SPARSE_ARENA_TOKEN boundary_crossing\n");
+        } else if idx % 1_750 == 17 {
+            buf.push_str(&format!("row={idx} DENSE_COMMON_ROW SPARSE_ARENA_TOKEN hit\n"));
+        } else {
+            buf.push_str(&format!("row={idx} DENSE_COMMON_ROW steady_state_ok_payload_0123456789\n"));
+        }
+    }
+    fs::write(&log_path, buf.as_bytes()).unwrap();
+    let p_str = log_path.to_str().unwrap();
+
+    for flags in [
+        &["-n", "-b", "--color=never", "SPARSE_ARENA_TOKEN", p_str][..],
+        &["-c", "SPARSE_ARENA_TOKEN", p_str],
+        &["-n", "-b", "--color=never", "DENSE_COMMON_ROW", p_str],
+        &["-c", "DENSE_COMMON_ROW", p_str],
+        &["-l", "DENSE_COMMON_ROW", p_str],
+    ] {
+        let par = env.cmd_in(&root).arg("-j8").args(flags).output().unwrap();
+        let seq = env.cmd_in(&root).arg("-j1").args(flags).output().unwrap();
+        assert_eq!((par.status.code(), &par.stdout, &par.stderr), (seq.status.code(), &seq.stdout, &seq.stderr), "{flags:?}");
+    }
+
+    let strip_timing = |raw: &[u8]| -> Vec<serde_json::Value> {
+        String::from_utf8_lossy(raw)
+            .lines()
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                if let Some(data) = v.get_mut("data").and_then(|d| d.as_object_mut()) {
+                    data.remove("elapsed_total");
+                    if let Some(st) = data.get_mut("stats").and_then(|s| s.as_object_mut()) {
+                        st.remove("elapsed");
+                    }
+                }
+                v
+            })
+            .collect()
+    };
+    let par_j = env.cmd_in(&root).args(["-j8", "--json", "SPARSE_ARENA_TOKEN", p_str]).output().unwrap();
+    let seq_j = env.cmd_in(&root).args(["-j1", "--json", "SPARSE_ARENA_TOKEN", p_str]).output().unwrap();
+    assert_eq!((par_j.status.code(), strip_timing(&par_j.stdout)), (seq_j.status.code(), strip_timing(&seq_j.stdout)));
+
+    let late_dir = env.path("late_nul");
+    fs::create_dir_all(&late_dir).unwrap();
+    let mut payload = vec![b'a'; 4_500_000];
+    for pos in (79..payload.len()).step_by(80) {
+        payload[pos] = b'\n';
+    }
+    payload[2_350_010] = 0;
+    let needle = b"\nLATE_NUL_RACE_NEEDLE_991\n";
+    payload[4_250_000..4_250_000 + needle.len()].copy_from_slice(needle);
+    fs::write(late_dir.join("late_nul.log"), &payload).unwrap();
+    let late_s = late_dir.to_str().unwrap();
+    let suppressed = env.run_in(env.dir.path(), &["--no-index", "--sort", "path", "-l", "LATE_NUL_RACE_NEEDLE_991", late_s]);
+    assert_eq!((suppressed.status.code(), suppressed.stdout.is_empty()), (Some(1), true));
+    assert_eq!(env.run_in(env.dir.path(), &["--no-index", "--sort", "path", "-a", "-l", "LATE_NUL_RACE_NEEDLE_991", late_s]).status.code(), Some(0));
+}

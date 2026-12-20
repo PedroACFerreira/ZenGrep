@@ -15,6 +15,7 @@ prime
 parts
 *.snap
 *.pyc
+__pycache__/
 ripgrep*_source.tar.bz2
 
 # Cargo timings
