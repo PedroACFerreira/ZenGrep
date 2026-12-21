@@ -3,8 +3,7 @@
 
   const B = window.ZRG_BENCH;
   const HELP = window.ZRG_HELP || {};
-  const CHAPTERS = window.ZRG_CHAPTERS || [];
-  const READING = window.ZRG_READING_LIST || [];
+  const PILLARS = window.ZRG_PILLARS || [];
   const FILES = window.ZRG_REPO_FILES || [];
 
   const INSTALL_SCRIPT_URL = "https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.sh";
@@ -12,57 +11,24 @@
 
   const state = {
     theme: document.documentElement.getAttribute("data-theme") || "dark",
-    layer: document.documentElement.getAttribute("data-layer") || "plain",
     view: "guide",
-    pipeIdx: 0,
-    corpus: "log256m",
+    qinst: "auto",
+    corpus: "repo50k",
     metric: "wall",
     crossoverAxis: "files",
     panel4Tab: "matrix",
-    os: "linux-avx512",
     method: "script",
-    shell: "bash",
     mode: "full",
     agents: {
       claude: true,
       cursor: true,
       codex: true,
       antigravity: true,
-      opencode: false,
-      grok: false,
-      aider: false
+      grok: true,
+      opencode: true
     },
-    editor: "none",
-    telemetry: false,
     activeFileIdx: 0,
     activeHelpBtn: null
-  };
-
-  const SHELL_PROFILES = {
-    bash: {
-      rc: "~/.zshrc or ~/.bashrc",
-      pathLine: 'export PATH="$HOME/.local/bin:$PATH"',
-      optLine: (on) => on
-        ? "# Opt in to local-only TSV latency stats (~/.cache/zrg/telemetry)\nexport ZRG_TELEMETRY=1"
-        : "# Local timing stats are off by default (set 1 to opt in)\nexport ZRG_TELEMETRY=0",
-      alias: (k, v) => `alias ${k}='${v}'`
-    },
-    fish: {
-      rc: "~/.config/fish/conf.d/zengrep.fish",
-      pathLine: "fish_add_path --prepend ~/.local/bin",
-      optLine: (on) => on
-        ? "# Opt in to local-only TSV latency stats (~/.cache/zrg/telemetry)\nset -gx ZRG_TELEMETRY 1"
-        : "# Local timing stats are off by default (set 1 to opt in)\nset -gx ZRG_TELEMETRY 0",
-      alias: (k, v) => `alias ${k} '${v}'`
-    },
-    nu: {
-      rc: "~/.config/nushell/env.nu",
-      pathLine: '$env.PATH = ($env.PATH | split row (char esep) | prepend ($nu.home-path | path join ".local" "bin"))',
-      optLine: (on) => on
-        ? '# Opt in to local-only TSV latency stats (~/.cache/zrg/telemetry)\n$env.ZRG_TELEMETRY = "1"'
-        : '# Local timing stats are off by default (set 1 to opt in)\n$env.ZRG_TELEMETRY = "0"',
-      alias: (k, v) => `alias ${k} = ${v}`
-    }
   };
 
   function esc(str) {
@@ -75,15 +41,15 @@
 
   function helpBtn(key, customLabel) {
     if (!key || !HELP[key]) return "";
-    const label = customLabel || `Plain-English explanation: ${HELP[key].title}`;
+    const label = customLabel || HELP[key].title;
     return `<button type="button" class="help-btn" data-help="${esc(key)}" aria-expanded="false" aria-controls="help-popover" aria-label="${esc(label)}"><span class="help-dot" aria-hidden="true">?</span></button>`;
   }
 
   function copyText(text, btn) {
     const prev = btn.textContent;
     const done = () => {
-      btn.textContent = "Copied!";
-      setTimeout(() => { btn.textContent = prev; }, 1400);
+      btn.textContent = "Copied";
+      setTimeout(() => { btn.textContent = prev; }, 1200);
     };
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(text).then(done).catch(() => fallbackCopy(text, done));
@@ -104,9 +70,8 @@
     cb();
   }
 
-  function tableHtml(headers, bodyRowsHtml, wrapScroll) {
-    const tbl = `<table class="data-tbl"><thead><tr>${headers.join("")}</tr></thead><tbody>${bodyRowsHtml}</tbody></table>`;
-    return wrapScroll ? `<div class="table-scroll" tabindex="0">${tbl}</div>` : tbl;
+  function tableHtml(headers, bodyRowsHtml) {
+    return `<div class="table-scroll" tabindex="0"><table class="data-tbl"><thead><tr>${headers.join("")}</tr></thead><tbody>${bodyRowsHtml}</tbody></table></div>`;
   }
 
   function barRowsHtml(rows, unitSuffix, minPct) {
@@ -118,7 +83,7 @@
       return `<div class="bar-row">
         <div class="bar-meta">
           <span class="bar-name">${esc(r.name)}${r.help ? helpBtn(r.help) : ""}</span>
-          <span class="bar-val ${valCls}"><strong>${r.val.toLocaleString()} ${unitSuffix}</strong> (${esc(r.tag)})</span>
+          <span class="bar-val ${valCls}"><strong>${r.val.toLocaleString()} ${unitSuffix}</strong> <span class="bar-tag">${esc(r.tag)}</span></span>
         </div>
         <div class="bar-track"><div class="bar-fill ${cls}" style="width:${pct}%"></div></div>
       </div>`;
@@ -126,7 +91,7 @@
   }
 
   function svgLineChart(opts) {
-    const W = 560, H = 228, padL = 52, padR = 66, padT = 18, padB = 34;
+    const W = 560, H = 228, padL = 52, padR = 68, padT = 18, padB = 34;
     const plotW = W - padL - padR, plotH = H - padT - padB;
     const n = opts.xLabels.length;
     const xAt = (i) => padL + (i / (n - 1)) * plotW;
@@ -139,7 +104,7 @@
     }).join("");
 
     const xTicks = opts.xLabels.map((lbl, i) =>
-      `<text x="${xAt(i).toFixed(1)}" y="${H - 9}" text-anchor="middle" fill="currentColor" opacity="0.80">${esc(lbl)}</text>`
+      `<text x="${xAt(i).toFixed(1)}" y="${H - 9}" text-anchor="middle" fill="currentColor" opacity="0.82">${esc(lbl)}</text>`
     ).join("");
 
     const extra = opts.refLine
@@ -188,19 +153,16 @@
 
     document.getElementById("help-pop-title").textContent = item.title;
     document.getElementById("help-pop-body").textContent = item.body;
-    const analogyEl = document.getElementById("help-pop-analogy");
-    analogyEl.textContent = item.analogy ? `Everyday picture: ${item.analogy}` : "";
-    analogyEl.style.display = item.analogy ? "block" : "none";
     document.getElementById("help-pop-term").textContent = item.term || "";
 
     pop.hidden = false;
     const rect = btn.getBoundingClientRect();
-    const popW = Math.min(350, window.innerWidth - 24);
+    const popW = Math.min(320, window.innerWidth - 24);
     let left = rect.left + rect.width / 2 - popW / 2;
     left = Math.max(12, Math.min(window.innerWidth - popW - 12, left));
-    const popH = pop.offsetHeight || 190;
-    let top = rect.bottom + 9;
-    if (top + popH > window.innerHeight - 12) top = Math.max(12, rect.top - popH - 9);
+    const popH = pop.offsetHeight || 130;
+    let top = rect.bottom + 8;
+    if (top + popH > window.innerHeight - 12) top = Math.max(12, rect.top - popH - 8);
     pop.style.left = `${left}px`;
     pop.style.top = `${top}px`;
   }
@@ -211,17 +173,6 @@
     try { localStorage.setItem("zrg_theme", t); } catch (_) {}
     const btn = document.getElementById("theme-toggle");
     if (btn) btn.textContent = t === "dark" ? "Paper Light" : "Dark Mode";
-  }
-
-  function applyLayer(layer) {
-    state.layer = layer;
-    document.documentElement.setAttribute("data-layer", layer);
-    try { localStorage.setItem("zrg_layer_v2", layer); } catch (_) {}
-    document.querySelectorAll("[data-layer-btn]").forEach((b) => {
-      const on = b.getAttribute("data-layer-btn") === layer;
-      b.classList.toggle("active", on);
-      b.setAttribute("aria-pressed", String(on));
-    });
   }
 
   function applyView(v) {
@@ -239,51 +190,44 @@
     window.scrollTo({ top: 0, behavior: "smooth" });
   }
 
-  function renderPipeline() {
-    const wrap = document.getElementById("pipe-stage-list");
-    const detail = document.getElementById("pipe-stage-detail");
-    if (!wrap || !detail) return;
-    wrap.innerHTML = B.pipelineStages.map((s, i) => `
-      <div class="pipe-stage-row">
-        <button type="button" class="pipe-stage ${i === state.pipeIdx ? "active" : ""}" aria-pressed="${i === state.pipeIdx}" data-pipe-idx="${i}">
-          <div class="pipe-stage-top">
-            <span class="pipe-stage-name">${esc(s.num)}: ${esc(s.name)}</span>
-            <span class="pipe-stage-metric">${esc(s.metric)}</span>
-          </div>
-          <div class="pipe-stage-desc">${esc(s.short)}</div>
-        </button>
-        ${helpBtn(s.helpKey)}
-      </div>`).join("");
-    const cur = B.pipelineStages[state.pipeIdx];
-    detail.innerHTML = `<strong style="color:var(--text);">${esc(cur.num)} - ${esc(cur.name)}:</strong> ${esc(cur.detail)}`;
+  function renderQuickInstall() {
+    const pre = document.getElementById("quick-install-pre");
+    if (!pre) return;
+    const map = {
+      auto: `curl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --auto\n# Wires zrg, rg, grep & coding agents (1-line --uninstall restores originals)`,
+      zrg: `curl -fsSL ${INSTALL_SCRIPT_URL} | bash\n# Installs zrg side-by-side (leaves rg, grep & coding agents untouched)`,
+      brew: `brew tap pedroacferreira/zengrep https://github.com/${REPO_SLUG}\nbrew install --HEAD pedroacferreira/zengrep/zengrep`,
+      nix: `nix profile install github:${REPO_SLUG}`
+    };
+    pre.textContent = map[state.qinst] || map.auto;
+    document.querySelectorAll("[data-qinst]").forEach((b) => {
+      const on = b.getAttribute("data-qinst") === state.qinst;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
   }
 
-  function renderFindingStrip() {
-    const strip = document.getElementById("finding-strip");
-    if (!strip || !CHAPTERS.length) return;
-    strip.innerHTML = CHAPTERS.map((c) => `
-      <button type="button" class="finding-card" data-ch-jump="${esc(c.num)}">
-        <div>
-          <div class="finding-top" style="color:${c.color};">
-            <span class="finding-num">STORY ${esc(c.num)}</span>
-            <span class="finding-stat">${esc(c.stat)}</span>
-          </div>
-          <div class="finding-title" style="margin-top:6px;">${esc(c.headline)}</div>
-        </div>
-        <div class="finding-copy">${esc(c.statSub)} -&gt; Read story</div>
-      </button>`).join("");
+  function renderPillars() {
+    const wrap = document.getElementById("pillars-container");
+    if (!wrap || !PILLARS.length) return;
+    wrap.innerHTML = PILLARS.map((p) => `<article class="pillar-card">
+      <div class="pillar-head">
+        <h3 class="pillar-title">${esc(p.title)}</h3>
+        <span class="pillar-stat">${esc(p.stat)}</span>
+      </div>
+      <p class="pillar-desc">${esc(p.desc)}</p>
+      <div class="svg-wrap">${p.svg}</div>
+    </article>`).join("");
   }
 
   function renderPairedBars() {
     const container = document.getElementById("paired-bar-container");
     const noteEl = document.getElementById("bar-chart-note");
-    const mHelp = document.getElementById("metric-help-btn");
     if (!container) return;
 
     const cData = B.pairedBars[state.corpus];
     const mData = cData[state.metric];
-    if (noteEl) noteEl.textContent = `${cData.label} - ${mData.unit}. ${cData.note || ""}`;
-    if (mHelp) mHelp.setAttribute("data-help", `metric-${state.metric}`);
+    if (noteEl) noteEl.textContent = `${cData.label} / ${mData.unit}. ${cData.note || ""}`;
     container.innerHTML = barRowsHtml(mData.rows, state.metric === "rss" ? "MiB" : "ms", 1.8);
 
     document.querySelectorAll("[data-corpus]").forEach((b) => {
@@ -302,8 +246,34 @@
     const wrap = document.getElementById("crossover-svg-wrap");
     const sub = document.getElementById("crossover-sub");
     const leg = document.getElementById("crossover-legend");
-    const tblWrap = document.getElementById("crossover-table-wrap");
     if (!wrap) return;
+
+    document.querySelectorAll("[data-cross]").forEach((b) => {
+      const on = b.getAttribute("data-cross") === state.crossoverAxis;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", String(on));
+    });
+
+    if (state.crossoverAxis === "roof") {
+      const data = B.roofline;
+      const series = [
+        { name: "zrg (AVX-512)", color: "var(--accent)", width: 2.9, dotR: 3.5, vals: data.map((d) => d.avx512), endFmt: (v) => `${v}G/s`, endDy: 10 },
+        { name: "zrg (AVX2)", color: "var(--series-2)", width: 2.3, dash: "5 3", dotR: 3.5, vals: data.map((d) => d.avx2), endFmt: (v) => `${v}G/s`, endDy: -4 },
+        { name: "ripgrep 16.0", color: "var(--series-4)", width: 2.2, dotR: 3.5, vals: data.map((d) => d.stock), endFmt: (v) => `${v}G/s`, endDy: 4 }
+      ];
+      if (sub) sub.textContent = "Throughput across CPU cores (GiB/s, higher wins)";
+      if (leg) leg.innerHTML = legendHtml(series);
+      wrap.innerHTML = svgLineChart({
+        ariaLabel: "Throughput in GiB/s across CPU cores",
+        xLabels: data.map((d) => d.threads),
+        maxY: 38,
+        yTicks: [0, 10, 20, 30, 35],
+        yUnit: "G",
+        refLine: { val: 34.9, label: "DDR5 RAM Ceiling (~35 GiB/s)" },
+        series: series
+      });
+      return;
+    }
 
     const cfg = B.scaleCurves[state.crossoverAxis];
     if (sub) sub.textContent = cfg.title;
@@ -320,57 +290,9 @@
       xLabels: cfg.xLabels,
       maxY: cfg.maxY,
       yTicks: cfg.yTicks,
-      yUnit: " ms",
+      yUnit: "ms",
       series: series
     });
-    if (tblWrap) {
-      const hdrs = ["<th>Tool</th>"].concat(cfg.xLabels.map((l) => `<th class="num">${esc(l)}</th>`));
-      const rows = cfg.series.map((s) => `<tr class="${s.key === "zrg" ? "highlight" : ""}">
-        <td>${esc(s.name)}</td>
-        ${s.vals.map((v) => `<td class="num">${v.toFixed(2)} ms</td>`).join("")}
-      </tr>`).join("");
-      tblWrap.innerHTML = tableHtml(hdrs, rows, false);
-    }
-    document.querySelectorAll("[data-cross]").forEach((b) => {
-      const on = b.getAttribute("data-cross") === state.crossoverAxis;
-      b.classList.toggle("active", on);
-      b.setAttribute("aria-pressed", String(on));
-    });
-  }
-
-  function renderRoofline() {
-    const wrap = document.getElementById("roofline-svg-wrap");
-    const tblWrap = document.getElementById("roofline-table-wrap");
-    if (!wrap) return;
-    const data = B.roofline;
-    const series = [
-      { name: "ZenGrep (Desktop AVX-512)", color: "var(--accent)", width: 2.9, dotR: 3.5, vals: data.map((d) => d.avx512), endFmt: (v) => `${v} GiB/s`, endDy: 10 },
-      { name: "ZenGrep (Laptop AVX2)", color: "var(--series-2)", width: 2.3, dash: "5 3", dotR: 3.5, vals: data.map((d) => d.avx2), endFmt: (v) => `${v} GiB/s`, endDy: -4 },
-      { name: "ripgrep 16.0.0 (rg)", color: "var(--series-4)", width: 2.2, dotR: 3.5, vals: data.map((d) => d.stock), endFmt: (v) => `${v} GiB/s`, endDy: 4 }
-    ];
-    wrap.innerHTML = svgLineChart({
-      ariaLabel: "Reading speed in GiB per second across processor cores",
-      xLabels: data.map((d) => d.threads),
-      maxY: 38,
-      yTicks: [0, 10, 20, 30, 35],
-      yUnit: " GiB/s",
-      refLine: { val: 34.9, label: "DDR5 Memory Bandwidth Ceiling (~33-35 GiB/s)" },
-      series: series
-    }) + `<div class="legend-row" style="margin-top:8px;">${legendHtml(series)}</div>`;
-
-    if (tblWrap) {
-      tblWrap.innerHTML = tableHtml(
-        ["<th>Cores Used</th>", "<th class=\"num\">ripgrep 16.0</th>", "<th class=\"num\">ZenGrep (AVX2)</th>", "<th class=\"num\">ZenGrep (AVX-512)</th>", "<th class=\"num\">RAM (zrg vs rg)</th>"],
-        data.map((d) => `<tr class="${d.threads.includes("8") || d.threads.includes("*") ? "highlight" : ""}">
-          <td>${esc(d.threads)}</td>
-          <td class="num">${d.stock.toFixed(2)} GiB/s</td>
-          <td class="num">${d.avx2.toFixed(2)} GiB/s</td>
-          <td class="num">${d.avx512.toFixed(2)} GiB/s</td>
-          <td class="num">${d.zrgRss.toFixed(1)} vs ${d.stockRss.toFixed(1)} MiB</td>
-        </tr>`).join(""),
-        false
-      );
-    }
   }
 
   function renderPanel4() {
@@ -385,13 +307,13 @@
     if (state.panel4Tab === "matrix") {
       body.innerHTML = tableHtml(
         [
-          "<th>Search Tool</th>",
-          "<th class=\"num\">256 MiB Log</th>",
-          "<th class=\"num\">50k Files</th>",
-          `<th>Live After Edits? ${helpBtn("col-fresh")}</th>`,
-          `<th>Skips Junk? ${helpBtn("col-junk")}</th>`,
-          `<th>Upgrades 'grep'? ${helpBtn("col-ai")}</th>`,
-          `<th>Disk Safety? ${helpBtn("col-disk")}</th>`
+          "<th>Tool</th>",
+          "<th class=\"num\">256M Log</th>",
+          "<th class=\"num\">50k Repo</th>",
+          `<th>Fresh ${helpBtn("col-fresh")}</th>`,
+          `<th>Ignores ${helpBtn("col-junk")}</th>`,
+          `<th>grep ${helpBtn("col-ai")}</th>`,
+          `<th>Guard ${helpBtn("col-disk")}</th>`
         ],
         B.ecosystemMatrix.map((r) => `<tr class="${r.win ? "highlight" : ""}">
           <td>${esc(r.tool)}${r.help ? helpBtn(r.help) : ""}</td>
@@ -401,166 +323,59 @@
           <td>${esc(r.junk)}</td>
           <td><span class="${r.win ? "badge-yes" : "badge-no"}">${esc(r.ai)}</span></td>
           <td><span class="${r.win ? "badge-yes" : "badge-no"}">${esc(r.disk)}</span></td>
-        </tr>`).join(""),
-        true
+        </tr>`).join("")
       );
     } else {
       body.innerHTML = tableHtml(
-        ["<th>Step-by-Step Upgrade (256 MiB &amp; 1 GiB Logs)</th>", "<th class=\"num\">Wait Time</th>", "<th class=\"num\">CPU Effort</th>", "<th class=\"num\">Peak RSS</th>"],
-        B.ablations.map((r, i) => `<tr class="${i === 3 || i === 5 ? "highlight" : ""}">
-          <td>${esc(r.arm)}</td>
-          <td class="num">${r.wallMs.toFixed(2)} ms</td>
-          <td class="num">${r.cpuMs.toFixed(2)} ms</td>
-          <td class="num">${r.rssMib.toFixed(2)} MiB</td>
-        </tr>`).join(""),
-        true
-      );
-    }
-  }
-
-  function renderPanels5And6AndChapters() {
-    const suppWrap = document.getElementById("telemetry-svg-wrap");
-    if (suppWrap) {
-      suppWrap.innerHTML = tableHtml(
-        ["<th>Archived AI-Agent &amp; Editor Workload</th>", "<th class=\"num\">Baseline</th>", "<th class=\"num\">ZenGrep</th>", "<th class=\"num\">Speedup</th>", "<th class=\"num\">RSS (ref -&gt; zrg)</th>"],
+        ["<th>Workload</th>", "<th class=\"num\">Baseline</th>", "<th class=\"num\">zrg</th>", "<th class=\"num\">Gain</th>", "<th class=\"num\">RAM</th>"],
         B.supplementary.map((r) => `<tr class="highlight">
           <td>${esc(r.name)}</td>
           <td class="num">${r.refMs.toFixed(2)} ms</td>
           <td class="num">${r.zrgMs.toFixed(2)} ms</td>
           <td class="num" style="color:var(--accent);font-weight:700;">${esc(r.speedup)}</td>
           <td class="num">${esc(r.ramNote)}</td>
-        </tr>`).join(""),
-        true
+        </tr>`).join("")
       );
-    }
-
-    const roundsWrap = document.getElementById("rounds-table-wrap");
-    if (roundsWrap) {
-      roundsWrap.innerHTML = tableHtml(
-        ["<th>Pillar</th>", "<th>Architectural Mechanism</th>", "<th class=\"num\">Before -&gt; After</th>", "<th class=\"num\">Measured Gain</th>"],
-        B.rounds.map((r) => `<tr>
-          <td><strong>${esc(r.r)}</strong></td>
-          <td>${esc(r.title)}</td>
-          <td class="num">${esc(r.metric)}</td>
-          <td class="num" style="color:var(--accent);font-weight:700;">${esc(r.delta)}</td>
-        </tr>`).join(""),
-        false
-      );
-    }
-
-    const rejEl = document.getElementById("rejected-list");
-    if (rejEl) {
-      rejEl.innerHTML = B.rejected.map((x) =>
-        `<div style="font-size:13px;color:var(--text-soft);"><strong style="color:var(--text);">${esc(x.idea)}:</strong> ${esc(x.result)} -&gt; <em>${esc(x.verdict)}</em></div>`
-      ).join("");
-    }
-
-    const stack = document.getElementById("chapters-container");
-    if (stack) {
-      stack.innerHTML = CHAPTERS.map((c) => `<article class="chapter-card" id="chapter-${esc(c.num)}">
-        <div>
-          <div class="chapter-tag" style="color:${c.color};">${esc(c.kicker)} / ${esc(c.stat)} (${esc(c.statSub)}) ${helpBtn(c.helpKey)}</div>
-          <h3 class="chapter-title">${esc(c.headline)}</h3>
-          <div class="layer-block">
-            <span class="layer-badge">PLAIN ENGLISH</span>
-            <p>${esc(c.plain)}</p>
-          </div>
-          <div class="layer-block layer-tech">
-            <span class="layer-badge">ENGINEER NOTE</span>
-            <p>${esc(c.tech)}</p>
-          </div>
-          <div class="layer-block" style="margin-bottom:0;">
-            <span class="layer-badge" style="color:var(--series-2);">${esc(c.boundaryTitle)}</span>
-            <p>${esc(c.boundaryText)}</p>
-          </div>
-        </div>
-        <div class="svg-wrap">${c.svg}</div>
-      </article>`).join("");
     }
   }
 
   function renderSetupStudio() {
     const outInstall = document.getElementById("setup-cmd-out");
-    const outCfg = document.getElementById("setup-doctor-out");
-    const outEditorCard = document.getElementById("setup-editor-card");
-    const outEditorCmd = document.getElementById("setup-editor-out");
-    if (!outInstall || !outCfg) return;
+    if (!outInstall) return;
 
-    const agentOrder = ["claude", "cursor", "codex", "antigravity", "opencode", "grok", "aider"];
+    const agentOrder = ["claude", "cursor", "codex", "antigravity", "grok", "opencode"];
     const selectedAgents = agentOrder.filter((k) => state.agents[k]);
     const allSelected = selectedAgents.length === agentOrder.length;
-    const telemFlag = state.telemetry ? " --telemetry on" : "";
-
     const cliMode = state.mode === "rg-only" ? "rg-alias" : (state.mode === "standalone" ? "side-by-side" : state.mode);
     const repoDir = REPO_SLUG.split("/")[1];
 
     let installCmd;
     if (state.method === "script") {
-      if (state.mode === "standalone" && selectedAgents.length === 0 && !state.telemetry) {
+      if (state.mode === "standalone" && selectedAgents.length === 0) {
         installCmd = `curl -fsSL ${INSTALL_SCRIPT_URL} | bash`;
-      } else if (state.mode === "full" && allSelected && !state.telemetry) {
+      } else if (state.mode === "full" && allSelected) {
         installCmd = `curl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --auto`;
       } else {
-        const flags = [];
-        if (state.mode === "full") flags.push("--auto");
-        else flags.push(`--mode ${cliMode}`);
+        const flags = state.mode === "full" ? ["--auto"] : [`--mode ${cliMode}`];
         if (selectedAgents.length === 0) flags.push("--agents none");
         else if (allSelected && state.mode !== "full") flags.push("--agents all");
         else if (!allSelected) flags.push(`--agents ${selectedAgents.join(",")}`);
-        if (telemFlag) flags.push("--telemetry on");
         installCmd = `curl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- ${flags.join(" ")}`;
       }
-      installCmd += `\n\n# 1-line undo (restores any *.stock backups untouched):\ncurl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --uninstall`;
+      installCmd += `\n\n# Undo anytime:\ncurl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --uninstall`;
     } else if (state.method === "brew") {
       installCmd = `brew tap pedroacferreira/zengrep https://github.com/${REPO_SLUG}\nbrew install --HEAD pedroacferreira/zengrep/zengrep`;
-      if (selectedAgents.length > 0) installCmd += `\n# Wire installed coding agents to zrg:\nzrg --audit-agents --fix`;
+      if (selectedAgents.length > 0) installCmd += `\nzrg --audit-agents --fix`;
     } else if (state.method === "nix") {
-      installCmd = `nix profile install github:${REPO_SLUG}\n# Or try immediately without installing:\nnix run github:${REPO_SLUG} -- --version`;
+      installCmd = `nix profile install github:${REPO_SLUG}`;
+      if (selectedAgents.length > 0) installCmd += `\nzrg --audit-agents --fix`;
     } else {
       const flags = state.mode === "full" ? ["--auto"] : [`--mode ${cliMode}`];
       if (selectedAgents.length === 0) flags.push("--agents none");
-      else if (allSelected && state.mode !== "full") flags.push("--agents all");
       else if (!allSelected) flags.push(`--agents ${selectedAgents.join(",")}`);
-      if (state.telemetry) flags.push("--telemetry on");
-      installCmd = `git clone https://github.com/${REPO_SLUG}.git && cd ${repoDir}\n./scripts/install.sh ${flags.join(" ")}\n\n# 1-line undo:\n./scripts/install.sh --uninstall`;
+      installCmd = `git clone https://github.com/${REPO_SLUG}.git && cd ${repoDir}\n./scripts/install.sh ${flags.join(" ")}\n\n# Undo:\n./scripts/install.sh --uninstall`;
     }
     outInstall.textContent = installCmd;
-
-    const sp = SHELL_PROFILES[state.shell];
-    const lines = [`# Ensure ~/.local/bin precedes /usr/bin (${sp.rc})`, sp.pathLine, sp.optLine(state.telemetry)];
-    if (state.mode === "standalone") {
-      lines.push("# Optional alias if installing zrg side-by-side:", sp.alias("rg", "zrg"));
-    }
-    lines.push("# Verify SIMD tier, index cache, and agent routing:", "zrg --doctor && zrg --audit-agents");
-    outCfg.textContent = lines.join("\n");
-
-    if (outEditorCard && outEditorCmd) {
-      if (state.editor === "none") {
-        outEditorCard.hidden = true;
-      } else {
-        outEditorCard.hidden = false;
-        const headSpan = outEditorCard.querySelector(".code-head span");
-        if (headSpan) {
-          headSpan.textContent = state.editor === "nvim" ? "NEOVIM TELESCOPE CONFIG (INIT.LUA)" : "FZF SHELL PICKER CONFIG";
-        }
-        outEditorCmd.textContent = state.editor === "nvim"
-          ? `-- ~/.config/nvim/lua/plugins/telescope.lua\nrequire("telescope").setup({\n  defaults = {\n    vimgrep_arguments = {\n      "zrg", "--color=never", "--no-heading",\n      "--with-filename", "--line-number", "--column", "--smart-case"\n    }\n  }\n})`
-          : `# Fast catalog-backed file picker powered by ZenGrep\nexport FZF_DEFAULT_COMMAND='zrg --files --hidden --glob "!.git"'\nexport FZF_CTRL_T_COMMAND="$FZF_DEFAULT_COMMAND"`;
-      }
-    }
-  }
-
-  function renderBib() {
-    const grid = document.getElementById("bib-container");
-    if (!grid) return;
-    grid.innerHTML = READING.map((b) => `<div class="bib-item">
-      <div class="bib-idx">[${esc(b.idx)}]</div>
-      <div>
-        <div class="bib-cite">${esc(b.cite)}</div>
-        <div class="bib-note">${esc(b.note)}</div>
-        <div class="bib-url"><a href="${esc(b.url)}" target="_blank" rel="noopener noreferrer">${esc(b.url)}</a></div>
-      </div>
-    </div>`).join("");
   }
 
   function renderRepoExplorer() {
@@ -578,10 +393,9 @@
     const pathEl = document.getElementById("gh-current-path");
     const bodyEl = document.getElementById("gh-viewer-body");
     if (!f || !pathEl || !bodyEl) return;
-    const meta = f.truncated
-      ? `${f.path} (first ${f.content.split("\n").length} of ${f.total_lines} lines - ${f.tag})`
-      : `${f.path} (${f.total_lines} lines - ${f.tag})`;
-    pathEl.textContent = meta;
+    pathEl.textContent = f.truncated
+      ? `${f.path} (${f.content.split("\n").length}/${f.total_lines} lines)`
+      : `${f.path} (${f.total_lines} lines)`;
     bodyEl.innerHTML = `<pre class="code-pre" tabindex="0">${esc(f.content)}</pre>`;
   }
 
@@ -603,34 +417,24 @@
 
     if (t.closest("#theme-toggle")) {
       applyTheme(state.theme === "dark" ? "light" : "dark");
-    } else if (t.closest("[data-layer-btn]")) {
-      applyLayer(t.closest("[data-layer-btn]").getAttribute("data-layer-btn"));
     } else if (t.closest("[data-view-btn]")) {
       applyView(t.closest("[data-view-btn]").getAttribute("data-view-btn"));
     } else if (t.closest("[data-jump]")) {
-      const raw = t.closest("[data-jump]").getAttribute("data-jump");
-      const id = raw.replace(/^#/, "");
+      const id = t.closest("[data-jump]").getAttribute("data-jump").replace(/^#/, "");
       if (state.view !== "guide") applyView("guide");
       setTimeout(() => {
         const sec = document.getElementById(id);
         if (sec) sec.scrollIntoView({ behavior: "smooth" });
       }, 20);
-    } else if (t.closest("[data-ch-jump]")) {
-      const num = t.closest("[data-ch-jump]").getAttribute("data-ch-jump");
-      if (state.view !== "guide") applyView("guide");
-      setTimeout(() => {
-        const card = document.getElementById(`chapter-${num}`);
-        if (card) card.scrollIntoView({ behavior: "smooth", block: "center" });
-      }, 30);
     } else if (t.closest("[data-open-gh]")) {
       const wantPath = t.closest("[data-open-gh]").getAttribute("data-open-gh");
       const idx = FILES.findIndex((f) => f.path === wantPath);
       if (idx >= 0) state.activeFileIdx = idx;
       renderRepoExplorer();
       applyView("github");
-    } else if (t.closest("[data-pipe-idx]")) {
-      state.pipeIdx = Number(t.closest("[data-pipe-idx]").getAttribute("data-pipe-idx"));
-      renderPipeline();
+    } else if (t.closest("[data-qinst]")) {
+      state.qinst = t.closest("[data-qinst]").getAttribute("data-qinst");
+      renderQuickInstall();
     } else if (t.closest("[data-corpus]")) {
       state.corpus = t.closest("[data-corpus]").getAttribute("data-corpus");
       renderPairedBars();
@@ -660,22 +464,6 @@
       btn.classList.toggle("active", state.agents[ag]);
       btn.setAttribute("aria-pressed", String(state.agents[ag]));
       renderSetupStudio();
-    } else if (t.closest("[data-editor]")) {
-      const btn = t.closest("[data-editor]");
-      state.editor = btn.getAttribute("data-editor");
-      document.querySelectorAll("[data-editor]").forEach((c) => {
-        const on = c === btn;
-        c.classList.toggle("active", on);
-        c.setAttribute("aria-pressed", String(on));
-      });
-      renderSetupStudio();
-    } else if (t.closest("#toggle-telem-chip")) {
-      const btn = t.closest("#toggle-telem-chip");
-      state.telemetry = !state.telemetry;
-      btn.classList.toggle("active", state.telemetry);
-      btn.setAttribute("aria-pressed", String(state.telemetry));
-      btn.textContent = state.telemetry ? "Local Speed Log: On" : "Local Speed Log: Off";
-      renderSetupStudio();
     } else if (t.closest("[data-copy-target]")) {
       const btn = t.closest("[data-copy-target]");
       const src = document.getElementById(btn.getAttribute("data-copy-target"));
@@ -691,16 +479,13 @@
 
   function injectStaticHelpButtons() {
     document.querySelectorAll("[data-help-slot]").forEach((slot) => {
-      const key = slot.getAttribute("data-help-slot");
-      const label = slot.getAttribute("data-help-label");
-      slot.outerHTML = helpBtn(key, label);
+      slot.outerHTML = helpBtn(slot.getAttribute("data-help-slot"), slot.getAttribute("data-help-label"));
     });
   }
 
   function init() {
     injectStaticHelpButtons();
     applyTheme(state.theme);
-    applyLayer(state.layer);
 
     document.addEventListener("click", handleDocumentClick);
     document.addEventListener("keydown", (e) => {
@@ -710,15 +495,12 @@
       if (state.activeHelpBtn) closeHelpPopover();
     }, { passive: true });
 
-    renderPipeline();
-    renderFindingStrip();
+    renderQuickInstall();
     renderPairedBars();
+    renderPillars();
     renderCrossover();
-    renderRoofline();
     renderPanel4();
-    renderPanels5And6AndChapters();
     renderSetupStudio();
-    renderBib();
     renderRepoExplorer();
   }
 

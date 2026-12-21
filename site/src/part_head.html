@@ -1,26 +1,25 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark" data-layer="plain">
+<html lang="en" data-theme="dark">
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>ZenGrep - Plain-English Guide &amp; All-Tool Speed Comparison</title>
-  <meta name="description" content="ZenGrep (zrg): drop-in ripgrep 16.0.0 and grep replacement. Up to 51x faster on multi-branch logs, ~1 ms warm repo search, lower RAM than ripgrep across every benchmark, and one-command wiring for Claude Code, Cursor, Codex, Antigravity, Grok CLI, and OpenCode.">
+  <title>ZenGrep (zrg) - Drop-in ripgrep that remembers your repo</title>
+  <meta name="description" content="ZenGrep (zrg): drop-in ripgrep 16.0.0. 1.38 ms repeat searches on 50k files, 50x faster 1 GiB multi-word logs in 8.4 MiB RAM, and 1-command wiring for Claude Code, Cursor, Codex, Antigravity, Grok CLI, and OpenCode.">
   <meta property="og:type" content="website">
-  <meta property="og:title" content="ZenGrep (zrg) - Drop-in ripgrep 16.0.0 &amp; grep at a fraction of the wait">
-  <meta property="og:description" content="26 ms on 1 GiB logs (8.4 MiB RAM), 1.38 ms warm search on 50k-file repos (5.7 MiB RAM), 6.7 MiB multiline binary-pack RAM, and automatic wiring for Claude Code, Cursor, Codex, Antigravity, Grok CLI, and OpenCode.">
+  <meta property="og:title" content="ZenGrep (zrg) - Drop-in ripgrep that remembers your repo">
+  <meta property="og:description" content="1.38 ms repeat search on 50k files, 26 ms on 1 GiB logs in 8.4 MiB RAM, and 1-command wiring for Claude Code, Cursor, Codex, Antigravity, Grok CLI, and OpenCode.">
   <meta property="og:url" content="https://github.com/PedroACFerreira/ZenGrep">
   <meta property="og:image" content="https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/assets/brand/social-card-dark.png">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="ZenGrep (zrg) - Drop-in ripgrep 16.0.0 &amp; grep">
-  <meta name="twitter:description" content="26 ms on 1 GiB logs, ~1 ms warm search on 50k-file repos, lower RAM than ripgrep everywhere, and automatic wiring for Claude Code, Cursor, Codex, Antigravity, Grok CLI, and OpenCode.">
+  <meta name="twitter:title" content="ZenGrep (zrg) - Drop-in ripgrep 16.0.0">
+  <meta name="twitter:description" content="1.38 ms repeat search on 50k files, 26 ms on 1 GiB logs in 8.4 MiB RAM, and 1-command wiring for coding agents.">
   <meta name="twitter:image" content="https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/assets/brand/social-card-dark.png">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='5' fill='%23141615'/%3E%3Cpath fill='%23F3F4F6' d='M4 4 L28 4 L28 7.5 L11 24.5 L28 24.5 L28 28 L4 28 L4 24.5 L21 7.5 L4 7.5 Z'/%3E%3Cpath fill='%23F3F4F6' d='M4 11 L15 11 L11.5 14.5 L4 14.5 Z'/%3E%3Cpath fill='%2378C832' d='M20.5 17.5 L28 17.5 L28 21 L17 21 Z'/%3E%3C/svg%3E">
   <script>
     (function() {
       try {
-        var t = localStorage.getItem("zrg_theme"), l = localStorage.getItem("zrg_layer_v2");
+        var t = localStorage.getItem("zrg_theme");
         if (t === "light" || t === "dark") document.documentElement.setAttribute("data-theme", t);
-        if (l === "both" || l === "plain") document.documentElement.setAttribute("data-layer", l);
       } catch (e) {}
     })();
   </script>
@@ -33,26 +32,19 @@
     <div class="topbar-inner">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path fill="var(--text)" d="M2 2 L30 2 L30 6 L10 26 L30 26 L30 30 L2 30 L2 26 L22 6 L2 6 Z"/><path fill="var(--text)" d="M2 10 L15 10 L11 14 L2 14 Z"/><path fill="var(--accent)" d="M21 18 L30 18 L30 22 L17 22 Z"/></svg></span>
-        <div class="brand-meta">
-          <span class="brand-title">ZENGREP (ZRG) / PLAIN-ENGLISH GUIDE</span>
-          <span class="brand-sub">10 Search Tools Compared / Tap any ? for an instant explainer</span>
-        </div>
+        <span class="brand-title">ZenGrep <span>zrg v16.0.0</span></span>
       </div>
       <div class="nav-controls">
         <div class="seg-group" role="group" aria-label="Switch view">
-          <button type="button" class="seg-btn active" aria-pressed="true" data-view-btn="guide">Plain-English Guide</button>
-          <button type="button" class="seg-btn" aria-pressed="false" data-view-btn="github">Project Files (15)</button>
+          <button type="button" class="seg-btn active" aria-pressed="true" data-view-btn="guide">Overview</button>
+          <button type="button" class="seg-btn" aria-pressed="false" data-view-btn="github">Source (15)</button>
         </div>
-        <nav class="seg-group" aria-label="Jump to section">
-          <button type="button" class="seg-btn" data-jump="#sec-charts">All Tools Compared</button>
-          <button type="button" class="seg-btn" data-jump="#sec-setup">30-Sec Setup</button>
+        <nav class="seg-group" aria-label="Jump">
+          <button type="button" class="seg-btn" data-jump="#sec-scale">Charts</button>
+          <button type="button" class="seg-btn" data-jump="#sec-setup">Setup</button>
         </nav>
-        <div class="seg-group" id="layer-switcher" role="group" aria-label="Explanation level">
-          <button type="button" class="seg-btn active" aria-pressed="true" data-layer-btn="plain">Plain English</button>
-          <button type="button" class="seg-btn" aria-pressed="false" data-layer-btn="both">+ Engineer Notes</button>
-        </div>
-        <span data-help-slot="layer-toggle" data-help-label="Explain reading mode"></span>
-        <button type="button" class="btn-pill" id="theme-toggle" aria-label="Switch color theme">Paper Light</button>
+        <button type="button" class="btn-pill" id="theme-toggle" aria-label="Switch theme">Paper Light</button>
+        <a class="btn-pill accent" href="https://github.com/PedroACFerreira/ZenGrep" target="_blank" rel="noopener noreferrer">GitHub -&gt;</a>
       </div>
     </div>
   </header>
@@ -60,10 +52,9 @@
   <div id="help-popover" class="help-popover" role="dialog" aria-modal="false" aria-labelledby="help-pop-title" hidden>
     <div class="help-pop-head">
       <div class="help-pop-title" id="help-pop-title"></div>
-      <button type="button" class="help-pop-close" id="help-pop-close" aria-label="Close explanation">Close</button>
+      <button type="button" class="help-pop-close" id="help-pop-close" aria-label="Close">x</button>
     </div>
     <div class="help-pop-body" id="help-pop-body"></div>
-    <div class="help-pop-analogy" id="help-pop-analogy"></div>
     <div class="help-pop-term" id="help-pop-term"></div>
   </div>
 
@@ -74,170 +65,102 @@
         <div class="hero-grid">
           <div class="hero-left">
             <div>
-              <div class="eyebrow">
-                <span>WHAT IS ZENGREP? / ZERO JARGON NEEDED</span>
-                <span data-help-slot="what-is-zengrep" data-help-label="Explain what ZenGrep is"></span>
-              </div>
-              <h1 class="hero-h1">Find words across thousands of files or giant text logs up to <em>50x faster</em> (and <em>18x faster</em> on repeat repo searches) using less memory than ripgrep everywhere.</h1>
-              <p class="hero-lead" style="margin-top:12px;">
-                Whenever you or an AI coding assistant looks for a word, error message, or setting on a computer, a small search program has to read through files to find every matching line. ZenGrep is a faster, leaner drop-in upgrade for today's most popular search tools: you don't change how you work, it gives the exact same answers, matches Google Code Search speed while staying live after edits, uses less resident memory than ripgrep across every single benchmark (up to 123x less on 1 GiB logs and 153x less on multiline binary-pack repos), and finishes almost instantly.
-              </p>
+              <h1 class="hero-h1">Drop-in ripgrep that <em>remembers your repo</em>.</h1>
+              <p class="hero-lead">Same flags and output as ripgrep 16.0.0. ~1 ms repeat searches, 50x faster multi-word logs, lower RAM everywhere.</p>
             </div>
+
+            <div class="code-card">
+              <div class="code-head">
+                <div class="seg-group" id="quick-install-tabs" role="group" aria-label="Quick install">
+                  <button type="button" class="seg-btn active" aria-pressed="true" data-qinst="auto">Wire All (--auto)</button>
+                  <button type="button" class="seg-btn" aria-pressed="false" data-qinst="zrg">zrg Only</button>
+                  <button type="button" class="seg-btn" aria-pressed="false" data-qinst="brew">Brew</button>
+                  <button type="button" class="seg-btn" aria-pressed="false" data-qinst="nix">Nix</button>
+                </div>
+                <button type="button" class="btn-pill" data-copy-target="quick-install-pre">Copy</button>
+              </div>
+              <pre class="code-pre" id="quick-install-pre" tabindex="0"></pre>
+            </div>
+
             <div class="kpi-grid">
               <div class="kpi-card">
-                <div class="kpi-head"><div class="kpi-val">50x</div><span data-help-slot="kpi-log" data-help-label="Explain 50x faster log search"></span></div>
-                <div class="kpi-lbl">Faster on giant logs</div><div class="kpi-sub">26.3 ms vs 1,291 ms</div>
+                <div class="kpi-head"><div class="kpi-val">1.38 ms</div><span data-help-slot="kpi-repo" data-help-label="50k repeat search"></span></div>
+                <div class="kpi-lbl">50k-file repeat</div><div class="kpi-sub">vs 24.7 ms rg (18x)</div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-head"><div class="kpi-val">123x</div><span data-help-slot="kpi-ram" data-help-label="Explain 123x less memory"></span></div>
-                <div class="kpi-lbl">Less memory used</div><div class="kpi-sub">8.4 MiB vs 1,029.6 MiB</div>
+                <div class="kpi-head"><div class="kpi-val">50x</div><span data-help-slot="kpi-log" data-help-label="1 GiB log search"></span></div>
+                <div class="kpi-lbl">1 GiB 8-word log</div><div class="kpi-sub">26.3 ms vs 1,291 ms</div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-head"><div class="kpi-val">18x</div><span data-help-slot="kpi-repo" data-help-label="Explain 18x faster repeat project search"></span></div>
-                <div class="kpi-lbl">Repeat 50k-file search</div><div class="kpi-sub">1.38 ms vs 24.7 ms (113x sorted)</div>
+                <div class="kpi-head"><div class="kpi-val">123x</div><span data-help-slot="kpi-ram" data-help-label="Lower memory"></span></div>
+                <div class="kpi-lbl">Less log RAM</div><div class="kpi-sub">8.4 vs 1,030 MiB</div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-head"><div class="kpi-val">85x</div><span data-help-slot="kpi-live" data-help-label="Explain 85x faster binary-pack guard"></span></div>
-                <div class="kpi-lbl">Binary-pack multiline</div><div class="kpi-sub">6.7 MiB vs 1,030.0 MiB</div>
+                <div class="kpi-head"><div class="kpi-val">85x</div><span data-help-slot="kpi-live" data-help-label="Binary-pack guard"></span></div>
+                <div class="kpi-lbl">Binary-pack -U</div><div class="kpi-sub">6.7 vs 1,030 MiB</div>
               </div>
-            </div>
-            <div class="callout">
-              <div class="callout-title">
-                <span>WHY THIS MATTERS SO MUCH FOR AI ASSISTANTS</span>
-                <span data-help-slot="ai-bots" data-help-label="Explain why AI assistants run thousands of searches"></span>
-              </div>
-              <p>Modern AI coding assistants run continuous bursts of recursive searches, sorted file listings, PCRE2 lookarounds, and legacy <code>grep -rn</code> calls while exploring codebases. Making those operations 3x to 50x faster (and up to 224x when sorted) at a fraction of the memory keeps laptops and workstations cool, quiet, and responsive.</p>
             </div>
           </div>
 
           <div class="hero-right">
-            <div>
-              <div class="panel-head">
-                <div>
-                  <div class="eyebrow">HOW ONE SEARCH WORKS / CLICK ANY STEP</div>
-                  <h2 class="panel-title">What happens in the blink after you press Search</h2>
-                </div>
-                <button type="button" class="btn-pill accent" data-jump="#sec-charts">Compare All 10 Tools -&gt;</button>
-              </div>
-              <div class="pipe-stage-list" id="pipe-stage-list" style="margin-top:12px;"></div>
-            </div>
-            <div class="pipe-detail-box" id="pipe-stage-detail"></div>
-          </div>
-        </div>
-        <div class="finding-strip" id="finding-strip"></div>
-      </div>
-    </section>
-
-    <section class="band" id="sec-charts">
-      <div class="shell">
-        <div class="band-head">
-          <div>
-            <div class="eyebrow">
-              <span>REAL STOPWATCH TESTS / ALL MAJOR SEARCH TOOLS COMPARED</span>
-              <span data-help-slot="chart-1" data-help-label="Explain how all tools were tested fairly"></span>
-            </div>
-            <h2 class="band-title">How ZenGrep stacks up against every popular search tool out there</h2>
-            <p class="band-desc">We tested ZenGrep head-to-head across 5 interleaved runs on the exact same files against ripgrep 16.0.0, ugrep 7.5, GNU grep 3.12, git grep 2.56, The Silver Searcher (ag), Google Code Search, ack, GNU awk, and Python 3.14, verifying full 64-character SHA-256 output parity against ripgrep 16.0.0 and GNU grep 3.12. Tap any <strong>?</strong> next to a tool or chart to learn what it is.</p>
-          </div>
-          <button type="button" class="btn-pill" data-open-gh="bench/ARCHIVED_RESULTS.json">View Raw Timing Data</button>
-        </div>
-
-        <div class="chart-grid-2">
-          <div class="panel">
             <div class="panel-head">
               <div>
-                <h3 class="panel-title"><span>1. Every Search Tool Side-by-Side (Shorter Bar Wins)</span><span data-help-slot="chart-1" data-help-label="Explain Graph 1"></span></h3>
+                <h2 class="panel-title">Head-to-Head Benchmarks</h2>
                 <div class="panel-sub" id="bar-chart-note"></div>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;">
-                <div class="seg-group" id="bar-corpus-tabs" role="group" aria-label="Benchmark workload">
-                  <button type="button" class="seg-btn active" aria-pressed="true" data-corpus="log256m">256 MB Log</button>
-                  <button type="button" class="seg-btn" aria-pressed="false" data-corpus="repo50k">50k Files</button>
-                  <button type="button" class="seg-btn" aria-pressed="false" data-corpus="log1g">1 GB Giant Log</button>
-                  <button type="button" class="seg-btn" aria-pressed="false" data-corpus="subdir50k">12 Subfolders</button>
+                <div class="seg-group" id="bar-corpus-tabs" role="group" aria-label="Workload">
+                  <button type="button" class="seg-btn active" aria-pressed="true" data-corpus="repo50k">50k Repo</button>
+                  <button type="button" class="seg-btn" aria-pressed="false" data-corpus="log256m">256M Log</button>
+                  <button type="button" class="seg-btn" aria-pressed="false" data-corpus="log1g">1G Log</button>
+                  <button type="button" class="seg-btn" aria-pressed="false" data-corpus="subdir50k">Subdirs</button>
                 </div>
-                <div class="seg-group" id="bar-metric-tabs" role="group" aria-label="Measurement metric">
-                  <button type="button" class="seg-btn active" aria-pressed="true" data-metric="wall">Wait Time</button>
-                  <button type="button" class="seg-btn" aria-pressed="false" data-metric="cpu">Processor Effort</button>
-                  <button type="button" class="seg-btn" aria-pressed="false" data-metric="rss">Memory Used</button>
+                <div class="seg-group" id="bar-metric-tabs" role="group" aria-label="Metric">
+                  <button type="button" class="seg-btn active" aria-pressed="true" data-metric="wall">Time</button>
+                  <button type="button" class="seg-btn" aria-pressed="false" data-metric="rss">RAM</button>
+                  <button type="button" class="seg-btn" aria-pressed="false" data-metric="cpu">CPU</button>
                 </div>
-                <button type="button" class="help-btn" id="metric-help-btn" data-help="metric-wall" aria-expanded="false" aria-controls="help-popover" aria-label="Explain selected measurement"><span class="help-dot">?</span></button>
               </div>
             </div>
             <div class="bar-rows" id="paired-bar-container"></div>
           </div>
+        </div>
 
+        <div class="pillar-grid" id="pillars-container"></div>
+      </div>
+    </section>
+
+    <section class="band" id="sec-scale">
+      <div class="shell">
+        <div class="chart-grid-2" style="margin-top:0;">
           <div class="panel">
             <div class="panel-head">
               <div>
-                <h3 class="panel-title"><span>2. How 6 Major Tools Scale from Small to Huge</span><span data-help-slot="chart-2" data-help-label="Explain scaling curves"></span></h3>
+                <h2 class="panel-title">Scaling &amp; Bandwidth</h2>
                 <div class="panel-sub" id="crossover-sub"></div>
               </div>
-              <div class="seg-group" id="crossover-tabs" role="group" aria-label="Scaling axis">
-                <button type="button" class="seg-btn active" aria-pressed="true" data-cross="files">By Project Size (Files)</button>
-                <button type="button" class="seg-btn" aria-pressed="false" data-cross="mib">By Log Size (MB)</button>
+              <div class="seg-group" id="crossover-tabs" role="group" aria-label="Chart view">
+                <button type="button" class="seg-btn active" aria-pressed="true" data-cross="files">Repo Size</button>
+                <button type="button" class="seg-btn" aria-pressed="false" data-cross="mib">Log Size</button>
+                <button type="button" class="seg-btn" aria-pressed="false" data-cross="roof">CPU Cores</button>
               </div>
             </div>
             <div class="legend-row" id="crossover-legend"></div>
             <div class="svg-wrap" id="crossover-svg-wrap"></div>
-            <div class="table-scroll" id="crossover-table-wrap" tabindex="0"></div>
           </div>
 
           <div class="panel">
             <div class="panel-head">
               <div>
-                <h3 class="panel-title"><span>3. Why 4 Processor Cores Beat 32 ("The Memory Highway")</span><span data-help-slot="chart-3" data-help-label="Explain memory highway limit"></span></h3>
-                <div class="panel-sub">Reading speed in GiB/sec as we add processor cores (higher = faster reading)</div>
+                <h2 class="panel-title">Tool Matrix &amp; Workloads</h2>
+                <div class="panel-sub">SHA-256 verified output across all runs</div>
+              </div>
+              <div class="seg-group" id="panel4-tabs" role="group" aria-label="Table mode">
+                <button type="button" class="seg-btn active" aria-pressed="true" data-p4="matrix">8-Tool Matrix</button>
+                <button type="button" class="seg-btn" aria-pressed="false" data-p4="supp">AI &amp; Editor</button>
               </div>
             </div>
-            <div class="svg-wrap" id="roofline-svg-wrap"></div>
-            <div class="table-scroll" id="roofline-table-wrap" tabindex="0"></div>
-            <div class="callout">
-              <div class="callout-title"><span>256-BIT AVX2 MATCHES 512-BIT AVX-512 BY 8 CORES</span><span data-help-slot="tool-zrg-laptop" data-help-label="Explain AVX2 vs AVX-512 comparison"></span></div>
-              <p>On 1 core (6.57 MiB RSS vs 261.9 MiB), ZenGrep is already over 10x faster than ripgrep. By 8 cores, <strong>both 512-bit AVX-512 and standard 256-bit AVX2 hit the ~33.1-34.9 GiB/sec L2-resident pread RAM ceiling at under 8.4 MiB RAM</strong>, so CPUs without AVX-512 reach the same memory-bandwidth ceiling.</p>
-            </div>
-          </div>
-
-          <div class="panel">
-            <div class="panel-head">
-              <div>
-                <h3 class="panel-title"><span>4. Which Tool Does What? (10-Tool Everyday Scorecard)</span><span data-help-slot="chart-4" data-help-label="Explain 10-tool scorecard"></span></h3>
-                <div class="panel-sub" id="panel4-sub">Speed is only half the story: accuracy after edits and safety matter every day</div>
-              </div>
-              <div class="seg-group" id="panel4-tabs" role="group" aria-label="Scorecard mode">
-                <button type="button" class="seg-btn active" aria-pressed="true" data-p4="matrix">10-Tool Scorecard</button>
-                <button type="button" class="seg-btn" aria-pressed="false" data-p4="ablation">Where Speed Comes From</button>
-              </div>
-            </div>
-            <div id="panel4-body" style="display:flex;flex-direction:column;gap:12px;"></div>
-          </div>
-
-          <div class="panel">
-            <div class="panel-head">
-              <div>
-                <h3 class="panel-title"><span>5. Editor Pickers, Binary Packs, Lookarounds &amp; Old grep</span><span data-help-slot="chart-5" data-help-label="Explain supplementary workloads"></span></h3>
-                <div class="panel-sub">8 archived A/B workloads (5 paired runs each + full 64-char SHA-256 verification)</div>
-              </div>
-            </div>
-            <div id="telemetry-svg-wrap"></div>
-            <div class="callout warn">
-              <div class="callout-title">EVERY NUMBER IS ARCHIVED &amp; REPRODUCIBLE</div>
-              <p>All 8 rows above live in <code>bench/ARCHIVED_RESULTS.json</code> under <code>supplementary_workloads</code> with raw 5-run timing arrays, standalone <code>/usr/bin/time</code> RSS, and offline math verification via <code>python3 bench/reproduce.py --audit</code>.</p>
-            </div>
-          </div>
-
-          <div class="panel">
-            <div class="panel-head">
-              <div>
-                <h3 class="panel-title"><span>6. The 6 Architectural Pillars (Plus 4 Ideas We Rejected)</span><span data-help-slot="chart-6" data-help-label="Explain architectural pillars and rejected ideas"></span></h3>
-                <div class="panel-sub">Keeping falsified experiments visible right alongside the designs that shipped</div>
-              </div>
-            </div>
-            <div class="table-scroll" id="rounds-table-wrap" tabindex="0"></div>
-            <div class="callout">
-              <div class="callout-title">FOUR CLEVER-SOUNDING IDEAS WE TESTED AND THREW AWAY</div>
-              <div id="rejected-list" style="display:flex;flex-direction:column;gap:6px;margin-top:6px;"></div>
-            </div>
+            <div id="panel4-body"></div>
           </div>
         </div>
       </div>
