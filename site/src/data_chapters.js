@@ -16,7 +16,7 @@ window.ZRG_PILLARS = [
     </svg>`
   },
   {
-    stat: "50x",
+    stat: "Up to 50x",
     title: "16-Word SIMD Stencil",
     desc: "AVX-512, AVX2, and NEON scan up to 16 case-folded words in one pass.",
     svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="SIMD multi-word stencil">
@@ -44,7 +44,7 @@ window.ZRG_PILLARS = [
   {
     stat: "6 Agents",
     title: "Agent & Grep Wiring",
-    desc: "Backs up bundled agent rg, accelerates grep -rn 5.6x, blocks / crawls.",
+    desc: "Backs up bundled agent rg, speeds up grep -rn up to 5.6x, blocks / crawls.",
     svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="Agent and grep routing">
       <rect x="8" y="34" width="106" height="48" rx="6" fill="none" stroke="currentColor" opacity="0.4"/>
       <text x="18" y="55" fill="currentColor" font-weight="bold">Agents + grep</text>
