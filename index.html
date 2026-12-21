@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ZenGrep (zrg) - Drop-in ripgrep that remembers your repo</title>
-  <meta name="description" content="ZenGrep (zrg): drop-in ripgrep 16.0.0. 1.38 ms repeat searches on 50k files, 50x faster 1 GiB multi-word logs in 8.4 MiB RAM, and 1-command wiring for Claude Code, Cursor, Codex, Antigravity, Grok CLI, and OpenCode.">
+  <meta name="description" content="ZenGrep (zrg): drop-in ripgrep 16.0.0. Up to 18x faster repeat searches on 50k files, up to 50x faster multi-word logs, up to 123x less RAM, and 1-command wiring for Claude Code, Cursor, Codex, Antigravity, Grok CLI, and OpenCode.">
   <meta property="og:type" content="website">
   <meta property="og:title" content="ZenGrep (zrg) - Drop-in ripgrep that remembers your repo">
   <meta property="og:description" content="1.38 ms repeat search on 50k files, 26 ms on 1 GiB logs in 8.4 MiB RAM, and 1-command wiring for Claude Code, Cursor, Codex, Antigravity, Grok CLI, and OpenCode.">
@@ -287,7 +287,7 @@ h1, h2, h3 {
 .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 9px; }
 .kpi-card { min-width: 0; padding: 11px; display: flex; flex-direction: column; justify-content: space-between; }
 .kpi-head { display: flex; align-items: center; justify-content: space-between; gap: 4px; }
-.kpi-val { font-family: var(--font-mono); font-size: clamp(17px, 1.8vw, 22px); font-weight: 800; color: var(--accent); line-height: 1.15; }
+.kpi-val { font-family: var(--font-mono); font-size: clamp(15px, 1.35vw, 18.5px); font-weight: 800; color: var(--accent); line-height: 1.15; white-space: nowrap; }
 .kpi-lbl { font-size: 12.5px; color: var(--text); font-weight: 700; margin-top: 4px; }
 .kpi-sub { font-size: 12px; color: var(--text-muted); margin-top: 2px; }
 
@@ -471,7 +471,7 @@ pre.code-pre { margin: 0; padding: 11px 13px; overflow-x: auto; font-family: var
           <div class="hero-left">
             <div>
               <h1 class="hero-h1">Drop-in ripgrep that <em>remembers your repo</em>.</h1>
-              <p class="hero-lead">Same flags and output as ripgrep 16.0.0. ~1 ms repeat searches, 50x faster multi-word logs, lower RAM everywhere.</p>
+              <p class="hero-lead">Same flags and output as ripgrep 16.0.0. Up to 18x faster repeat searches, up to 50x faster multi-word logs, up to 123x less RAM.</p>
             </div>
 
             <div class="code-card">
@@ -490,18 +490,18 @@ pre.code-pre { margin: 0; padding: 11px 13px; overflow-x: auto; font-family: var
             <div class="kpi-grid">
               <div class="kpi-card">
                 <div class="kpi-head"><div class="kpi-val">1.38 ms</div><span data-help-slot="kpi-repo" data-help-label="50k repeat search"></span></div>
-                <div class="kpi-lbl">50k-file repeat</div><div class="kpi-sub">vs 24.7 ms rg (18x)</div>
+                <div class="kpi-lbl">50k-file repeat</div><div class="kpi-sub">up to 18x (vs 24.7 ms)</div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-head"><div class="kpi-val">50x</div><span data-help-slot="kpi-log" data-help-label="1 GiB log search"></span></div>
-                <div class="kpi-lbl">1 GiB 8-word log</div><div class="kpi-sub">26.3 ms vs 1,291 ms</div>
+                <div class="kpi-head"><div class="kpi-val">Up to 50x</div><span data-help-slot="kpi-log" data-help-label="1 GiB log search"></span></div>
+                <div class="kpi-lbl">Multi-word logs</div><div class="kpi-sub">26.3 ms vs 1,291 ms (1G)</div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-head"><div class="kpi-val">123x</div><span data-help-slot="kpi-ram" data-help-label="Lower memory"></span></div>
-                <div class="kpi-lbl">Less log RAM</div><div class="kpi-sub">8.4 vs 1,030 MiB</div>
+                <div class="kpi-head"><div class="kpi-val">Up to 123x</div><span data-help-slot="kpi-ram" data-help-label="Lower memory"></span></div>
+                <div class="kpi-lbl">Less log RAM</div><div class="kpi-sub">8.4 vs 1,030 MiB (1G)</div>
               </div>
               <div class="kpi-card">
-                <div class="kpi-head"><div class="kpi-val">85x</div><span data-help-slot="kpi-live" data-help-label="Binary-pack guard"></span></div>
+                <div class="kpi-head"><div class="kpi-val">Up to 85x</div><span data-help-slot="kpi-live" data-help-label="Binary-pack guard"></span></div>
                 <div class="kpi-lbl">Binary-pack -U</div><div class="kpi-sub">6.7 vs 1,030 MiB</div>
               </div>
             </div>
@@ -676,10 +676,10 @@ python3 -B bench/reproduce.py --quick</pre>
   <script>
 /* Short 1-line '?' tooltips. Benchmark data comes from bench/*.json via site/build_singlefile.py. */
 window.ZRG_HELP = {
-  "kpi-repo": { title: "1.38 ms repeat repo search", body: "3.7 MiB trigram index in ~/.cache/zrg paired with an OS file watcher that auto-exits after 15m idle.", term: "ZRGIDX08 + inotify" },
-  "kpi-log": { title: "50x faster multi-word logs", body: "AVX-512, AVX2, and ARM64 NEON check up to 16 case-insensitive words in one pass across sliced pread buffers.", term: "Multi-tier SIMD nibble LUT" },
-  "kpi-ram": { title: "123x less log RAM", body: "Reuses 256 KiB L2-resident pread64 buffers (8.4 MiB RSS) instead of mapping whole 1 GiB files (1,030 MiB).", term: "Chunk-0 probe + 256 KiB pread" },
-  "kpi-live": { title: "85x faster on binary packs", body: "64 KiB early NUL check skips 1 GiB binary blobs before multiline heap allocation (6.7 MiB vs 1,030 MiB).", term: "Early 64 KiB NUL cutoff" },
+  "kpi-repo": { title: "Up to 18x faster repeat repo search", body: "3.7 MiB trigram index in ~/.cache/zrg paired with an OS file watcher that auto-exits after 15m idle (1.38 ms vs 24.7 ms on 50k files).", term: "ZRGIDX08 + inotify" },
+  "kpi-log": { title: "Up to 50x faster multi-word logs", body: "AVX-512, AVX2, and ARM64 NEON check up to 16 case-insensitive words in one pass across sliced pread buffers (26.3 ms vs 1,291 ms on 1 GiB).", term: "Multi-tier SIMD nibble LUT" },
+  "kpi-ram": { title: "Up to 123x less log RAM", body: "Reuses 256 KiB L2-resident pread64 buffers (8.4 MiB RSS) instead of mapping whole 1 GiB files (1,030 MiB).", term: "Chunk-0 probe + 256 KiB pread" },
+  "kpi-live": { title: "Up to 85x faster on binary packs", body: "64 KiB early NUL check skips 1 GiB binary blobs before multiline heap allocation (6.7 MiB vs 1,030 MiB).", term: "Early 64 KiB NUL cutoff" },
   "tool-zrg": { title: "ZenGrep (zrg)", body: "Drop-in ripgrep 16.0.0 with live trigram index, SIMD multi-word prefilter, L2 streaming, and agent wiring.", term: "MIT OR Unlicense" },
   "tool-zrg-laptop": { title: "zrg (AVX2 laptop mode)", body: "256-bit AVX2 hits the same ~33-35 GiB/s memory bandwidth ceiling as AVX-512 by 8 cores.", term: "ZRG_SIMD_TIER=avx2" },
   "tool-rg": { title: "ripgrep 16.0.0", body: "Upstream baseline ZenGrep builds upon with 100% flag and output compatibility.", term: "BurntSushi/ripgrep 16.0.0" },
@@ -718,7 +718,7 @@ window.ZRG_PILLARS = [
     </svg>`
   },
   {
-    stat: "50x",
+    stat: "Up to 50x",
     title: "16-Word SIMD Stencil",
     desc: "AVX-512, AVX2, and NEON scan up to 16 case-folded words in one pass.",
     svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="SIMD multi-word stencil">
@@ -746,7 +746,7 @@ window.ZRG_PILLARS = [
   {
     stat: "6 Agents",
     title: "Agent & Grep Wiring",
-    desc: "Backs up bundled agent rg, accelerates grep -rn 5.6x, blocks / crawls.",
+    desc: "Backs up bundled agent rg, speeds up grep -rn up to 5.6x, blocks / crawls.",
     svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="Agent and grep routing">
       <rect x="8" y="34" width="106" height="48" rx="6" fill="none" stroke="currentColor" opacity="0.4"/>
       <text x="18" y="55" fill="currentColor" font-weight="bold">Agents + grep</text>
