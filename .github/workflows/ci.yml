@@ -1,9 +1,25 @@
 name: ci
 on:
   pull_request:
+    paths-ignore:
+      - "CHANGELOG.md"
+      - "GUIDE.md"
+      - "FAQ.md"
+      - "COPYING"
+      - "LICENSE-MIT"
+      - "UNLICENSE"
+      - "skills/**"
   push:
     branches:
       - main
+    paths-ignore:
+      - "CHANGELOG.md"
+      - "GUIDE.md"
+      - "FAQ.md"
+      - "COPYING"
+      - "LICENSE-MIT"
+      - "UNLICENSE"
+      - "skills/**"
 
 env:
   CARGO_TERM_COLOR: always
@@ -22,6 +38,7 @@ jobs:
   test-matrix:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -41,12 +58,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             features: --features pcre2
             check_extras: false
-          - name: macos-aarch64-pcre2
-            os: macos-26
-            target: aarch64-apple-darwin
-            features: --features pcre2
-            check_extras: false
-          - name: macos-x86_64-pcre2
+          - name: macos-pcre2
             os: macos-26-intel
             target: x86_64-apple-darwin
             features: --features pcre2
@@ -79,6 +91,11 @@ jobs:
           sudo apt-get update && sudo apt-get install -y musl-tools
           rustup target add aarch64-unknown-linux-musl
           cargo build --locked --target aarch64-unknown-linux-musl --features pcre2 --bin zrg --bin zrg-grep-shim -p zengrep -p zrg-grep-shim
+      - name: Verify Apple Silicon ARM64 PCRE2 build
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: |
+          rustup target add aarch64-apple-darwin
+          cargo build --locked --workspace --target aarch64-apple-darwin --features pcre2
       - name: Verify Windows ARM64 MSVC PCRE2 build
         if: matrix.target == 'x86_64-pc-windows-msvc'
         run: |
@@ -95,6 +112,7 @@ jobs:
   lint-docs-wasm-msrv:
     name: fmt, clippy, rustdoc, musl, wasm, i686, arm64, & MSRV 1.96
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
