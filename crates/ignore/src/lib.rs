@@ -50,7 +50,7 @@ use std::path::{Path, PathBuf};
 
 #[doc(hidden)]
 pub use crate::dir::{
-    resolve_verified_git_dirs, verify_submodule_gitdir_for_index,
+    resolve_verified_git_dirs,
 };
 pub use crate::walk::{
     DirEntry, ParallelVisitor, ParallelVisitorBuilder, Walk, WalkBuilder,

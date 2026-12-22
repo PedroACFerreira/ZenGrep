@@ -131,7 +131,7 @@ pub(crate) enum PosDirSpec<'a> {
     Multi(Vec<Vec<u8>>),
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 #[derive(Default)]
 pub(crate) struct WatcherFilterSpec<'a> {
     pub pos_dir: Option<PosDirSpec<'a>>,

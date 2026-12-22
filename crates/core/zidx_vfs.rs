@@ -328,6 +328,7 @@ pub(super) fn spawn_holding_flock(lock_path: &Path, internal_flag: &str, canon_r
     cmd.arg(internal_flag)
         .arg(canon_root)
         .env("ZRG_LOCK_FD", dup_raw.to_string())
+        .env_remove("RUNNER_TRACKING_ID")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -335,6 +336,7 @@ pub(super) fn spawn_holding_flock(lock_path: &Path, internal_flag: &str, canon_r
     let is_bg_build = internal_flag == "--zrg-build-index-internal";
     unsafe {
         cmd.pre_exec(move || {
+            let _ = libc::setsid();
             let fl = libc::fcntl(dup_raw, libc::F_GETFD);
             if fl < 0 || libc::fcntl(dup_raw, libc::F_SETFD, fl & !libc::FD_CLOEXEC) < 0 {
                 return Err(io::Error::last_os_error());
@@ -366,25 +368,20 @@ pub(super) fn acquire_or_adopt_flock(lock_path: &Path, wait_lock: bool) -> io::R
             .and_then(|s| s.trim().parse::<libc::c_int>().ok())
             .filter(|&fd| fd >= 3 && fd != lock_file.as_raw_fd())
         {
-            if let Ok(lm) = lock_file.metadata() {
-                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-                if unsafe { libc::fstat(raw_fd, st.as_mut_ptr()) } == 0 {
-                    let st_ref = unsafe { st.assume_init_ref() };
-                    if (st_ref.st_dev as u64, st_ref.st_ino as u64) == (lm.dev(), lm.ino()) {
-                        unsafe {
-                            let fl = libc::fcntl(raw_fd, libc::F_GETFD);
-                            if fl >= 0 {
-                                let _ = libc::fcntl(raw_fd, libc::F_SETFD, fl | libc::FD_CLOEXEC);
-                            }
-                        }
-                        let adopted = unsafe { File::from_raw_fd(raw_fd) };
-                        drop(lock_file);
-                        return Ok(
-                            (unsafe { libc::flock(adopted.as_raw_fd(), flock_op) } == 0)
-                                .then_some(adopted),
-                        );
-                    }
+            let fl = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+            if fl >= 0 {
+                let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFD, fl | libc::FD_CLOEXEC) };
+                let adopted = unsafe { File::from_raw_fd(raw_fd) };
+                if let (Ok(am), Ok(lm)) = (adopted.metadata(), lock_file.metadata())
+                    && (am.dev(), am.ino()) == (lm.dev(), lm.ino())
+                {
+                    drop(lock_file);
+                    return Ok(
+                        (unsafe { libc::flock(adopted.as_raw_fd(), flock_op) } == 0)
+                            .then_some(adopted),
+                    );
                 }
+                drop(adopted);
             }
         }
     }

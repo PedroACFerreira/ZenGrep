@@ -1074,11 +1074,6 @@ fn trusted_dot_jj(dir: &Path) -> bool {
 }
 
 #[doc(hidden)]
-pub fn verify_submodule_gitdir_for_index(dir: &Path, real_git_dir: &Path) -> bool {
-    verify_submodule_gitdir(dir, real_git_dir)
-}
-
-#[doc(hidden)]
 pub fn resolve_verified_git_dirs(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     resolve_git_dirs(dir, inspect_trusted_dot_git(dir)?).ok()
 }

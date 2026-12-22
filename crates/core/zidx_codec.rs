@@ -348,10 +348,7 @@ fn resolve_rel_or_abs(base: &Path, raw: &Path) -> PathBuf {
 /// WHY: Verifies reciprocal `(st_dev, st_ino)` handshake between `canon_root/.git` and
 /// `<common>/.git/worktrees/<id>/gitdir` plus owner/group-writable ancestor guards so planted
 /// `.git` or `commondir` files cannot probe foreign paths or smuggle excludes.
-fn resolve_verified_worktree_dirs(
-    canon_root: &Path,
-    require_reciprocal: bool,
-) -> Option<(PathBuf, PathBuf)> {
+fn resolve_verified_worktree_dirs(canon_root: &Path) -> Option<(PathBuf, PathBuf)> {
     let euid = unsafe { libc::geteuid() };
     let dot_git = canon_root.join(".git");
     let (txt, dg_dev, dg_ino) = read_bounded_owner_regular_string(&dot_git, 4096)?;
@@ -364,17 +361,13 @@ fn resolve_verified_worktree_dirs(
     if !wt_meta.is_dir() || wt_meta.uid() != euid {
         return None;
     }
-    if require_reciprocal {
-        let (back_txt, _, _) = read_bounded_owner_regular_string(&wt_cand.join("gitdir"), 4096)?;
-        let back_trimmed = back_txt.trim();
-        if back_trimmed.is_empty() {
-            return None;
-        }
-        let bm = fs::symlink_metadata(resolve_rel_or_abs(&wt_cand, Path::new(back_trimmed))).ok()?;
-        if !bm.is_file() || bm.dev() != dg_dev || bm.ino() != dg_ino {
-            return None;
-        }
-    } else if !ignore::gitignore::worktree_backpointer_allows(&wt_cand, &dot_git) {
+    let (back_txt, _, _) = read_bounded_owner_regular_string(&wt_cand.join("gitdir"), 4096)?;
+    let back_trimmed = back_txt.trim();
+    if back_trimmed.is_empty() {
+        return None;
+    }
+    let bm = fs::symlink_metadata(resolve_rel_or_abs(&wt_cand, Path::new(back_trimmed))).ok()?;
+    if !bm.is_file() || bm.dev() != dg_dev || bm.ino() != dg_ino {
         return None;
     }
 
@@ -496,36 +489,14 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
         }
     }
 
-    let dot_git = canon_root.join(".git");
-    let mut effective_git_dir: Option<PathBuf> = None;
-    if let Ok(gm) = fs::symlink_metadata(&dot_git) {
-        if gm.is_dir() {
-            effective_git_dir = Some(dot_git);
-        } else if gm.file_type().is_symlink() {
-            if let Some((common_gd, sym_gd)) = ignore::resolve_verified_git_dirs(canon_root) {
-                mix_meta_stamp(&mut h, b"sym_git_excl", set_probe(&mut probe, &common_gd, "info/exclude"));
-                effective_git_dir = Some(sym_gd);
-            }
-        } else if gm.is_file() && gm.len() <= 4096 {
-            if let Some((wt_gd, common)) = resolve_verified_worktree_dirs(canon_root, false) {
-                mix_meta_stamp(&mut h, b"wt_excl", &wt_gd.join("info/exclude"));
-                mix_meta_stamp(&mut h, b"common_excl", &common.join("info/exclude"));
-                effective_git_dir = Some(wt_gd);
-            } else if let Some((txt, _, _)) = read_bounded_owner_regular_string(&dot_git, 4096)
-                && let Some(gd_t) = txt
-                    .lines()
-                    .find_map(|l| l.trim().strip_prefix("gitdir:"))
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-            {
-                let sub_gd = resolve_rel_or_abs(canon_root, Path::new(gd_t));
-                if ignore::verify_submodule_gitdir_for_index(canon_root, &sub_gd) {
-                    mix_meta_stamp(&mut h, b"submod_excl", &sub_gd.join("info/exclude"));
-                    effective_git_dir = Some(sub_gd);
-                }
-            }
+    // The same resolution the walk uses, so every layout it takes excludes from is covered. A plain
+    // `.git` directory's own `info/exclude` is stamped with the index's other in-tree ignore files.
+    let own_repo = ignore::resolve_verified_git_dirs(canon_root).map(|(common_gd, final_gd)| {
+        if common_gd != canon_root.join(".git") {
+            mix_meta_stamp(&mut h, b"own_excl", &common_gd.join("info/exclude"));
         }
-    }
+        (final_gd, canon_root)
+    });
 
     if let Some(ref xdg) = xdg_cfg {
         mix_meta_stamp(&mut h, b"xdg_git_ig", set_probe(&mut probe, xdg, "git/ignore"));
@@ -539,7 +510,7 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
     if let Some(git_cfg_global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
         hash_gitconfig_excludes(&mut h, Path::new(&git_cfg_global), home.as_deref());
     }
-    let governing = effective_git_dir.map(|gd| (gd, canon_root)).or(enclosing_repo);
+    let governing = own_repo.or(enclosing_repo);
     mix_repo_git_state(
         &mut h,
         governing.as_ref().map(|(gd, _)| gd.as_path()),
@@ -712,7 +683,7 @@ pub(super) struct WorktreeGitPaths {
 }
 
 pub(super) fn resolve_linked_worktree(canon_root: &Path) -> Option<WorktreeGitPaths> {
-    let (wt_gitdir, common_gitdir) = resolve_verified_worktree_dirs(canon_root, true)?;
+    let (wt_gitdir, common_gitdir) = resolve_verified_worktree_dirs(canon_root)?;
     let main_root = common_gitdir.parent()?.to_path_buf();
     if main_root == canon_root
         || crate::safety_guard::is_umbrella_dir(&main_root)

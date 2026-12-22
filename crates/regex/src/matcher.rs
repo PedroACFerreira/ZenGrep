@@ -111,6 +111,7 @@ impl RegexMatcherBuilder {
                 regex: None,
                 fast_line_regex: None,
                 case_fold_prefilter: None,
+                unicode_word_line_term: None,
                 trigram_plan,
                 non_matching_bytes: chir.non_matching_bytes(),
                 gnu_word_regexes: None,
@@ -141,12 +142,19 @@ impl RegexMatcherBuilder {
             InnerLiterals::new(&chir, &regex).one_regex()?
         };
 
+        let unicode_word_line_term = config
+            .line_terminator
+            .map(|lt| lt.as_byte())
+            .filter(|&b| non_matching_bytes.contains(b))
+            .filter(|_| chir.hir().properties().look_set().contains_word_unicode());
+
         Ok(RegexMatcher {
             config,
             plain_literal: None,
             regex: Some(regex),
             fast_line_regex,
             case_fold_prefilter,
+            unicode_word_line_term,
             trigram_plan,
             non_matching_bytes,
             gnu_word_regexes,
@@ -287,6 +295,8 @@ pub struct RegexMatcher {
     regex: Option<Regex>,
     fast_line_regex: Option<Regex>,
     case_fold_prefilter: Option<Avx512CaseFoldPrefilter>,
+    /// The line terminator, when the regex has a Unicode word boundary and cannot match across lines.
+    unicode_word_line_term: Option<u8>,
     trigram_plan: TrigramPlan,
     non_matching_bytes: ByteSet,
     gnu_word_regexes: Option<(Regex, Regex)>,
@@ -654,6 +664,31 @@ impl RegexMatcher {
     }
 }
 
+impl RegexMatcher {
+    /// `shortest_match` for a regex with a Unicode word boundary, in windows of whole lines.
+    ///
+    /// A DFA gives up on such a regex at the first non-ASCII byte, and a much slower engine then
+    /// rescans everything it was handed. No match contains `term`, so windows that stop at one find the
+    /// same match while only those holding non-ASCII text pay for it.
+    fn shortest_match_by_lines(&self, haystack: &[u8], term: u8) -> Option<usize> {
+        const WINDOW: usize = 1024;
+        let re = self.regex.as_ref().unwrap();
+        let mut start = 0;
+        loop {
+            let rest = &haystack[start..];
+            let line_end = rest.get(..WINDOW).and_then(|window| {
+                memchr::memrchr(term, window)
+                    .or_else(|| memchr::memchr(term, &rest[WINDOW..]).map(|i| WINDOW + i))
+            });
+            let end = line_end.map_or(haystack.len(), |i| start + i);
+            if let Some(hm) = re.search_half(&Input::new(haystack).span(start..end)) {
+                return Some(hm.offset());
+            }
+            start += line_end? + 1;
+        }
+    }
+}
+
 impl Matcher for RegexMatcher {
     type Captures = RegexCaptures;
     type Error = NoError;
@@ -827,9 +862,11 @@ impl Matcher for RegexMatcher {
             Some(ref regex) => regex
                 .search_half(&Input::new(haystack))
                 .map(|hm| LineMatchKind::Candidate(hm.offset())),
-            None => {
-                self.shortest_match(haystack)?.map(LineMatchKind::Confirmed)
+            None => match (self.unicode_word_line_term, &self.gnu_word_regexes) {
+                (Some(term), None) => self.shortest_match_by_lines(haystack, term),
+                _ => self.shortest_match(haystack)?,
             }
+            .map(LineMatchKind::Confirmed),
         })
     }
 }
@@ -1037,5 +1074,61 @@ mod tests {
             .unwrap();
         let m = matcher.find_candidate_line(b"afoo ").unwrap().unwrap();
         assert!(matches!(m, LineMatchKind::Candidate(_)));
+    }
+
+    /// Windowed search for Unicode word boundaries reports exactly what one whole-buffer search does.
+    #[test]
+    fn unicode_word_windows_match_whole_buffer() {
+        const ATOMS: [&str; 16] = [
+            "ab", "AB12", "x", "_", " ", " ", "-", "7", "é", "ß9", "“", "\u{4e00}", "\r", "\0", "§ AB12", "foo_bar",
+        ];
+        let rounds: usize = std::env::var("ZRG_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rng = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut hits = 0;
+        for (pat, word) in [
+            (r"\b[A-Z]{2}\d{2}\b", false), (r"\b\d+$", false), (r"^\w+\b", false), (r"\b", false), (r"\B", false),
+            (r"x*\b", false), (r"\bé|\d\b\s", false), (r"[a-z]+\d", true), (r"\w{9,}", true), (r"\W+", true),
+        ] {
+            for term in [Some(b'\n'), Some(0), None] {
+                let mut b = RegexMatcherBuilder::new();
+                b.multi_line(true).word(word).line_terminator(term);
+                if term.is_none() {
+                    b.crlf(true);
+                }
+                let m = b.build(pat).unwrap();
+                let term = term.unwrap_or(b'\n');
+                for _ in 0..rounds {
+                    let mut hay = Vec::new();
+                    let (len, line, ascii) = (rng(5_000), 1 + rng(400), rng(3) == 0);
+                    while hay.len() < len {
+                        let atom = ATOMS[rng(ATOMS.len())];
+                        if !ascii || atom.is_ascii() {
+                            hay.extend_from_slice(atom.as_bytes());
+                        }
+                        if rng(line) == 0 {
+                            hay.push(term);
+                        }
+                        if !ascii && rng(200) == 0 {
+                            hay.push(0xff);
+                        }
+                    }
+                    let mut at = 0;
+                    while at < hay.len() {
+                        let want = m.shortest_match(&hay[at..]).unwrap();
+                        assert_eq!(m.shortest_match_by_lines(&hay[at..], term), want, "{pat:?} {:?}", &hay[at..]);
+                        let Some(end) = want else { break };
+                        hits += 1;
+                        at = memchr::memchr(term, &hay[at + end..]).map_or(hay.len(), |i| at + end + i + 1);
+                    }
+                }
+            }
+        }
+        assert!(hits > 1_000, "{hits}");
     }
 }

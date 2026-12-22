@@ -82,7 +82,7 @@ jobs:
       - name: Build workspace
         run: cargo build --locked --workspace --target ${{ matrix.target }} ${{ matrix.features }}
       - name: Run workspace test suite
-        run: cargo test --locked --workspace --target ${{ matrix.target }} ${{ matrix.features }}
+        run: python3 -c "import subprocess,sys; sys.exit(subprocess.run(sys.argv[1:], timeout=600).returncode)" cargo test --locked --workspace --target ${{ matrix.target }} ${{ matrix.features }}
       - name: Verify static Linux ARM64 musl build
         if: matrix.target == 'aarch64-unknown-linux-gnu'
         env:

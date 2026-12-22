@@ -1531,7 +1531,7 @@ fn git_activity_keeps_index_and_ancestor_excludes_apply() {
 
 /// A plain folder inside a repository takes its `includeIf` excludes from that repository, so a
 /// branch switch there, or an edit to the excludes file it selects, must retire the folder's index.
-/// The same holds for the shared `info/exclude` of an enclosing linked worktree.
+/// The same holds for the shared `info/exclude` of a linked worktree, of a bare repository too.
 #[cfg(unix)]
 #[test]
 fn enclosing_repo_include_if_and_worktree_excludes_apply() {
@@ -1591,6 +1591,26 @@ fn enclosing_repo_include_if_and_worktree_excludes_apply() {
     warm_tree(&deep);
     write_tree(&main, &[(".git/info/exclude", "a.txt\n")]);
     assert_eq!(env.index_parity_in(&deep, &args), "b.txt\n");
+
+    // A worktree of a bare repository, whose shared directory is not named `.git`.
+    let (bare, bare_wt) = (env.path("proj.git"), env.path("bare_wt"));
+    let bare_wt_git = bare.join("worktrees/bare_wt");
+    write_tree(&bare, &[("HEAD", "ref: refs/heads/main\n")]);
+    write_tree(
+        &bare_wt_git,
+        &[
+            ("HEAD", "ref: refs/heads/side\n"),
+            ("commondir", "../..\n"),
+            ("gitdir", &format!("{}\n", bare_wt.join(".git").display())),
+        ],
+    );
+    write_tree(&bare_wt, &[(".git", &format!("gitdir: {}\n", bare_wt_git.display()))]);
+    warm_tree(&bare_wt);
+    write_tree(&bare, &[("info/exclude", "a.txt\n")]);
+    assert_eq!(env.index_parity_in(&bare_wt, &args), "b.txt\n");
+    fs::write(env.home.join("topic_excludes"), "b.txt\n").unwrap();
+    fs::write(bare_wt_git.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+    assert_eq!(env.index_parity_in(&bare_wt, &args), "");
 }
 
 /// An include glob naming a directory also admits the hidden directories below it, in every
