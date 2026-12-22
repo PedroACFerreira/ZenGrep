@@ -344,8 +344,8 @@ pub(super) fn spawn_holding_flock(lock_path: &Path, internal_flag: &str, canon_r
                 let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
                 #[cfg(target_os = "linux")]
                 {
-                    let param = libc::sched_param { sched_priority: 0 };
-                    let _ = libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
+                    let prio: libc::c_int = 0;
+                    let _ = libc::syscall(libc::SYS_sched_setscheduler, 0, libc::SCHED_BATCH, &prio);
                 }
             }
             Ok(())
@@ -1194,6 +1194,7 @@ pub(super) fn finalize_published_index(
         let _ = df.sync_all();
     }
     sync_walk_error_stamp_file(dir, canon_root, saw_walk_errors, err_paths);
+    #[cfg(target_os = "linux")]
     let _ = fs::remove_file(cache_artifact_path(dir, &watch_stem(canon_root), "wfail"));
     let _ = fs::remove_file(cache_artifact_path(dir, &hash_root(canon_root), "wfail"));
     prune_cache(dir, canon_root);

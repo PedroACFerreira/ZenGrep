@@ -952,9 +952,10 @@ impl GrepOpts {
                 if matches!(trimmed, "." | "..") {
                     return Err(Some("exclude_dir_dot"));
                 }
-                if !trimmed.is_empty() {
-                    self.exclude_dirs.push(trimmed.to_owned());
+                if trimmed.is_empty() || trimmed.contains(['?', '[']) {
+                    return Err(Some("exclude_dir_glob"));
                 }
+                self.exclude_dirs.push(trimmed.to_owned());
             }
         }
         Ok(())
@@ -1132,6 +1133,7 @@ fn translate_to_zrg_with(
                 && is_dir
                 && opts.exclude_dirs.iter().any(|glob| {
                     std::iter::once(p.as_str())
+                        .chain(p.match_indices(std::path::is_separator).map(|(i, _)| &p[i + 1..]))
                         .chain(p.split(std::path::is_separator))
                         .any(|part| glob_may_match(glob.as_bytes(), part.as_bytes()))
                 }),
@@ -1511,6 +1513,9 @@ mod tests {
             &["-rn", "--exclude-dir=.*", "needle", "."][..],
             &["-rn", "--exclude-dir=src", "needle", "src/"][..],
             &["-rn", "--exclude-dir=s?c", "needle", "./src"][..],
+            &["-rn", "--exclude-dir=", "needle", "src/"][..],
+            &["-rn", "--exclude-dir=core*flags", "needle", "../core/flags"][..],
+            &["-rn", "--exclude-dir=a?", "needle", "."][..],
             &["-rn", "--exclude-dir=crates", "needle", env!("CARGO_MANIFEST_DIR")][..],
         ] {
             assert!(

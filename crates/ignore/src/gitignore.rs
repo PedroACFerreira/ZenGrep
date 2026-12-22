@@ -1021,7 +1021,7 @@ fn gitconfig_global_env_path() -> Option<PathBuf> {
 fn gitconfig_system_path() -> Option<PathBuf> {
     let nosystem = std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|v| {
         let s = v.to_string_lossy();
-        !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+        !["", "0", "false", "no", "off"].iter().any(|f| s.eq_ignore_ascii_case(f))
     });
     if nosystem {
         return None;

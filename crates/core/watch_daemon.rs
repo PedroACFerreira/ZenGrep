@@ -1460,7 +1460,7 @@ mod imp {
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return false;
             };
-            let _ = stream.set_read_timeout(Some(rem.max(Duration::from_millis(1))));
+            let _ = stream.set_read_timeout(Some(rem.clamp(Duration::from_millis(1), Duration::from_millis(20))));
             match stream.read(buf) {
                 Ok(0) => return false,
                 Ok(n) => buf = &mut buf[n..],
@@ -1769,12 +1769,12 @@ mod imp {
             if now >= deadline {
                 break;
             }
-            let Some(active_ref) = active_slot.as_ref() else {
+            let Some(active_ref) = active_slot.as_ref().filter(|a| !a.invalidated) else {
                 break;
             };
             let rem_ms = deadline.saturating_duration_since(now).as_millis();
             let coalescing = coalesce_until.is_some_and(|t| now < t);
-            let poll_inotify = !active_ref.invalidated && !coalescing;
+            let poll_inotify = !coalescing;
             let timeout_ms = if let Some(ct) = coalesce_until.filter(|&t| now < t) {
                 ct.saturating_duration_since(now).as_millis().min(rem_ms).max(1)
             } else if needs_trim {
@@ -1935,7 +1935,6 @@ mod imp {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     #[allow(clippy::too_many_arguments)]
     fn emit_sorted_daemon_subtree<'a>(
         idx: &'a LoadedIndex,
@@ -2756,7 +2755,7 @@ mod imp {
             return None;
         }
         let expected = u64::from_le_bytes(reply[1..9].try_into().ok()?) as usize;
-        (reply.len() == 9 + expected).then_some(reply)
+        (reply.len() - 9 == expected).then_some(reply)
     }
 
     #[allow(clippy::too_many_arguments)]

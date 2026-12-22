@@ -335,23 +335,34 @@ fn run_batched_extraction<'a>(
     let cap = BUILD_BATCH_FILES.min(total);
     let mut slots: Vec<Mutex<PerFileExtracted>> = (0..cap).map(|_| Mutex::new(PerFileExtracted::default())).collect();
     let mut refs: Vec<&'a RawFileItem> = Vec::with_capacity(cap);
+    let states: Vec<Mutex<ExtractWorkerState>> =
+        (0..ectx.worker_threads.max(1)).map(|_| Mutex::new(ExtractWorkerState::new())).collect();
     let mut base = 0usize;
     while base < total {
-        let end = (base + BUILD_BATCH_FILES).min(total);
         refs.clear();
-        refs.extend((base..end).map(&mut item_at));
+        let mut batch_bytes = 0u64;
+        while base + refs.len() < total && refs.len() < BUILD_BATCH_FILES && batch_bytes < 128 << 20 {
+            let it = item_at(base + refs.len());
+            if it.stamp.size <= MAX_INDEXED_FILE_SIZE {
+                batch_bytes += it.stamp.size;
+            }
+            refs.push(it);
+        }
+        let end = base + refs.len();
         let batch_len = refs.len();
         let next_in_batch = AtomicUsize::new(0);
         let slots_ref = &slots[..batch_len];
-        let n_workers = ectx.worker_threads.min(batch_len.div_ceil(16).max(1));
+        let claim = if batch_bytes > (batch_len as u64) << 16 { 1 } else { 16 };
+        let n_workers = ectx.worker_threads.min(batch_len.div_ceil(claim).max(1));
+        let next_state = AtomicUsize::new(0);
         run_scoped_workers(n_workers, 256 * 1024, || {
-            let mut st = ExtractWorkerState::new();
+            let mut st = states[next_state.fetch_add(1, Ordering::Relaxed)].lock().unwrap();
             loop {
-                let off = next_in_batch.fetch_add(16, Ordering::Relaxed);
+                let off = next_in_batch.fetch_add(claim, Ordering::Relaxed);
                 if off >= batch_len {
                     break;
                 }
-                for rel_i in off..(off + 16).min(batch_len) {
+                for rel_i in off..(off + claim).min(batch_len) {
                     let mut ext = std::mem::take(&mut *slots_ref[rel_i].lock().unwrap());
                     st.extract_item(root_fd, ectx, refs[rel_i], &mut ext);
                     *slots_ref[rel_i].lock().unwrap() = ext;
@@ -359,7 +370,12 @@ fn run_batched_extraction<'a>(
             }
         });
         for (k, &item) in refs.iter().enumerate() {
-            on_extracted(base + k, item, slots[k].get_mut().unwrap());
+            let slot = slots[k].get_mut().unwrap();
+            on_extracted(base + k, item, slot);
+            if slot.tris.capacity() > 16 * 1024 {
+                slot.tris = Vec::new();
+                slot.multi_ends = Vec::new();
+            }
         }
         base = end;
     }
@@ -1380,8 +1396,16 @@ fn execute_full_write(
     grouped_raw: &[RawFileItem],
 ) -> anyhow::Result<()> {
     let num_raw = grouped_raw.len();
-    let chunk_upper: usize =
-        grouped_raw.iter().map(|it| (it.stamp.size as usize).div_ceil(CHUNK_WINDOW).max(1)).sum();
+    let chunk_upper: usize = grouped_raw
+        .iter()
+        .map(|it| {
+            if it.stamp.size > MAX_INDEXED_FILE_SIZE {
+                1
+            } else {
+                (it.stamp.size as usize).div_ceil(CHUNK_WINDOW).max(1)
+            }
+        })
+        .sum();
     let est_bitmap_words = chunk_upper.div_ceil(64);
     let mut disk_files: Vec<DiskFileRec> = Vec::with_capacity(num_raw);
     let mut chunk_to_file: Vec<u32> = Vec::with_capacity(num_raw / 2 + 16);
