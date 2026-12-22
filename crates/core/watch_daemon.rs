@@ -277,16 +277,33 @@ mod imp {
         zidx_vfs::cache_artifact_path(cdir, &zidx_vfs::watch_stem(canon_root), "wfail")
     }
 
-    fn record_watch_fail(cdir: &Path, canon_root: &Path, header_csum: u64) {
+    /// `stale` marks an index that no longer matches the directory tree, which a rebuild cures.
+    fn record_watch_fail(cdir: &Path, canon_root: &Path, header_csum: u64, stale: bool) {
         if let Ok(mut f) = zidx_vfs::open_private_rw_file(&watch_fail_path(cdir, canon_root), true) {
-            let _ = f.write_all(&header_csum.to_le_bytes());
+            let mut rec = [0u8; 9];
+            rec[..8].copy_from_slice(&header_csum.to_le_bytes());
+            rec[8] = u8::from(stale);
+            let _ = f.write_all(&rec);
         }
     }
 
-    fn read_watch_fail(cdir: &Path, canon_root: &Path) -> Option<u64> {
+    fn read_watch_fail(cdir: &Path, canon_root: &Path) -> Option<(u64, bool)> {
         let (mut f, len) = zidx_vfs::open_verified_zidx_file(&watch_fail_path(cdir, canon_root))?;
-        let mut buf = [0u8; 8];
-        (len == 8 && f.read_exact(&mut buf).is_ok()).then(|| u64::from_le_bytes(buf))
+        let mut buf = [0u8; 9];
+        (len == 9 && f.read_exact(&mut buf).is_ok())
+            .then(|| (u64::from_le_bytes(buf[..8].try_into().unwrap()), buf[8] != 0))
+    }
+
+    /// One new/renamed/deleted folder keeps the watcher down until the index is republished, so
+    /// refresh it in the background once it is older than a size-scaled cooldown.
+    fn refresh_unwatchable_index(canon_root: &Path, num_files: usize) {
+        let cooldown = Duration::from_secs(30 + (num_files / 1_000) as u64);
+        let old_enough = fs::metadata(index_file_path(canon_root))
+            .and_then(|m| m.modified())
+            .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= cooldown));
+        if old_enough {
+            super::super::spawn_background_index_build(canon_root);
+        }
     }
 
     fn clear_watch_fail(cdir: &Path, canon_root: &Path) {
@@ -298,6 +315,11 @@ mod imp {
     pub(in crate::trigram_index) fn query_repo_status(canon_root: &Path, idx: &LoadedIndex) -> WatchStatus {
         let stamp = idx.idx_file.metadata().ok().and_then(|m| FileIdStamp::from_meta(&m));
         let (status, verified) = query_repo_status_in(&cache_dir(), canon_root, idx.hdr.header_checksum, stamp);
+        if matches!(status, WatchStatus::Fallback { should_spawn: false })
+            && read_watch_fail(&cache_dir(), canon_root) == Some((idx.hdr.header_checksum, true))
+        {
+            refresh_unwatchable_index(canon_root, idx.num_files());
+        }
         if verified {
             idx.mark_all_meta_verified();
         }
@@ -312,7 +334,7 @@ mod imp {
         stamp: Option<FileIdStamp>,
     ) -> (WatchStatus, bool) {
         let respawn = || WatchStatus::Fallback {
-            should_spawn: read_watch_fail(cdir, canon_root) != Some(expected_header_csum),
+            should_spawn: read_watch_fail(cdir, canon_root).map(|(csum, _)| csum) != Some(expected_header_csum),
         };
         let Some(mut stream) = connect_sock_in_dir(cdir, &watch_sock_name(canon_root)) else {
             return (respawn(), false);
@@ -1161,11 +1183,12 @@ mod imp {
         let zidx_stamp = FileIdStamp::from_path(&idx_path)?;
         let idx = load_index(canon_root)?;
         let header_checksum = idx.hdr.header_checksum;
-        let built = setup_active_watch(canon_root, &cdir, &idx_path, zidx_stamp, idx);
+        let mut stale = false;
+        let built = setup_active_watch(canon_root, &cdir, &idx_path, zidx_stamp, idx, &mut stale);
         if built.is_some() {
             clear_watch_fail(&cdir, canon_root);
         } else if FileIdStamp::from_path(&idx_path) == Some(zidx_stamp) {
-            record_watch_fail(&cdir, canon_root, header_checksum);
+            record_watch_fail(&cdir, canon_root, header_checksum, stale);
         }
         built
     }
@@ -1176,6 +1199,7 @@ mod imp {
         idx_path: &Path,
         zidx_stamp: FileIdStamp,
         idx: LoadedIndex,
+        stale: &mut bool,
     ) -> Option<ActiveRepoWatch> {
         if !idx.verify_all_meta_blocks() || idx.dirs().len() > MAX_WATCHED_DIRS {
             return None;
@@ -1238,9 +1262,8 @@ mod imp {
         }
 
         let mut dirty_dirs = BTreeSet::new();
-        if !verify_post_watch_baseline(canon_root, &idx, &mut dirty_dirs)
-            || FileIdStamp::from_path(idx_path) != Some(zidx_stamp)
-        {
+        *stale = !verify_post_watch_baseline(canon_root, &idx, &mut dirty_dirs);
+        if *stale || FileIdStamp::from_path(idx_path) != Some(zidx_stamp) {
             return None;
         }
 
@@ -2890,7 +2913,8 @@ mod imp {
                 |csum| matches!(query_repo_status_in(&cdir, root, csum, None).0, WatchStatus::Fallback { should_spawn: true });
 
             assert!(spawns(7));
-            record_watch_fail(&cdir, root, 7);
+            record_watch_fail(&cdir, root, 7, true);
+            assert_eq!(read_watch_fail(&cdir, root), Some((7, true)));
             assert!(!spawns(7));
             assert!(spawns(8));
             clear_watch_fail(&cdir, root);

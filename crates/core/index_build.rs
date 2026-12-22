@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     ffi::OsStr,
     fs::{self, File},
@@ -47,13 +48,24 @@ impl RawFileItem {
     }
 }
 
+/// Posting-merge shards. Extraction buckets each chunk's trigrams by shard once, so every merge
+/// worker walks only the trigrams it owns.
+const MERGE_SHARDS: usize = 4;
+
+#[inline]
+fn shard_of(tri: u32) -> usize {
+    (tri.wrapping_mul(0x9E37_79B9) >> 30) as usize
+}
+
 #[derive(Default)]
 struct PerFileExtracted {
     include_file: bool,
     flags: u32,
     single_chunk: bool,
-    tris: Vec<u32>,
-    multi_ends: Vec<u32>,
+    /// Distinct trigrams per chunk, bucketed by [`shard_of`].
+    tris: [Vec<u32>; MERGE_SHARDS],
+    /// Per-chunk end offsets into each `tris` bucket.
+    chunk_ends: Vec<[u32; MERGE_SHARDS]>,
 }
 
 impl PerFileExtracted {
@@ -62,8 +74,8 @@ impl PerFileExtracted {
         self.include_file = false;
         self.flags = 0;
         self.single_chunk = false;
-        self.tris.clear();
-        self.multi_ends.clear();
+        self.tris.iter_mut().for_each(Vec::clear);
+        self.chunk_ends.clear();
     }
 
     #[inline]
@@ -79,6 +91,7 @@ impl PerFileExtracted {
         self.include_file = true;
         self.flags = flags;
         self.single_chunk = true;
+        self.chunk_ends.push([0; MERGE_SHARDS]);
     }
 }
 
@@ -120,27 +133,23 @@ fn for_each_line_tri(mut rem: &[u8], mut on_tri: impl FnMut(u32)) {
 
 fn extract_window_tris_into(
     win: &[u8],
-    out: &mut Vec<u32>,
+    out: &mut [Vec<u32>; MERGE_SHARDS],
     seen_slots: &mut Vec<u32>,
     seen_gen: &mut u8,
 ) {
     if win.len() <= 96 {
-        let base = out.len();
-        out.reserve(win.len() - 2);
-        for_each_line_tri(win, |tri| out.push(tri));
-        if base == 0 {
-            out.sort_unstable();
-            out.dedup();
-        } else if out.len() > base + 1 {
-            out[base..].sort_unstable();
-            let mut w = base + 1;
-            for r in (base + 1)..out.len() {
-                if out[r] != out[w - 1] {
-                    out[w] = out[r];
-                    w += 1;
-                }
+        let (mut small, mut n) = ([0u32; 96], 0usize);
+        for_each_line_tri(win, |tri| {
+            small[n] = tri;
+            n += 1;
+        });
+        small[..n].sort_unstable();
+        let mut prev = u32::MAX;
+        for &tri in &small[..n] {
+            if tri != prev {
+                out[shard_of(tri)].push(tri);
+                prev = tri;
             }
-            out.truncate(w);
         }
         return;
     }
@@ -156,7 +165,9 @@ fn extract_window_tris_into(
         *seen_gen = 1;
     }
     let tag = u32::from(*seen_gen) << 24;
-    out.reserve((win.len() - 2).min(4096));
+    for bucket in out.iter_mut() {
+        bucket.reserve((win.len() / MERGE_SHARDS).min(1024));
+    }
     for_each_line_tri(win, |roll| {
         let stamped = tag | roll;
         let mut idx = ((roll.wrapping_mul(0x9E37_79B9)) >> 16) as usize & TABLE_MASK;
@@ -167,7 +178,7 @@ fn extract_window_tris_into(
             }
             if (cur & 0xFF00_0000) != tag {
                 seen_slots[idx] = stamped;
-                out.push(roll);
+                out[shard_of(roll)].push(roll);
                 break;
             }
             idx = (idx + 1) & TABLE_MASK;
@@ -298,9 +309,6 @@ impl ExtractWorkerState {
         while start < self.file_buf.len() {
             let end = (start + CHUNK_WINDOW + CHUNK_OVERLAP).min(self.file_buf.len());
             if end - start >= 3 {
-                if chunk_count == 1 {
-                    out.multi_ends.push(out.tris.len() as u32);
-                }
                 extract_window_tris_into(
                     &self.file_buf[start..end],
                     &mut out.tris,
@@ -308,9 +316,7 @@ impl ExtractWorkerState {
                     &mut self.seen_gen,
                 );
                 chunk_count += 1;
-                if chunk_count >= 2 {
-                    out.multi_ends.push(out.tris.len() as u32);
-                }
+                out.chunk_ends.push(std::array::from_fn(|s| out.tris[s].len() as u32));
             }
             if start + CHUNK_WINDOW >= self.file_buf.len() {
                 break;
@@ -326,6 +332,7 @@ fn run_batched_extraction<'a>(
     total: usize,
     mut item_at: impl FnMut(usize) -> &'a RawFileItem,
     mut on_extracted: impl FnMut(usize, &'a RawFileItem, &mut PerFileExtracted),
+    mut on_batch: impl FnMut(usize, &[PerFileExtracted]),
 ) -> io::Result<()> {
     if total == 0 {
         return Ok(());
@@ -333,9 +340,9 @@ fn run_batched_extraction<'a>(
     let root_dir = File::open(ectx.canon_root)?;
     let root_fd = root_dir.as_raw_fd();
     let cap = BUILD_BATCH_FILES.min(total);
-    let mut slots: Vec<Mutex<PerFileExtracted>> = (0..cap).map(|_| Mutex::new(PerFileExtracted::default())).collect();
+    let mut slots: Vec<PerFileExtracted> = (0..cap).map(|_| PerFileExtracted::default()).collect();
     let mut refs: Vec<&'a RawFileItem> = Vec::with_capacity(cap);
-    let states: Vec<Mutex<ExtractWorkerState>> =
+    let mut states: Vec<Mutex<ExtractWorkerState>> =
         (0..ectx.worker_threads.max(1)).map(|_| Mutex::new(ExtractWorkerState::new())).collect();
     let mut base = 0usize;
     while base < total {
@@ -351,7 +358,7 @@ fn run_batched_extraction<'a>(
         let end = base + refs.len();
         let batch_len = refs.len();
         let next_in_batch = AtomicUsize::new(0);
-        let slots_ref = &slots[..batch_len];
+        let slot_refs: Vec<Mutex<&mut PerFileExtracted>> = slots[..batch_len].iter_mut().map(Mutex::new).collect();
         let claim = if batch_bytes > (batch_len as u64) << 16 { 1 } else { 16 };
         let n_workers = ectx.worker_threads.min(batch_len.div_ceil(claim).max(1));
         let next_state = AtomicUsize::new(0);
@@ -363,18 +370,24 @@ fn run_batched_extraction<'a>(
                     break;
                 }
                 for rel_i in off..(off + claim).min(batch_len) {
-                    let mut ext = std::mem::take(&mut *slots_ref[rel_i].lock().unwrap());
-                    st.extract_item(root_fd, ectx, refs[rel_i], &mut ext);
-                    *slots_ref[rel_i].lock().unwrap() = ext;
+                    st.extract_item(root_fd, ectx, refs[rel_i], &mut slot_refs[rel_i].lock().unwrap());
                 }
             }
         });
+        drop(slot_refs);
         for (k, &item) in refs.iter().enumerate() {
-            let slot = slots[k].get_mut().unwrap();
-            on_extracted(base + k, item, slot);
-            if slot.tris.capacity() > 16 * 1024 {
-                slot.tris = Vec::new();
-                slot.multi_ends = Vec::new();
+            on_extracted(base + k, item, &mut slots[k]);
+        }
+        on_batch(base, &slots[..batch_len]);
+        for slot in &mut slots[..batch_len] {
+            if slot.tris.iter().map(Vec::capacity).sum::<usize>() > 16 * 1024 {
+                *slot = PerFileExtracted::default();
+            }
+        }
+        for st in &mut states {
+            let st = st.get_mut().unwrap();
+            if st.file_buf.capacity() > 1 << 20 {
+                st.file_buf = Vec::new();
             }
         }
         base = end;
@@ -422,9 +435,9 @@ impl SuperchunkPacker {
         file_size: u64,
         ext: &PerFileExtracted,
         chunk_to_file: &mut Vec<u32>,
-        mut on_chunk: impl FnMut(u32, &[u32]),
+        mut on_chunk: impl FnMut(u32, usize),
     ) {
-        if !ext.single_chunk && ext.multi_ends.is_empty() {
+        if ext.chunk_ends.is_empty() {
             self.flush();
             return;
         }
@@ -438,7 +451,7 @@ impl SuperchunkPacker {
                 self.open_count += 1;
                 self.open_bytes += file_size;
                 chunk_to_file[cid as usize] = zidx_codec::pack_chunk_span(self.open_first_fid, self.open_count);
-                on_chunk(cid, &ext.tris);
+                on_chunk(cid, 0);
                 return;
             }
             let cid = chunk_to_file.len() as u32;
@@ -450,23 +463,28 @@ impl SuperchunkPacker {
                 open_count: 1,
                 open_bytes: file_size,
             };
-            on_chunk(cid, &ext.tris);
+            on_chunk(cid, 0);
         } else if ext.single_chunk {
             self.flush();
             let cid = chunk_to_file.len() as u32;
             chunk_to_file.push(zidx_codec::pack_chunk_span(file_id, 1));
-            on_chunk(cid, &ext.tris);
+            on_chunk(cid, 0);
         } else {
             self.flush();
-            let mut prev = 0usize;
-            for &end_u32 in &ext.multi_ends {
-                let end = end_u32 as usize;
+            for k in 0..ext.chunk_ends.len() {
                 let cid = chunk_to_file.len() as u32;
                 chunk_to_file.push(zidx_codec::pack_chunk_span(file_id, 1));
-                on_chunk(cid, &ext.tris[prev..end]);
-                prev = end;
+                on_chunk(cid, k);
             }
         }
+    }
+}
+
+impl PerFileExtracted {
+    #[inline]
+    fn chunk_tris(&self, k: usize, shard: usize) -> &[u32] {
+        let start = if k == 0 { 0 } else { self.chunk_ends[k - 1][shard] as usize };
+        &self.tris[shard][start..self.chunk_ends[k][shard] as usize]
     }
 }
 
@@ -1410,12 +1428,11 @@ fn execute_full_write(
     let mut disk_files: Vec<DiskFileRec> = Vec::with_capacity(num_raw);
     let mut chunk_to_file: Vec<u32> = Vec::with_capacity(num_raw / 2 + 16);
     let mut sc_packer = SuperchunkPacker::default();
-    let mut inverted: FxHashMap<u32, PostingAccum> =
-        HashMap::with_capacity_and_hasher(32_768, FxBuildHasher::default());
-    let mut posting_err: Option<anyhow::Error> = None;
+    let mut shards: [MergeShard<PostingAccum>; MERGE_SHARDS] = Default::default();
+    let spans: RefCell<Vec<ChunkSpan>> = RefCell::new(Vec::new());
 
-    run_batched_extraction(ectx, num_raw, |idx| &grouped_raw[idx], |_, item, ext| {
-        if !ext.include_file || posting_err.is_some() {
+    run_batched_extraction(ectx, num_raw, |idx| &grouped_raw[idx], |raw_i, item, ext| {
+        if !ext.include_file {
             return;
         }
         let file_id = append_disk_file(
@@ -1426,37 +1443,90 @@ fn execute_full_write(
             ectx.raw_names,
             ext.flags,
         );
-        sc_packer.assign_file_chunks(
-            file_id,
-            item.dir_idx,
-            item.stamp.size,
-            ext,
-            &mut chunk_to_file,
-            |chunk_id, tris| {
-                for &tri in tris {
-                    if let Err(err) = inverted.entry(tri).or_insert_with(PostingAccum::new).push(chunk_id, est_bitmap_words, chunk_upper) {
-                        posting_err.get_or_insert(err);
-                    }
-                }
-            },
-        );
+        sc_packer.assign_file_chunks(file_id, item.dir_idx, item.stamp.size, ext, &mut chunk_to_file, |chunk_id, k| {
+            spans.borrow_mut().push((raw_i, chunk_id, k));
+        });
+    }, |base, batch| {
+        merge_batch(&mut shards, &mut spans.borrow_mut(), (base, batch), ectx.worker_threads, PostingAccum::new, |acc, cid| {
+            acc.push(cid, est_bitmap_words, chunk_upper)
+        });
     })?;
-    if let Some(err) = posting_err {
+    if let Some(err) = shards.iter_mut().find_map(|sh| sh.err.take()) {
         return Err(err);
     }
     if meta_ctx.str_pool.last() != Some(&0) {
         meta_ctx.str_pool.push(0);
     }
 
-    let mut sorted_keys: Vec<u32> = inverted.keys().copied().collect();
+    let mut sorted_keys: Vec<u32> = shards.iter().flat_map(|sh| sh.map.keys().copied()).collect();
     sorted_keys.sort_unstable();
     meta_ctx.write_index_with_postings(&disk_files, &chunk_to_file, sorted_keys.len(), |pw| {
         let mut scratch_bits = Vec::new();
         for &tri in &sorted_keys {
-            inverted.remove(&tri).unwrap().emit_into(tri, pw, &mut scratch_bits)?;
+            shards[shard_of(tri)].map.remove(&tri).unwrap().emit_into(tri, pw, &mut scratch_bits)?;
         }
         Ok(())
     })
+}
+
+/// `(batch item index, chunk id, chunk index within file)` in chunk-id order.
+type ChunkSpan = (usize, u32, usize);
+
+struct MergeShard<A> {
+    map: FxHashMap<u32, A>,
+    err: Option<anyhow::Error>,
+}
+
+impl<A> Default for MergeShard<A> {
+    fn default() -> Self { Self { map: HashMap::default(), err: None } }
+}
+
+/// Folds one extraction batch into the per-shard posting accumulators, one worker per shard.
+fn merge_batch<A: Send>(
+    shards: &mut [MergeShard<A>; MERGE_SHARDS],
+    spans: &mut Vec<ChunkSpan>,
+    (base, batch): (usize, &[PerFileExtracted]),
+    worker_threads: usize,
+    new: impl Fn() -> A + Sync,
+    push: impl Fn(&mut A, u32) -> anyhow::Result<()> + Sync,
+) {
+    let slots: Vec<Mutex<&mut MergeShard<A>>> = shards.iter_mut().map(Mutex::new).collect();
+    let next = AtomicUsize::new(0);
+    let spans_ref: &[ChunkSpan] = spans;
+    run_scoped_workers(worker_threads.min(MERGE_SHARDS), 256 * 1024, || {
+        loop {
+            let si = next.fetch_add(1, Ordering::Relaxed);
+            let Some(slot) = slots.get(si) else { break };
+            let shard = &mut **slot.lock().unwrap();
+            for &(item_i, chunk_id, k) in spans_ref {
+                for &tri in batch[item_i - base].chunk_tris(k, si) {
+                    if let Err(err) = push(shard.map.entry(tri).or_insert_with(&new), chunk_id) {
+                        shard.err.get_or_insert(err);
+                    }
+                }
+            }
+        }
+    });
+    spans.clear();
+}
+
+/// Chunk ids of freshly extracted files, kept nibble-RLE encoded until the old postings are merged in.
+struct DeltaPosting {
+    doc_freq: u32,
+    enc: zidx_codec::PostingStreamEncoder,
+    bytes: Vec<u8>,
+}
+
+impl DeltaPosting {
+    fn new() -> Self { Self { doc_freq: 0, enc: zidx_codec::PostingStreamEncoder::new(), bytes: Vec::new() } }
+
+    #[inline]
+    fn push(&mut self, cid: u32) {
+        if self.doc_freq == 0 || self.enc.last_cid() != cid {
+            self.doc_freq += 1;
+            self.enc.push(cid, &mut self.bytes);
+        }
+    }
 }
 
 enum PostingBuf {
@@ -1572,49 +1642,26 @@ fn execute_incremental_write(
         .ok_or_else(|| anyhow::anyhow!("old chunk table unreadable"))?
         .len();
     let changed_total = inc.changed_raw_indices.len();
-    let mut delta_extracted: Vec<PerFileExtracted> =
-        (0..changed_total).map(|_| PerFileExtracted::default()).collect();
-    run_batched_extraction(
-        ectx,
-        changed_total,
-        |idx| &grouped_raw[inc.changed_raw_indices[idx]],
-        |idx, _, ext| delta_extracted[idx] = std::mem::take(ext),
-    )?;
-
     let mut disk_files: Vec<DiskFileRec> = Vec::with_capacity(grouped_raw.len());
     let mut chunk_to_file: Vec<u32> = Vec::with_capacity(old_total_chunks + changed_total + 16);
     let mut chunk_remap: Vec<u32> = vec![u32::MAX; old_total_chunks];
-    let mut delta_inverted: FxHashMap<u32, Vec<u32>> =
-        HashMap::with_capacity_and_hasher(changed_total * 64, FxBuildHasher::default());
+    let mut delta_shards: [MergeShard<DeltaPosting>; MERGE_SHARDS] = Default::default();
+    let spans: RefCell<Vec<ChunkSpan>> = RefCell::new(Vec::new());
     let mut sc_packer = SuperchunkPacker::default();
     let old_files = old_idx.try_files().ok_or_else(|| anyhow::anyhow!("old file table unreadable"))?;
 
-    let mut delta_cursor = 0usize;
-    for (raw_i, item) in grouped_raw.iter().enumerate() {
-        let plan = inc.raw_plans[raw_i];
-        if let ReusedRawPlan::ExtractFresh = plan {
-            let ext = std::mem::take(&mut delta_extracted[delta_cursor]);
-            delta_cursor += 1;
+    // Appends file `raw_i`; `fresh` carries its delta index and extraction when it was re-read.
+    let mut append_raw = |raw_i: usize, fresh: Option<(usize, &PerFileExtracted)>| {
+        let (item, plan) = (&grouped_raw[raw_i], inc.raw_plans[raw_i]);
+        if let Some((delta_i, ext)) = fresh {
             if !ext.include_file {
-                continue;
+                return;
             }
             let file_id = append_disk_file(&mut disk_files, ctx.disk_dirs, ctx.str_pool, item, ectx.raw_names, ext.flags);
-            sc_packer.assign_file_chunks(
-                file_id,
-                item.dir_idx,
-                item.stamp.size,
-                &ext,
-                &mut chunk_to_file,
-                |new_cid, tris| {
-                    for &tri in tris {
-                        let v = delta_inverted.entry(tri).or_default();
-                        if v.last() != Some(&new_cid) {
-                            v.push(new_cid);
-                        }
-                    }
-                },
-            );
-            continue;
+            sc_packer.assign_file_chunks(file_id, item.dir_idx, item.stamp.size, ext, &mut chunk_to_file, |new_cid, k| {
+                spans.borrow_mut().push((delta_i, new_cid, k));
+            });
+            return;
         }
 
         let old_fid = match plan {
@@ -1644,8 +1691,26 @@ fn execute_incremental_write(
             }
             _ => {}
         }
-    }
-    drop(delta_extracted);
+    };
+    let mut next_raw = 0usize;
+    run_batched_extraction(
+        ectx,
+        changed_total,
+        |idx| &grouped_raw[inc.changed_raw_indices[idx]],
+        |idx, _, ext| {
+            let raw_i = inc.changed_raw_indices[idx];
+            (next_raw..raw_i).for_each(|r| append_raw(r, None));
+            append_raw(raw_i, Some((idx, ext)));
+            next_raw = raw_i + 1;
+        },
+        |base, batch| {
+            merge_batch(&mut delta_shards, &mut spans.borrow_mut(), (base, batch), ectx.worker_threads, DeltaPosting::new, |acc, cid| {
+                acc.push(cid);
+                Ok(())
+            });
+        },
+    )?;
+    (next_raw..grouped_raw.len()).for_each(|r| append_raw(r, None));
     drop(inc);
     let _ = old_idx.files_buf.take();
     let _ = old_idx.chunks_buf.take();
@@ -1655,12 +1720,12 @@ fn execute_incremental_write(
     }
 
     let total_chunks = chunk_to_file.len();
-    if delta_inverted.is_empty()
+    if delta_shards.iter().all(|sh| sh.map.is_empty())
         && total_chunks == old_total_chunks
         && chunk_remap.iter().enumerate().all(|(i, &c)| c == i as u32)
     {
         drop(chunk_remap);
-        drop(delta_inverted);
+        drop(delta_shards);
         return write_identity_incremental(ctx, old_idx, &disk_files, &chunk_to_file);
     }
 
@@ -1678,7 +1743,7 @@ fn execute_incremental_write(
 
     let old_tris = old_idx.try_tri_entries().ok_or_else(|| anyhow::anyhow!("old tri entries unreadable"))?;
     let old_tri_csums = old_idx.try_tri_csums().ok_or_else(|| anyhow::anyhow!("old tri csums unreadable"))?;
-    let mut delta_keys: Vec<u32> = delta_inverted.keys().copied().collect();
+    let mut delta_keys: Vec<u32> = delta_shards.iter().flat_map(|sh| sh.map.keys().copied()).collect();
     delta_keys.sort_unstable();
     let max_union_tris = count_union_tris(old_tris, &delta_keys);
 
@@ -1696,11 +1761,19 @@ fn execute_incremental_write(
             stream_enc: zidx_codec::PostingStreamEncoder::new(),
             bits: Vec::new(),
         };
+        let mut delta_cids: Vec<u32> = Vec::new();
         let (mut oi, mut di) = (0usize, 0usize);
         while oi < old_tris.len() || di < delta_keys.len() {
             let (tri, opt_old, has_delta) = next_union_tri(old_tris, &delta_keys, &mut oi, &mut di);
-            let delta_vec = has_delta.then(|| delta_inverted.remove(&tri).unwrap_or_default()).unwrap_or_default();
-            mg.merge_and_emit(tri, opt_old, &delta_vec, &mut reader, pw)?;
+            delta_cids.clear();
+            if has_delta && let Some(mut d) = delta_shards[shard_of(tri)].map.remove(&tri) {
+                d.enc.finish(&mut d.bytes);
+                anyhow::ensure!(
+                    zidx_codec::decode_posting_nibrle_checked(&d.bytes, &mut delta_cids, d.doc_freq as usize, total_chunks),
+                    "delta posting re-decode failed"
+                );
+            }
+            mg.merge_and_emit(tri, opt_old, &delta_cids, &mut reader, pw)?;
         }
         Ok(())
     })

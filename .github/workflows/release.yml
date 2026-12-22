@@ -60,11 +60,11 @@ jobs:
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
             musl: false
-          - os: macos-15
+          - os: macos-26
             target: aarch64-apple-darwin
             archive: tar.gz
             musl: false
-          - os: macos-15
+          - os: macos-26-intel
             target: x86_64-apple-darwin
             archive: tar.gz
             musl: false
