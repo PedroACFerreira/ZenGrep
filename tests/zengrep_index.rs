@@ -1528,3 +1528,53 @@ fn git_activity_keeps_index_and_ancestor_excludes_apply() {
     fs::write(env.home.join(".git/info/exclude"), "hidden.txt\n").unwrap();
     assert_eq!(env.index_parity_in(&plain, &args), "keep.txt\n");
 }
+
+/// Regression: when file `a` shrinks by 1 chunk and later file `c` grows by 1 chunk (keeping
+/// `total_chunks == old_total_chunks`), untouched middle file `b` shifts its chunk id down by 1.
+/// `IncrementalMerger::is_unchanged` must NOT mistake `c`'s new chunk at `b`'s old chunk id for an
+/// unchanged posting (which would silently drop `b` from both sparse and bitmap postings).
+#[cfg(unix)]
+#[test]
+fn equal_chunk_count_shrink_shift_grow_keeps_shifted_middle_file() {
+    let env = TestEnv::new("zrg_shrink_shift_grow");
+    let root = env.path("repo");
+    for sub in ["sub_a", "sub_b", "sub_c", "sub_z"] {
+        fs::create_dir_all(root.join(sub)).unwrap();
+    }
+    let chunk_pad = "0123456789abcdef0123456789abcdef\n".repeat(620); // ~20.4 KiB -> 2x = ~40.9 KiB = 2 chunks!
+
+    // sub_a/a.txt: 2 chunks (cids 0, 1), no SHIFT_NEEDLE
+    fs::write(root.join("sub_a/a.txt"), format!("{chunk_pad}{chunk_pad}")).unwrap();
+    // sub_b/b.txt: 1 chunk (cid 2), untouched folder + untouched file!
+    fs::write(root.join("sub_b/b.txt"), "SHIFT_NEEDLE_771\nDENSE_TOK_772\n").unwrap();
+    // sub_c/c.txt: 1 chunk (cid 3), no SHIFT_NEEDLE initially
+    fs::write(root.join("sub_c/c.txt"), "initial_c\n").unwrap();
+    for i in 0..80 {
+        fs::write(root.join(format!("sub_z/z_{i:02}.txt")), format!("DENSE_TOK_772 tail_{i}\n{chunk_pad}{chunk_pad}")).unwrap();
+    }
+
+    assert!(env.cmd_in(&root).env("ZRG_WATCH", "0").args(["--zrg-warm", "."]).output().unwrap().status.success());
+
+    // Shrink sub_a/a.txt (2 -> 1 chunk, cid 0), leave sub_b/b.txt untouched (shifts cid 2 -> 1!),
+    // grow sub_c/c.txt (1 -> 2 chunks, cids 2, 3) with SHIFT_NEEDLE_771 & DENSE_TOK_772 in chunk 0 (cid 2)!
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(root.join("sub_a/a.txt"), "shrunk_a\n").unwrap();
+    fs::write(
+        root.join("sub_c/c.txt"),
+        format!("SHIFT_NEEDLE_771\nDENSE_TOK_772\n{chunk_pad}{chunk_pad}"),
+    )
+    .unwrap();
+    assert!(env.cmd_in(&root).env("ZRG_WATCH", "0").args(["--zrg-warm", "."]).output().unwrap().status.success());
+    let ver = env.cmd_in(&root).env("ZRG_WATCH", "0").args(["--zrg-verify", "."]).output().unwrap();
+    assert!(ver.status.success(), "zrg-verify failed: {}", String::from_utf8_lossy(&ver.stderr));
+
+    for pat in ["SHIFT_NEEDLE_771", "DENSE_TOK_772"] {
+        let idx_out = assert_indexed(&env, &root, &["-l", "--sort", "path", pat, "."]);
+        let raw_out = env.cmd_in(&root).env("ZRG_WATCH", "0").args(["--no-index", "-l", "--sort", "path", pat, "."]).output().unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&idx_out.stdout),
+            String::from_utf8_lossy(&raw_out.stdout),
+            "shifted middle file dropped for {pat}"
+        );
+    }
+}

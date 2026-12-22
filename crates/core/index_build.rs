@@ -1742,11 +1742,24 @@ fn execute_incremental_write(
     }
 
     let moved_words = (total_chunks == old_total_chunks).then(|| {
-        let word_mask = |(w, ids): (usize, &[u32])| {
-            let moved = |(k, &c): (usize, &u32)| u64::from(c as usize != w * 64 + k) << k;
-            (w, ids.iter().enumerate().map(moved).fold(0, |m, b| m | b))
+        let word_masks = |(w, ids): (usize, &[u32])| {
+            let mut shifted = 0u64;
+            let mut reextracted = 0u64;
+            for (k, &c) in ids.iter().enumerate() {
+                if c == u32::MAX {
+                    reextracted |= 1u64 << k;
+                } else if c as usize != w * 64 + k {
+                    shifted |= 1u64 << k;
+                }
+            }
+            (w, shifted, reextracted)
         };
-        chunk_remap.chunks(64).enumerate().map(word_mask).filter(|&(_, m)| m != 0).collect()
+        chunk_remap
+            .chunks(64)
+            .enumerate()
+            .map(word_masks)
+            .filter(|&(_, s, r)| (s | r) != 0)
+            .collect()
     });
 
     let old_tris = old_idx.try_tri_entries().ok_or_else(|| anyhow::anyhow!("old tri entries unreadable"))?;
@@ -1836,9 +1849,9 @@ struct IncrementalMerger<'a> {
     old_tri_csums: &'a [u32],
     chunk_remap: &'a [u32],
     word_contig_base: &'a [u32],
-    /// Bitmap words holding chunks that did not keep their id, with those chunks' bits. `None`
-    /// when the chunk count changed, which changes how every posting may be encoded.
-    moved_words: Option<Vec<(usize, u64)>>,
+    /// Bitmap words holding `(word_idx, shifted_live_mask, reextracted_mask)`. `None` when total
+    /// chunk count changed, which changes how every posting may be encoded.
+    moved_words: Option<Vec<(usize, u64, u64)>>,
     decoded_old_cids: Vec<u32>,
     remapped_cids: Vec<u32>,
     enc_buf: Vec<u8>,
@@ -1862,30 +1875,40 @@ impl IncrementalMerger<'_> {
         Ok(raw)
     }
 
-    /// Whether an old posting still describes exactly the same chunks: every chunk it lists kept
-    /// its id, except re-extracted ones, which must reappear in `delta` under that same id.
+    /// Whether an old posting still describes the exact same chunk set: every live reused chunk in
+    /// the posting kept its exact id (`shifted == 0`), and every re-extracted old chunk in the
+    /// posting reappeared in `delta` under that same id (with no extra `delta` chunks).
     fn is_unchanged(&self, e: DiskTriEntry, raw: &[u8], delta: &[u32]) -> bool {
         let Some(moved) = &self.moved_words else { return false };
         if (e.post_len & POST_FLAG_BITMAP) != 0 {
             let word = |w: usize| u64::from_ne_bytes(raw[w * 8..w * 8 + 8].try_into().unwrap());
             let mut reextracted = 0usize;
-            for &(w, mask) in moved {
-                reextracted += (word(w) & mask).count_ones() as usize;
+            for &(w, shifted_mask, reext_mask) in moved {
+                let bits = word(w);
+                if (bits & shifted_mask) != 0 {
+                    return false;
+                }
+                reextracted += (bits & reext_mask).count_ones() as usize;
                 if reextracted > delta.len() {
                     return false;
                 }
             }
             return reextracted == delta.len()
-                && delta.iter().all(|&c| (word(c as usize >> 6) >> (c & 63)) & 1 != 0);
+                && delta.iter().all(|&c| {
+                    self.chunk_remap[c as usize] == u32::MAX
+                        && (word(c as usize >> 6) >> (c & 63)) & 1 != 0
+                });
         }
         let mut rest = delta;
         zidx_codec::decode_nibrle_core(raw, self.old_total_chunks, |start, run| {
             (start..start + run as u32).all(|c| {
-                self.chunk_remap[c as usize] == c
-                    || rest.split_first().is_some_and(|(&d, tail)| {
-                        rest = tail;
-                        d == c
-                    })
+                let mapped = self.chunk_remap[c as usize];
+                mapped == c
+                    || (mapped == u32::MAX
+                        && rest.split_first().is_some_and(|(&d, tail)| {
+                            rest = tail;
+                            d == c
+                        }))
             })
         }) == Some(e.doc_freq as usize)
             && rest.is_empty()
