@@ -280,8 +280,11 @@ impl ExtractWorkerState {
             out.set_always_scan();
             return;
         }
+        // A NUL inside the searcher's first full read rejects the file unseen. Its BOM probe reads
+        // 3 bytes first, though, so a line ending there is searched before any NUL is noticed.
         if let Some(nul_pos) = memchr::memchr(0, &self.file_buf) {
-            if nul_pos < 64 * 1024 {
+            let line_in_bom_probe = memchr::memchr(b'\n', &self.file_buf[..target_len.min(3)]).is_some();
+            if nul_pos < 64 * 1024 && !line_in_bom_probe {
                 out.set_empty_single_chunk(FILE_FLAG_BINARY_NUL);
             } else {
                 out.set_always_scan();
@@ -1193,14 +1196,26 @@ fn prepare_repo_scan(canon_root: &Path, worker_threads: usize) -> PreparedRepoSc
         }
         if !is_sym {
             cand_sf.push(crel);
-        } else if let Ok(m) = fs::metadata(canon_root.join(&crel)) {
+        } else {
+            let full = canon_root.join(&crel);
             let par = crel.rsplit_once('/').map_or("", |(p, _)| p);
-            if !scan.mut_dirs.contains(par) {
-                if m.is_file() {
-                    sym_sf.push(crel);
-                } else if m.is_dir() {
-                    sym_sd.push(crel);
+            match fs::symlink_metadata(&full) {
+                Ok(sm) if !sm.file_type().is_symlink() => {
+                    // Symlink was replaced by a real entry mid-build: never freeze it as skipped.
+                    scan.mut_dirs.insert(par.to_owned());
                 }
+                Ok(_) => {
+                    if let Ok(m) = fs::metadata(&full)
+                        && !scan.mut_dirs.contains(par)
+                    {
+                        if m.is_file() {
+                            sym_sf.push(crel);
+                        } else if m.is_dir() {
+                            sym_sd.push(crel);
+                        }
+                    }
+                }
+                Err(_) => {}
             }
         }
     }
@@ -1365,9 +1380,9 @@ fn execute_full_write(
     grouped_raw: &[RawFileItem],
 ) -> anyhow::Result<()> {
     let num_raw = grouped_raw.len();
-    let est_bitmap_words = (num_raw / 4).max(64).div_ceil(64);
     let chunk_upper: usize =
         grouped_raw.iter().map(|it| (it.stamp.size as usize).div_ceil(CHUNK_WINDOW).max(1)).sum();
+    let est_bitmap_words = chunk_upper.div_ceil(64);
     let mut disk_files: Vec<DiskFileRec> = Vec::with_capacity(num_raw);
     let mut chunk_to_file: Vec<u32> = Vec::with_capacity(num_raw / 2 + 16);
     let mut sc_packer = SuperchunkPacker::default();

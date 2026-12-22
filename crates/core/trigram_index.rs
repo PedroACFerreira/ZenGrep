@@ -1,5 +1,5 @@
 /*!
-Automatic, never-stale 64 KiB superchunked trigram catalog (`ZRGIDX08`) for `ZenGrep` (`zrg`).
+Automatic, never-stale 64 KiB superchunked trigram catalog (`ZRGIDX09`) for `ZenGrep` (`zrg`).
 
 Architecture:
 - **Zero repo pollution & zero `/tmp` usage:** Catalogs live under `$XDG_CACHE_HOME/zrg/v2/<hash>.zidx`,
@@ -31,7 +31,7 @@ use crate::{
     search::PatternMatcher,
 };
 
-const MAGIC: &[u8; 8] = b"ZRGIDX08";
+const MAGIC: &[u8; 8] = b"ZRGIDX09";
 const POST_FLAG_BITMAP: u32 = 1 << 31;
 const META_CSUM_BLOCK_BYTES: usize = 65_536;
 const EAGER_META_VERIFY_MAX_BYTES: usize = 128 * 1024;
@@ -137,7 +137,7 @@ fn libc_times_ino_match(
         && ino == u64::from(st.st_ino)
 }
 
-/// 136-byte fixed header at byte offset 0 of `.zidx` (`ZRGIDX08`).
+/// 136-byte fixed header at byte offset 0 of `.zidx` (`ZRGIDX09`).
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 struct DiskHeader {
@@ -725,6 +725,7 @@ fn load_index(canon_root: &Path) -> Option<LoadedIndex> {
             }
         }
     }
+    zidx_vfs::record_index_use(&idx.idx_file);
     Some(idx)
 }
 
@@ -1340,6 +1341,10 @@ enum RootSearchPrep {
 #[inline(never)]
 pub(crate) fn try_search_indexed(args: &HiArgs, mode: SearchMode) -> anyhow::Result<Option<bool>> {
     let Some(targets) = args.eligible_index_targets() else { return Ok(None) };
+    if zidx_codec::global_excludes_follow_cwd(args.cwd(), targets) {
+        crate::telemetry::record_index_miss(crate::telemetry::MISS_IGNORE_FILE);
+        return Ok(None);
+    }
     let matcher = args.matcher()?;
     let plan: std::borrow::Cow<'_, grep::regex::TrigramPlan> = match matcher {
         PatternMatcher::RustRegex(ref regex_matcher) => {

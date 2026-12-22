@@ -407,6 +407,10 @@ fn cmp_ext_ranks(p1: &[u32], r1: u32, p2: &[u32], r2: u32) -> Ordering {
 #[inline(never)]
 pub(crate) fn try_files_indexed(args: &HiArgs) -> anyhow::Result<Option<bool>> {
     let Some(targets) = args.eligible_files_index_targets() else { return Ok(None) };
+    if super::zidx_codec::global_excludes_follow_cwd(args.cwd(), targets) {
+        crate::telemetry::record_index_miss(crate::telemetry::MISS_IGNORE_FILE);
+        return Ok(None);
+    }
     let direct_sort_ok = match args.sort_mode() {
         None => true,
         Some((SortModeKind::Path, reverse)) => targets.len() == 1 || !reverse,
@@ -436,7 +440,7 @@ pub(crate) fn try_files_indexed(args: &HiArgs) -> anyhow::Result<Option<bool>> {
             if all_ok {
                 let mut any_nonempty = false;
                 for reply in &replies {
-                    let payload = &reply[1..];
+                    let payload = &reply[9..];
                     if !payload.is_empty() {
                         any_nonempty = true;
                     }

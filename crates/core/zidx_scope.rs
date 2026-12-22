@@ -198,14 +198,14 @@ pub(super) fn indexed_dir_in_scope<'a>(
 }
 
 fn changed_dir_walk_root(args: &HiArgs, user_root: &Path, has_implicit: bool, local_dir_rel: &str) -> PathBuf {
-    let base: Cow<'_, Path> = if has_implicit {
-        Cow::Borrowed(args.cwd())
+    let base: PathBuf = if has_implicit {
+        args.cwd().components().collect()
     } else if user_root.is_absolute() {
-        Cow::Borrowed(user_root)
+        user_root.components().collect()
     } else {
-        Cow::Owned(args.cwd().join(user_root))
+        args.cwd().join(user_root).components().collect()
     };
-    if local_dir_rel.is_empty() { base.into_owned() } else { base.join(local_dir_rel) }
+    if local_dir_rel.is_empty() { base } else { base.join(local_dir_rel) }
 }
 
 #[derive(Clone, Copy)]

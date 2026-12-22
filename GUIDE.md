@@ -771,20 +771,18 @@ Unfortunately, there is one additional complexity in ripgrep that can make it
 difficult to reason about binary files. That is, the way binary detection works
 depends on the way that ripgrep searches your files. Specifically:
 
-* When ripgrep uses memory maps on small single-threaded files, binary detection
+* When ripgrep is given a few small files by name (or `--mmap`), it searches each
+  file as one block of memory, and binary detection
   is performed on the first few kilobytes of the file in addition to every
   matching line. (Note: on multi-megabyte files sliced by ZenGrep's parallel
   intra-file engine, every slice is checked consistently for NUL bytes just
   like streaming mode, while streaming through reusable `256 KiB` / `1 MiB`
   chunked `pread` buffers.)
-* When ripgrep doesn't use memory maps, then binary detection is performed on
-  all bytes searched.
+* Otherwise, binary detection is performed on all bytes searched.
 
 This means that whether a file is detected as binary or not can change based
 on the internal search strategy used by ripgrep. If you prefer to keep
-ripgrep's binary file detection consistent, then you can disable memory maps
-via the `--no-mmap` flag. (The cost will be a small performance regression when
-searching very large files on some platforms.)
+ripgrep's binary file detection consistent, then pass the `--no-mmap` flag.
 
 
 ### Preprocessor
@@ -1043,7 +1041,7 @@ ZenGrep adds several optional diagnostics, catalog controls, and safety
 environment variables on top of standard `ripgrep 16.0.0`:
 
 * `--index` / `--no-index`: Force (even outside default repository/file-count
-  eligibility heuristics) or bypass the out-of-repo `ZRGIDX08` trigram and file
+  eligibility heuristics) or bypass the out-of-repo `ZRGIDX09` trigram and file
   catalog stored under `$XDG_CACHE_HOME/zrg/v2` (default `~/.cache/zrg/v2` on
   Unix; automatic eligibility-gated reuse is the default).
 * `--zrg-warm [PATH]`: Synchronously build or incrementally refresh the `.zidx`

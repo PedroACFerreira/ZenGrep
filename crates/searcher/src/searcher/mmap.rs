@@ -15,6 +15,7 @@ pub struct MmapChoice(MmapChoiceImpl);
 #[derive(Clone, Debug)]
 enum MmapChoiceImpl {
     Auto,
+    HeapSnapshot { max_len: usize },
     Never,
 }
 
@@ -55,6 +56,17 @@ impl MmapChoice {
     /// memory map.
     pub unsafe fn auto() -> MmapChoice {
         MmapChoice(MmapChoiceImpl::Auto)
+    }
+
+    /// Never use memory maps, but copy regular files of at most `max_len`
+    /// bytes on to the heap and search that copy as one contiguous slice.
+    ///
+    /// Results (including binary detection) are identical to a memory map of
+    /// the same bytes, but a file that is truncated by another process while
+    /// it is being searched cannot raise `SIGBUS`. Larger files and streams
+    /// are searched incrementally, as with `never`.
+    pub fn heap_snapshot(max_len: usize) -> MmapChoice {
+        MmapChoice(MmapChoiceImpl::HeapSnapshot { max_len })
     }
 
     /// Never use memory maps, no matter what. This is the default.
@@ -129,6 +141,28 @@ impl MmapChoice {
                 None
             }
         }
+    }
+
+    /// Returns the size limit for `file` if it should be searched as a heap
+    /// snapshot. The same inputs that are never mapped are never snapshotted.
+    pub(crate) fn snapshot_limit(
+        &self,
+        file: &File,
+        path: Option<&Path>,
+    ) -> Option<usize> {
+        let MmapChoiceImpl::HeapSnapshot { max_len } = self.0 else {
+            return None;
+        };
+        // Memory maps are never used on macOS (see `open`), so snapshots would
+        // only make its results differ from the incremental reader's.
+        if cfg!(target_os = "macos") || path.is_some_and(is_pseudo_fs) {
+            return None;
+        }
+        file.metadata()
+            .is_ok_and(|md| {
+                md.is_file() && md.len() > 0 && md.len() <= max_len as u64
+            })
+            .then_some(max_len)
     }
 
     /// Whether this strategy may employ memory maps or not.

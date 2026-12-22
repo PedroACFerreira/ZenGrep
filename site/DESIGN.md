@@ -13,7 +13,7 @@
 
 ## 3. Honesty & Anti-Slop Rules
 - Every benchmark bar, crossover curve, roofline point, and ecosystem comparison cell is derived directly from `bench/ARCHIVED_RESULTS.json` and `bench/ECOSYSTEM_COMPARISON.json` (`python3 bench/reproduce.py --audit`: 834 offline assertions).
-- Separate mechanisms (multi-branch SIMD + `Chunk-0` log scanning vs `ZRGIDX08` repository pruning) are explicitly separated and never multiplied together.
+- Separate mechanisms (multi-branch SIMD + `Chunk-0` log scanning vs `ZRGIDX09` repository pruning) are explicitly separated and never multiplied together.
 - Zero external CDN/font/script requests; 100% self-contained offline HTML.
 - Zero copy tells (`0` em-dashes, en-dashes, middle-dot chains, or `"Fig. 01"` labels in `site/src/*`, enforced by `python3 site/build_singlefile.py --check`).
 

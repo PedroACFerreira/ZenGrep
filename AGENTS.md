@@ -8,7 +8,7 @@
    - Runtime-dispatched `AVX-512 BW+VL` (`64 B/iter`), `AVX2` (`32 B/iter`), and `ARM64 NEON` (`16 B/iter`) nibble lookup prefilters for `2..=16` case-insensitive alternation branches, plus conservative UTF-8 byte-trigram algebra (`TrigramPlan`, including file-level `FileAnd` conjunctions across chunks).
 2. **`Chunk-0` Bandwidth-Probed Parallel File Slicer (`crates/core/parallel_file.rs`):**
    - Benchmarks single-core `GiB/s` on the first `2 MiB` of large files (`>= 512 KiB` on standalone files, `>= 16 MiB` inside parallel directory walks on Unix) and caps worker concurrency at the memory-bandwidth roof using reusable `256 KiB` / `1 MiB` (`+ 32 KiB` overlap) chunked `pread` worker buffers.
-3. **Self-Verifying `ZRGIDX08` Superchunk Trigram Catalog (`crates/core/trigram_index.rs`, `crates/core/zidx_codec.rs`, `crates/core/index_build.rs`, `crates/core/index_exec.rs`, `crates/core/files_index.rs`):**
+3. **Self-Verifying `ZRGIDX09` Superchunk Trigram Catalog (`crates/core/trigram_index.rs`, `crates/core/zidx_codec.rs`, `crates/core/index_build.rs`, `crates/core/index_exec.rs`, `crates/core/files_index.rs`):**
    - Out-of-repo `.zidx` indexes live under `${XDG_CACHE_HOME:-$HOME/.cache}/zrg/v2` (override via `ZRG_CACHE_DIR`; never inside target repositories and never in `/tmp`).
    - Validates header + 64 KiB Merkle metadata block checksums + per-trigram posting checksums, external/global ignore-file hashes, and nanosecond `(mtime, ctime, size, ino)` stamps via fused `openat` + `fstatat` before trusting any cached entry.
    - Non-Unix targets (`Windows`, `wasm32-wasip1`) compile cleanly through `crates/core/non_unix_stubs.rs` using standard SIMD-accelerated search.

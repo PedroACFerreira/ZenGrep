@@ -158,7 +158,11 @@ fn try_dispatch_early_cli(
     if first == "--zrg-build-index-internal" {
         telemetry::record_engine_path(telemetry::PATH_INDEX_BUILD_BG);
         if let Some(root) = raw.next() {
-            let threads = (ignore::types::available_parallelism() / 2).clamp(1, 16);
+            let threads = std::env::var("ZRG_BUILD_THREADS")
+                .ok()
+                .and_then(|v| v.parse::<usize>().ok())
+                .map(|n| n.clamp(1, 12))
+                .unwrap_or_else(|| (ignore::types::available_parallelism() / 2).clamp(1, 4));
             let _ = trigram_index::build_index_for_root(std::path::Path::new(&root), threads);
         }
         telemetry::emit_telemetry_on_exit(proc_started, 0);

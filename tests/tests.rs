@@ -24,7 +24,7 @@ mod multiline;
 mod max_bytes;
 // Regression tests.
 mod regression;
-// ZenGrep ZRGIDX08 trigram index, --files catalog, PCRE2 lookaround pruning, and worktree seeding tests.
+// ZenGrep ZRGIDX09 trigram index, --files catalog, PCRE2 lookaround pruning, and worktree seeding tests.
 mod zengrep_index;
 // ZenGrep git/jj/submodule ignore boundary, umbrella crawl guard, doctor, and installer tests.
 mod zengrep_security;

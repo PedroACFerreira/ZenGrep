@@ -332,11 +332,21 @@ pub(super) fn spawn_holding_flock(lock_path: &Path, internal_flag: &str, canon_r
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
+    let is_bg_build = internal_flag == "--zrg-build-index-internal";
     unsafe {
         cmd.pre_exec(move || {
             let fl = libc::fcntl(dup_raw, libc::F_GETFD);
             if fl < 0 || libc::fcntl(dup_raw, libc::F_SETFD, fl & !libc::FD_CLOEXEC) < 0 {
                 return Err(io::Error::last_os_error());
+            }
+            if is_bg_build {
+                // Keep background index builds polite so foreground searches and desktop work stay crisp.
+                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                #[cfg(target_os = "linux")]
+                {
+                    let param = libc::sched_param { sched_priority: 0 };
+                    let _ = libc::sched_setscheduler(0, libc::SCHED_BATCH, &param);
+                }
             }
             Ok(())
         });
@@ -436,6 +446,17 @@ pub(super) fn hash_root(canon_root: &Path) -> HashStem {
     HashStem(out)
 }
 
+/// `hash_root` with its last 8 digits replaced by this build's engine fingerprint. It names the
+/// watcher's `.wsock` and `.wlock`, so a new `zrg` neither queries a watcher left running by an
+/// older engine nor waits for its lock; the old one idles out by itself.
+#[cfg(target_os = "linux")]
+pub(super) fn watch_stem(canon_root: &Path) -> HashStem {
+    const ENGINE_FP: &[u8; 8] = env!("ZRG_ENGINE_FP").as_bytes().as_array().unwrap();
+    let mut stem = hash_root(canon_root);
+    stem.0[24..].copy_from_slice(ENGINE_FP);
+    stem
+}
+
 #[inline]
 pub(super) fn cache_artifact_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
     let dir_bytes = dir.as_os_str().as_bytes();
@@ -492,9 +513,15 @@ pub(super) fn is_zrg_cache_artifact_name(name: &str) -> bool {
 
 /// Open a regular file owned by `geteuid()` without following symlinks or blocking on FIFOs.
 fn open_verified_owner_regular(path: &Path) -> Option<(File, fs::Metadata)> {
+    // Only `record_index_use` may move an index's access time, not `prune_cache` reading its header.
+    // `O_NOATIME` needs file ownership, which is checked below anyway.
+    #[cfg(target_os = "linux")]
+    const FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOATIME;
+    #[cfg(not(target_os = "linux"))]
+    const FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let f = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .custom_flags(FLAGS)
         .open(path)
         .ok()?;
     let m = f.metadata().ok()?;
@@ -1042,27 +1069,114 @@ pub(super) fn record_ignore_err_path(mu: &Mutex<Vec<PathBuf>>, err: &ignore::Err
     });
 }
 
-fn prune_superseded_and_orphaned_indexes(dir: &Path, canon_root: &Path) {
+const DAY_SECS: u64 = 86_400;
+/// Indexes nobody searched for this long are dropped; the next search rebuilds them.
+const MAX_IDLE_SECS: u64 = 14 * DAY_SECS;
+/// Same, for roots in scratch space (`$TMPDIR`, `/tmp`, `/var/tmp`, any `.cache`).
+const MAX_SCRATCH_IDLE_SECS: u64 = DAY_SECS;
+/// Above this total, the longest-idle indexes go first (never one used within a day).
+const MAX_CACHE_BYTES: u64 = 4 << 30;
+
+/// Seconds since a cache file was last written or, for an index, last searched.
+fn idle_secs(md: &fs::Metadata) -> u64 {
+    [md.modified(), md.accessed()]
+        .into_iter()
+        .flatten()
+        .map(|t| t.elapsed().map_or(0, |d| d.as_secs()))
+        .min()
+        .unwrap_or(0)
+}
+
+/// Records a search in the index's access time, at most hourly. It is set explicitly because
+/// `noatime`/`relatime` mounts do not, and leaves the mtime that watchers identify it by.
+pub(super) fn record_index_use(idx_file: &File) {
+    if idx_file.metadata().is_ok_and(|md| idle_secs(&md) >= 3_600) {
+        let _ = idx_file.set_times(fs::FileTimes::new().set_accessed(std::time::SystemTime::now()));
+    }
+}
+
+fn is_scratch_root(root: &Path) -> bool {
+    root.starts_with("/tmp")
+        || root.starts_with("/var/tmp")
+        || root.components().any(|c| c.as_os_str() == ".cache")
+        || is_under_tmpdir(root)
+}
+
+fn is_superseded_zidx_magic(path: &Path) -> bool {
+    let Some((mut f, len)) = open_verified_zidx_file(path) else { return false };
+    if len < 8 {
+        return false;
+    }
+    let mut magic = [0u8; 8];
+    f.read_exact(&mut magic).is_ok() && magic.starts_with(b"ZRGIDX0") && &magic != super::MAGIC
+}
+
+/// Drops superseded, orphaned, and long-unused indexes plus the leftovers of dead builders and
+/// watchers. Runs after each index publication and never touches `canon_root`'s own index.
+fn prune_cache(dir: &Path, canon_root: &Path) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     let self_hash = hash_root(canon_root);
-    for ent in rd.flatten() {
-        let p = ent.path();
-        if p.extension() != Some(OsStr::new("zidx")) {
-            continue;
-        }
-        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
-        if stem == self_hash.as_str() {
-            continue;
-        }
-        let Some(sum) = inspect_zidx_header(&p, false) else { continue };
-        let sp = Path::new(&sum.root);
-        let is_orphan =
-            (sum.root.starts_with("/tmp/") || sum.root.starts_with("/var/tmp/") || is_under_tmpdir(sp)) && !sp.exists();
-        let is_sub = sp != canon_root && sp.starts_with(canon_root) && !sp.join(".git").exists();
-        if is_orphan || is_sub {
-            for ext in ["zidx", "lock", "wfail", "err_dirs"] {
-                let _ = fs::remove_file(cache_artifact_path(dir, stem, ext));
+    let remove_index = |stem: &str| {
+        // Hold `.lock` non-blocking before removing so we never unlink an active builder's lock.
+        let lock_path = cache_artifact_path(dir, stem, "lock");
+        let _lock_guard = match open_private_rw_file(&lock_path, false) {
+            Ok(lf) => {
+                if unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                    return false;
+                }
+                Some(lf)
             }
+            Err(_) => None,
+        };
+        for ext in ["zidx", "lock", "wfail", "err_dirs"] {
+            let _ = fs::remove_file(cache_artifact_path(dir, stem, ext));
+        }
+        true
+    };
+    let (mut kept, mut total_bytes) = (Vec::new(), 0u64);
+    for ent in rd.flatten() {
+        let fname = ent.file_name();
+        let Some(name) = fname.to_str().filter(|n| is_zrg_cache_artifact_name(n)) else { continue };
+        let Ok(md) = ent.metadata() else { continue };
+        let idle = idle_secs(&md);
+        if let Some(stem) = name.strip_suffix(".zidx") {
+            total_bytes += md.len();
+            if stem == self_hash.as_str() {
+                continue;
+            }
+            let is_dead = idle > MAX_IDLE_SECS
+                || is_superseded_zidx_magic(&ent.path())
+                || inspect_zidx_header(&ent.path(), false).is_some_and(|sum| {
+                    let root = Path::new(&sum.root);
+                    let is_sub = root != canon_root && root.starts_with(canon_root) && !root.join(".git").exists();
+                    is_sub || (is_scratch_root(root) && (idle > MAX_SCRATCH_IDLE_SECS || !root.exists()))
+                });
+            if is_dead && remove_index(stem) {
+                total_bytes -= md.len();
+            } else if !is_dead {
+                kept.push((idle, md.len(), stem.to_owned()));
+            }
+        } else if name.contains(".tmp.") || name.contains(".wsock.t") {
+            if idle > DAY_SECS {
+                let _ = fs::remove_file(ent.path());
+            }
+        } else if let Some(stem) = name.strip_suffix(".wlock").filter(|_| idle > MAX_IDLE_SECS)
+            && let Ok(lock) = open_private_rw_file(&ent.path(), false)
+            // Holding the lock proves that no watcher is alive behind it.
+            && unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0
+        {
+            let _ = fs::remove_file(cache_artifact_path(dir, stem, "wsock"));
+            let _ = fs::remove_file(cache_artifact_path(dir, stem, "wfail"));
+            let _ = fs::remove_file(ent.path());
+        }
+    }
+    kept.sort_unstable_by(|a, b| b.cmp(a));
+    for (idle, bytes, stem) in kept {
+        if total_bytes <= MAX_CACHE_BYTES || idle <= DAY_SECS {
+            break;
+        }
+        if remove_index(&stem) {
+            total_bytes -= bytes;
         }
     }
 }
@@ -1080,8 +1194,9 @@ pub(super) fn finalize_published_index(
         let _ = df.sync_all();
     }
     sync_walk_error_stamp_file(dir, canon_root, saw_walk_errors, err_paths);
+    let _ = fs::remove_file(cache_artifact_path(dir, &watch_stem(canon_root), "wfail"));
     let _ = fs::remove_file(cache_artifact_path(dir, &hash_root(canon_root), "wfail"));
-    prune_superseded_and_orphaned_indexes(dir, canon_root);
+    prune_cache(dir, canon_root);
     Ok(())
 }
 

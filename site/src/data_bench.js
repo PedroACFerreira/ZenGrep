@@ -1,6 +1,6 @@
 /* Short 1-line '?' tooltips. Benchmark data comes from bench/*.json via site/build_singlefile.py. */
 window.ZRG_HELP = {
-  "kpi-repo": { title: "Up to 18x faster repeat repo search", body: "3.7 MiB trigram index in ~/.cache/zrg paired with an OS file watcher that auto-exits after 15m idle (1.38 ms vs 24.7 ms on 50k files).", term: "ZRGIDX08 + inotify" },
+  "kpi-repo": { title: "Up to 18x faster repeat repo search", body: "3.7 MiB trigram index in ~/.cache/zrg paired with an OS file watcher that auto-exits after 15m idle (1.38 ms vs 24.7 ms on 50k files).", term: "ZRGIDX09 + inotify" },
   "kpi-log": { title: "Up to 50x faster multi-word logs", body: "AVX-512, AVX2, and ARM64 NEON check up to 16 case-insensitive words in one pass across sliced pread buffers (26.3 ms vs 1,291 ms on 1 GiB).", term: "Multi-tier SIMD nibble LUT" },
   "kpi-ram": { title: "Up to 123x less log RAM", body: "Reuses 256 KiB L2-resident pread64 buffers (8.4 MiB RSS) instead of mapping whole 1 GiB files (1,030 MiB).", term: "Chunk-0 probe + 256 KiB pread" },
   "kpi-live": { title: "Up to 85x faster on binary packs", body: "64 KiB early NUL check skips 1 GiB binary blobs before multiline heap allocation (6.7 MiB vs 1,030 MiB).", term: "Early 64 KiB NUL cutoff" },

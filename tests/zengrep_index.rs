@@ -240,7 +240,7 @@ fn corrupt_zidx_recovery_and_cache_lifecycle() {
     let catalogs = zidx_files(cache);
     assert!(!catalogs.is_empty());
     let clean = catalogs.iter().map(|p| fs::read(p).unwrap()).max_by_key(|b| b.len()).unwrap();
-    assert!(clean.len() > 136 && clean.starts_with(b"ZRGIDX08"));
+    assert!(clean.len() > 136 && clean.starts_with(b"ZRGIDX09"));
 
     let sorted_lines = |b: &[u8]| -> Vec<u8> {
         let mut ls: Vec<&[u8]> = b.split(|&c| c == b'\n').filter(|l| !l.is_empty()).collect();
@@ -493,6 +493,129 @@ fn live_watcher_scoping_filters_and_live_edits() {
     let _ = env.cmd_in(&repo).args(["--zrg-watch-internal", "--stop-all"]).output();
 }
 
+/// A watcher left running by another engine build is neither believed nor allowed to block a new one.
+#[cfg(target_os = "linux")]
+#[test]
+fn watcher_from_another_engine_build_is_ignored() {
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixListener;
+
+    let env = TestEnv::new("zidx_other_engine_watcher");
+    let repo = env.path("repo");
+    init_git_stub(&repo);
+    write_tree(&repo, &[("a.txt", "OLD_ENGINE_TOKEN\n"), ("b.txt", "other\n")]);
+    assert!(env.cmd_in(&repo).args(["--zrg-warm", "."]).env("ZRG_WATCH", "0").output().unwrap().status.success());
+    let root_hash = zidx_files(&env.cache)[0].file_stem().unwrap().to_str().unwrap().to_owned();
+
+    // Old engines name both files after the bare root hash. This one answers every query with
+    // "clean, zero candidate files".
+    let old_sock = env.cache.join(format!("{root_hash}.wsock"));
+    let old_lock = File::create(env.cache.join(format!("{root_hash}.wlock"))).unwrap();
+    old_lock.lock().unwrap();
+    // `sun_path` is short, so bind through the current directory's descriptor.
+    let cache_dir = File::open(&env.cache).unwrap();
+    let via_fd = format!("/dev/fd/{}/{root_hash}.wsock", std::os::fd::AsRawFd::as_raw_fd(&cache_dir));
+    let listener = UnixListener::bind(via_fd).unwrap();
+    std::thread::spawn(move || {
+        while let Ok((mut conn, _)) = listener.accept() {
+            let _ = conn.read(&mut [0u8; 4096]);
+            let _ = conn.write_all(&[3, 1, 0, 0]);
+        }
+    });
+
+    let search = || env.cmd_in(&repo).args(["-l", "OLD_ENGINE_TOKEN"]).env("ZRG_WATCH", "1").output().unwrap();
+    assert_eq!(search().stdout, b"a.txt\n");
+    assert!(env.cmd_in(&repo).args(["--zrg-warm", "."]).env("ZRG_WATCH", "1").output().unwrap().status.success());
+    let own_watcher_started = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        fs::read_dir(&env.cache).unwrap().map(|e| e.unwrap().path()).any(|p| p.extension().is_some_and(|e| e == "wsock") && p != old_sock)
+    });
+    assert!(own_watcher_started, "the other build's lock must not block this build's watcher");
+    assert_eq!(search().stdout, b"a.txt\n");
+    let _ = env.cmd_in(&repo).args(["--zrg-watch-internal", "--stop-all"]).output();
+}
+
+/// The index never hides what a plain walk finds: a line ending inside the searcher's 3-byte BOM
+/// probe is searched before a later NUL, and global excludes anchor to the working directory.
+#[cfg(unix)]
+#[test]
+fn index_agrees_with_walk_on_early_nul_and_anchored_global_excludes() {
+    let env = TestEnv::new("zidx_walk_parity");
+    let repo = env.path("repo");
+    init_git_stub(&repo);
+    let excludes = env.path("xdg/git/ignore");
+    fs::create_dir_all(excludes.parent().unwrap()).unwrap();
+    fs::write(&excludes, "/notes\n").unwrap();
+    write_tree(&repo, &[("sub/notes/a.txt", "PARITY_TOKEN\n"), ("sub/b.txt", "PARITY_TOKEN\n")]);
+    fs::write(repo.join("nul.bin"), b"q\nPARITY_TOKEN\n\0").unwrap();
+    fs::write(repo.join("early.bin"), b"PARITY_TOKEN\n\0").unwrap();
+    // The match is in the 3-byte first read here, and only there.
+    fs::write(repo.join("probe.bin"), b"zq\nother text\n\0").unwrap();
+
+    let run = |dir: &Path, args: &[&str]| {
+        let mut cmd = env.cmd_in(dir);
+        cmd.args(args).env("ZRG_WATCH", "0").env("XDG_CONFIG_HOME", env.path("xdg")).env_remove("GIT_CONFIG_GLOBAL");
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1").env("HOME", env.path("no-home"));
+        String::from_utf8(cmd.output().unwrap().stdout).unwrap()
+    };
+    // The shared index is built from a subdirectory, then searched from there and from the root.
+    run(&repo.join("sub"), &["--zrg-warm", ".."]);
+    for (dir, want) in [(repo.join("sub"), "b.txt\n"), (repo.clone(), "sub/b.txt\nsub/notes/a.txt\n")] {
+        let args = ["--sort", "path", "-l", "PARITY_TOKEN"];
+        assert_eq!(run(&dir, &[&["--index"], &args[..]].concat()), want);
+        assert_eq!(run(&dir, &[&["--no-index"], &args[..]].concat()), want);
+    }
+    for mode in ["--index", "--no-index"] {
+        assert_eq!(run(&repo, &[mode, "-l", "zq|PARITY_ABSENT", "-g", "*.bin"]), "probe.bin\n", "{mode}");
+    }
+}
+
+/// Publishing an index drops unused, orphaned, and over-cap indexes, but never one searched recently.
+#[cfg(unix)]
+#[test]
+fn unused_cached_indexes_are_pruned() {
+    use std::fs::FileTimes;
+    use std::time::SystemTime;
+
+    let env = TestEnv::new("zidx_prune");
+    let days_idle = |path: &Path, days: u64| {
+        let t = SystemTime::now() - Duration::from_secs(days * 86_400 + 60);
+        File::options().write(true).open(path).unwrap().set_times(FileTimes::new().set_accessed(t).set_modified(t)).unwrap();
+    };
+    let warm = |name: &str| -> PathBuf {
+        let (repo, before) = (env.path(name), zidx_files(&env.cache));
+        init_git_stub(&repo);
+        write_tree(&repo, &[("a.txt", "PRUNE_TOKEN\n")]);
+        let out = env.cmd_in(&repo).args(["--zrg-warm", "."]).env("ZRG_WATCH", "0").output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        zidx_files(&env.cache).into_iter().find(|p| !before.contains(p)).expect("a new index")
+    };
+    let (unused, searched) = (warm("unused"), warm("searched"));
+    let fake = |digit: &str, ext: &str, len: u64| -> PathBuf {
+        let path = env.cache.join(format!("{}.{ext}", digit.repeat(32)));
+        File::create(&path).unwrap().set_len(len).unwrap();
+        path
+    };
+    // Sparse stand-ins: 3 GiB each, so only one of them fits under the 4 GiB cap.
+    let (big_older, big_newer) = (fake("a", "zidx", 3 << 30), fake("b", "zidx", 3 << 30));
+    let (dead_lock, held_lock) = (fake("c", "wlock", 0), fake("d", "wlock", 0));
+    let half_built = fake("e", "zidx.tmp.1", 10);
+    let holder = File::open(&held_lock).unwrap();
+    holder.lock().unwrap();
+
+    for (path, days) in [(&unused, 15), (&searched, 15), (&big_older, 5), (&big_newer, 3), (&dead_lock, 15), (&held_lock, 15), (&half_built, 2)] {
+        days_idle(path, days);
+    }
+    let mtime = fs::metadata(&searched).unwrap().modified().unwrap();
+    assert_eq!(env.cmd_in(&env.path("searched")).args(["-l", "PRUNE_TOKEN"]).env("ZRG_WATCH", "0").output().unwrap().stdout, b"a.txt\n");
+    assert_eq!(fs::metadata(&searched).unwrap().modified().unwrap(), mtime, "recording a use must keep the mtime");
+
+    let fresh = warm("fresh");
+    let kept = |p: &PathBuf| p.exists();
+    assert_eq!([&unused, &big_older, &dead_lock, &half_built].map(kept), [false; 4]);
+    assert_eq!([&searched, &big_newer, &held_lock, &fresh].map(kept), [true; 4]);
+}
+
 /// Parallel intra-file search matches sequential `-j1` byte-for-byte and honors late binary NULs.
 #[cfg(unix)]
 #[test]
@@ -560,4 +683,25 @@ fn parallel_intra_file_arena_dense_and_late_nul_parity() {
     let suppressed = env.run_in(env.dir.path(), &["--no-index", "--sort", "path", "-l", "LATE_NUL_RACE_NEEDLE_991", late_s]);
     assert_eq!((suppressed.status.code(), suppressed.stdout.is_empty()), (Some(1), true));
     assert_eq!(env.run_in(env.dir.path(), &["--no-index", "--sort", "path", "-a", "-l", "LATE_NUL_RACE_NEEDLE_991", late_s]).status.code(), Some(0));
+}
+
+/// Regression for changed-directory rescan with `-g 'src/**'` on `.` and `./` explicit roots.
+#[cfg(unix)]
+#[test]
+fn glob_search_on_dot_and_dot_slash_sees_new_files_in_changed_dir() {
+    let env = TestEnv::new("zrg_dot_glob_changed_dir");
+    let root = env.path("repo");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(root.join("src/old.rs"), "const OLD_TOKEN: &str = \"alpha\";\n").unwrap();
+    assert!(env.cmd_in(&root).args(["--zrg-warm", "."]).env("ZRG_WATCH", "0").output().unwrap().status.success());
+
+    // Create a brand-new file inside `src/` so `src/` becomes a changed dir relative to the index.
+    fs::write(root.join("src/added.rs"), "const NEW_GLOB_NEEDLE_771: &str = \"found\";\n").unwrap();
+
+    for target in [".", "./", "./src/.."] {
+        let idx_out = env.cmd_in(&root).env("ZRG_WATCH", "0").args(["--sort", "path", "-g", "src/**", "NEW_GLOB_NEEDLE_771", target]).output().unwrap();
+        let raw_out = env.cmd_in(&root).env("ZRG_WATCH", "0").args(["--no-index", "--sort", "path", "-g", "src/**", "NEW_GLOB_NEEDLE_771", target]).output().unwrap();
+        assert_eq!(idx_out.status.code(), Some(0), "indexed search missed new file on target={target}");
+        assert_eq!(idx_out.stdout, raw_out.stdout, "parity mismatch on target={target}");
+    }
 }

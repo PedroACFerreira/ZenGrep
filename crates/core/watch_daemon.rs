@@ -1,9 +1,11 @@
 /*!
 Ephemeral, self-terminating kernel `inotify` directory watcher for `ZenGrep` (`zrg`).
 
-- Holds an exclusive `flock` on `<cache>/<hash>.wlock` (passed race-free across `exec` via
-  `ZRG_LOCK_FD`), listens on owner-only (`0600`) `<hash>.wsock`, and exits after
+- Holds an exclusive `flock` on `<cache>/<stem>.wlock` (passed race-free across `exec` via
+  `ZRG_LOCK_FD`), listens on owner-only (`0600`) `<stem>.wsock`, and exits after
   `ZRG_WATCH_IDLE_SECS` (default 900s), when `.zidx` is removed, or on `STOP`.
+- `<stem>` is the root hash ending in the engine fingerprint (`zidx_vfs::watch_stem`), so
+  clients and watchers built from different sources never talk to each other.
 */
 
 use std::{
@@ -185,7 +187,7 @@ mod imp {
 
     #[inline]
     fn watch_lock_path(canon_root: &Path) -> PathBuf {
-        zidx_vfs::cache_artifact_path(&cache_dir(), &hash_root(canon_root), "wlock")
+        zidx_vfs::cache_artifact_path(&cache_dir(), &zidx_vfs::watch_stem(canon_root), "wlock")
     }
 
     struct SockNameBuf([u8; 38]);
@@ -215,7 +217,7 @@ mod imp {
     #[inline]
     fn watch_sock_name(canon_root: &Path) -> SockNameBuf {
         let mut buf = [0u8; 38];
-        buf[..32].copy_from_slice(hash_root(canon_root).as_bytes());
+        buf[..32].copy_from_slice(zidx_vfs::watch_stem(canon_root).as_bytes());
         buf[32..].copy_from_slice(b".wsock");
         SockNameBuf(buf)
     }
@@ -268,11 +270,11 @@ mod imp {
         rc == 0 && (len as usize) == std::mem::size_of::<libc::ucred>() && cred.uid == unsafe { libc::geteuid() }
     }
 
-    /// `<hash>.wfail` records the header checksum of an index the watcher already failed to set
-    /// up on, so queries stop respawning it until a different index is published.
+    /// `<watch_stem>.wfail` records the header checksum of an index the watcher already failed to
+    /// set up on, so queries stop respawning it until a different index or engine is published.
     #[inline]
     fn watch_fail_path(cdir: &Path, canon_root: &Path) -> PathBuf {
-        zidx_vfs::cache_artifact_path(cdir, &hash_root(canon_root), "wfail")
+        zidx_vfs::cache_artifact_path(cdir, &zidx_vfs::watch_stem(canon_root), "wfail")
     }
 
     fn record_watch_fail(cdir: &Path, canon_root: &Path, header_csum: u64) {
@@ -355,7 +357,7 @@ mod imp {
         zidx_vfs::spawn_holding_flock(&watch_lock_path(canon_root), "--zrg-watch-internal", canon_root);
     }
 
-    /// Visits every `<hash>.wsock` socket entry in `dir` by name.
+    /// Visits every `.wsock` socket entry in `dir` by name, whichever engine build bound it.
     fn for_each_watch_sock(dir: &Path, mut f: impl FnMut(&str, &fs::DirEntry)) {
         let Ok(rd) = fs::read_dir(dir) else { return };
         for ent in rd.flatten() {
@@ -1018,8 +1020,8 @@ mod imp {
     }
 
     fn current_ignore_env_fp() -> u64 {
-        let mut buf = Vec::with_capacity(128);
-        for key in ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL"] {
+        let mut buf = Vec::with_capacity(192);
+        for key in ["HOME", "XDG_CONFIG_HOME", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"] {
             buf.push(0xff);
             if let Some(v) = std::env::var_os(key) {
                 buf.extend_from_slice(v.as_bytes());
@@ -1453,21 +1455,41 @@ mod imp {
         }
     }
 
+    fn read_exact_deadline(stream: &mut UnixStream, mut buf: &mut [u8], deadline: Instant) -> bool {
+        while !buf.is_empty() {
+            let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                return false;
+            };
+            let _ = stream.set_read_timeout(Some(rem.max(Duration::from_millis(1))));
+            match stream.read(buf) {
+                Ok(0) => return false,
+                Ok(n) => buf = &mut buf[n..],
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => return false,
+            }
+        }
+        true
+    }
+
     fn refresh_or_reload_active(
         canon_root: &Path,
         idx_path: &Path,
-        active: &mut ActiveRepoWatch,
+        active_slot: &mut Option<ActiveRepoWatch>,
         want_csum: Option<u64>,
         only_when_replaced: bool,
     ) -> bool {
+        let Some(active) = active_slot.as_mut() else { return false };
         active.drain_events();
         if only_when_replaced && !active.zidx_replaced {
             return true;
         }
         let Some(cur_stamp) = FileIdStamp::from_path(idx_path) else { return false };
         if cur_stamp != active.zidx_stamp || want_csum.is_some_and(|w| w != active.header_checksum) {
+            // Drop old watch (and its inotify fd + index buffers) before building the replacement
+            // so reloads never hold two full index snapshots or double watch counts simultaneously.
+            *active_slot = None;
             let Some(reloaded) = build_active_watch(canon_root) else { return false };
-            *active = reloaded;
+            *active_slot = Some(reloaded);
             #[cfg(target_env = "gnu")]
             unsafe {
                 libc::malloc_trim(0);
@@ -1481,7 +1503,7 @@ mod imp {
     fn handle_client_conn(
         canon_root: &Path,
         idx_path: &Path,
-        active: &mut ActiveRepoWatch,
+        active_slot: &mut Option<ActiveRepoWatch>,
         stream: &mut UnixStream,
         req_buf: &mut Vec<u8>,
         resp_buf: &mut Vec<u8>,
@@ -1491,8 +1513,9 @@ mod imp {
         if !prepare_authenticated_stream(stream, 20) {
             return false;
         }
+        let req_deadline = Instant::now() + Duration::from_millis(200);
         let mut op = [0u8; 1];
-        if stream.read_exact(&mut op).is_err() {
+        if !read_exact_deadline(stream, &mut op, req_deadline) {
             return false;
         }
         match op[0] {
@@ -1502,15 +1525,19 @@ mod imp {
             }
             b'Q' => {
                 let mut req = [0u8; 48];
-                if stream.read_exact(&mut req).is_err() {
+                if !read_exact_deadline(stream, &mut req, req_deadline) {
                     return false;
                 }
                 let want_csum = u64::from_le_bytes(req[..8].try_into().unwrap());
                 *deadline = Instant::now() + idle_dur;
-                if !refresh_or_reload_active(canon_root, idx_path, active, Some(want_csum), false) {
+                if !refresh_or_reload_active(canon_root, idx_path, active_slot, Some(want_csum), false) {
                     let _ = stream.write_all(&[STATUS_FALLBACK]);
                     return true;
                 }
+                let Some(active) = active_slot.as_mut() else {
+                    let _ = stream.write_all(&[STATUS_FALLBACK]);
+                    return true;
+                };
                 if want_csum != active.header_checksum || active.invalidated {
                     let _ = stream.write_all(&[STATUS_FALLBACK]);
                     return active.invalidated;
@@ -1534,7 +1561,7 @@ mod imp {
             b'F' => {
                 *deadline = Instant::now() + idle_dur;
                 let mut hdr_buf = [0u8; 16];
-                if stream.read_exact(&mut hdr_buf).is_err() {
+                if !read_exact_deadline(stream, &mut hdr_buf, req_deadline) {
                     return false;
                 }
                 let (raw_sub_op, term) = (hdr_buf[0], hdr_buf[1]);
@@ -1562,7 +1589,7 @@ mod imp {
                     return false;
                 }
                 req_buf.resize(disp_len + sub_len + suf_len, 0);
-                if stream.read_exact(req_buf).is_err() {
+                if !read_exact_deadline(stream, req_buf, req_deadline) {
                     return false;
                 }
                 let sub_end = disp_len + sub_len;
@@ -1574,10 +1601,14 @@ mod imp {
                     return false;
                 };
                 let suf_slice = &req_buf[sub_end..];
-                if !refresh_or_reload_active(canon_root, idx_path, active, None, false) {
+                if !refresh_or_reload_active(canon_root, idx_path, active_slot, None, false) {
                     let _ = stream.write_all(&[STATUS_FALLBACK]);
                     return true;
                 }
+                let Some(active) = active_slot.as_mut() else {
+                    let _ = stream.write_all(&[STATUS_FALLBACK]);
+                    return true;
+                };
                 if req_env_fp != active.env_fp {
                     let _ = stream.write_all(&[STATUS_FALLBACK]);
                     return false;
@@ -1593,6 +1624,8 @@ mod imp {
                     suf_slice,
                     resp_buf,
                 ) {
+                    let payload_len = (resp_buf.len() - 9) as u64;
+                    resp_buf[1..9].copy_from_slice(&payload_len.to_le_bytes());
                     let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
                     let _ = stream.write_all(resp_buf);
                     if resp_buf.capacity() > 1024 * 1024 {
@@ -1610,7 +1643,7 @@ mod imp {
             op if matches!(op & 0x7f, b'E' | b'H' | b'T' | b'G') => {
                 *deadline = Instant::now() + idle_dur;
                 let mut hdr_buf = [0u8; 22];
-                if stream.read_exact(&mut hdr_buf).is_err() {
+                if !read_exact_deadline(stream, &mut hdr_buf, req_deadline) {
                     return false;
                 }
                 let req_env_fp = u64::from_le_bytes(hdr_buf[0..8].try_into().unwrap());
@@ -1623,7 +1656,7 @@ mod imp {
                     return false;
                 }
                 req_buf.resize(sub_len + plan_len + suf_len, 0);
-                if stream.read_exact(req_buf).is_err() {
+                if !read_exact_deadline(stream, req_buf, req_deadline) {
                     return false;
                 }
                 let plan_end = sub_len + plan_len;
@@ -1636,10 +1669,14 @@ mod imp {
                     let _ = stream.write_all(&[STATUS_FALLBACK]);
                     return false;
                 };
-                if !refresh_or_reload_active(canon_root, idx_path, active, None, false) {
+                if !refresh_or_reload_active(canon_root, idx_path, active_slot, None, false) {
                     let _ = stream.write_all(&[STATUS_FALLBACK]);
                     return true;
                 }
+                let Some(active) = active_slot.as_mut() else {
+                    let _ = stream.write_all(&[STATUS_FALLBACK]);
+                    return true;
+                };
                 if req_env_fp != active.env_fp {
                     let _ = stream.write_all(&[STATUS_FALLBACK]);
                     return false;
@@ -1695,7 +1732,8 @@ mod imp {
         let Ok(Some(wlock_file)) = zidx_vfs::acquire_or_adopt_flock(&watch_lock_path(canon_root), false) else {
             return;
         };
-        let Some(mut active) = build_active_watch(canon_root) else { return };
+        let Some(first_active) = build_active_watch(canon_root) else { return };
+        let mut active_slot = Some(first_active);
         #[cfg(target_env = "gnu")]
         unsafe {
             libc::malloc_trim(0);
@@ -1723,18 +1761,33 @@ mod imp {
         let mut deadline = Instant::now() + idle_dur;
         let mut req_buf = Vec::with_capacity(512);
         let mut resp_buf = Vec::with_capacity(512);
+        let mut coalesce_until: Option<Instant> = None;
+        let mut needs_trim = false;
 
         loop {
             let now = Instant::now();
             if now >= deadline {
                 break;
             }
-            let timeout_ms = deadline.saturating_duration_since(now).as_millis().min(60_000) as libc::c_int;
+            let Some(active_ref) = active_slot.as_ref() else {
+                break;
+            };
+            let rem_ms = deadline.saturating_duration_since(now).as_millis();
+            let coalescing = coalesce_until.is_some_and(|t| now < t);
+            let poll_inotify = !active_ref.invalidated && !coalescing;
+            let timeout_ms = if let Some(ct) = coalesce_until.filter(|&t| now < t) {
+                ct.saturating_duration_since(now).as_millis().min(rem_ms).max(1)
+            } else if needs_trim {
+                rem_ms.min(60_000)
+            } else {
+                rem_ms.min(libc::c_int::MAX as u128)
+            } as libc::c_int;
             let mut pfds = [
                 libc::pollfd { fd: listener.as_raw_fd(), events: libc::POLLIN, revents: 0 },
-                libc::pollfd { fd: active.inotify_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
+                libc::pollfd { fd: active_ref.inotify_fd.as_raw_fd(), events: libc::POLLIN, revents: 0 },
             ];
-            let prc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
+            let nfds: libc::nfds_t = if poll_inotify { 2 } else { 1 };
+            let prc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
             if prc < 0 {
                 if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
                     continue;
@@ -1742,38 +1795,55 @@ mod imp {
                 break;
             }
             if prc == 0 {
-                let mut trimmed = false;
-                if req_buf.capacity() > 65_536 {
-                    req_buf = Vec::with_capacity(512);
-                    trimmed = true;
-                }
-                if resp_buf.capacity() > 65_536 {
-                    resp_buf = Vec::with_capacity(512);
-                    trimmed = true;
-                }
-                if active.eval_scratch.trim_if_over(65_536) {
-                    trimmed = true;
-                }
-                if trimmed {
-                    #[cfg(target_env = "gnu")]
-                    unsafe {
-                        libc::malloc_trim(0);
+                if coalescing {
+                    coalesce_until = None;
+                    if !refresh_or_reload_active(canon_root, &idx_path, &mut active_slot, None, true) {
+                        break;
                     }
+                    continue;
+                }
+                if needs_trim {
+                    let mut trimmed = false;
+                    if req_buf.capacity() > 65_536 {
+                        req_buf = Vec::with_capacity(512);
+                        trimmed = true;
+                    }
+                    if resp_buf.capacity() > 65_536 {
+                        resp_buf = Vec::with_capacity(512);
+                        trimmed = true;
+                    }
+                    if let Some(active) = active_slot.as_mut()
+                        && active.eval_scratch.trim_if_over(65_536)
+                    {
+                        trimmed = true;
+                    }
+                    if trimmed {
+                        #[cfg(target_env = "gnu")]
+                        unsafe {
+                            libc::malloc_trim(0);
+                        }
+                    }
+                    needs_trim = false;
                 }
                 continue;
             }
-            if (pfds[1].revents & libc::POLLIN) != 0
-                && !refresh_or_reload_active(canon_root, &idx_path, &mut active, None, true)
-            {
-                break;
+            if poll_inotify && (pfds[1].revents & libc::POLLIN) != 0 {
+                if !refresh_or_reload_active(canon_root, &idx_path, &mut active_slot, None, true) {
+                    break;
+                }
+                // Coalesce bursty IN_MODIFY storms for 80 ms without delaying incoming queries.
+                coalesce_until = Some(Instant::now() + Duration::from_millis(80));
             }
             if (pfds[0].revents & libc::POLLIN) != 0 {
                 let mut stop = false;
+                if let Some(active) = active_slot.as_ref() {
+                    zidx_vfs::record_index_use(&active.idx.idx_file);
+                }
                 while let Ok((mut stream, _)) = listener.accept() {
                     if handle_client_conn(
                         canon_root,
                         &idx_path,
-                        &mut active,
+                        &mut active_slot,
                         &mut stream,
                         &mut req_buf,
                         &mut resp_buf,
@@ -1787,6 +1857,7 @@ mod imp {
                 if stop {
                     break;
                 }
+                needs_trim = true;
             }
         }
         let _ = fs::remove_file(&sock_path);
@@ -2082,8 +2153,9 @@ mod imp {
         };
         let disp_bytes = disp_pref.as_bytes();
         resp.clear();
-        resp.reserve((files.len().min(32_768)) * 32 + 16);
+        resp.reserve((files.len().min(32_768)) * 32 + 24);
         resp.push(STATUS_FILES_STREAM);
+        resp.extend_from_slice(&0u64.to_le_bytes());
         if let Some(DaemonFilesSort::Modified(sort_rev)) = sort_mode {
             return extra_rels.is_empty()
                 && super::super::files_index::stream_compact_modified_filtered(
@@ -2680,7 +2752,11 @@ mod imp {
 
         let mut reply = Vec::with_capacity(65_536);
         stream.read_to_end(&mut reply).ok()?;
-        (*reply.first()? == STATUS_FILES_STREAM).then_some(reply)
+        if reply.len() < 9 || reply[0] != STATUS_FILES_STREAM {
+            return None;
+        }
+        let expected = u64::from_le_bytes(reply[1..9].try_into().ok()?) as usize;
+        (reply.len() == 9 + expected).then_some(reply)
     }
 
     #[allow(clippy::too_many_arguments)]

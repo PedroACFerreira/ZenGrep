@@ -75,6 +75,7 @@ pub(super) fn build_repo_ignore_walk(
         .git_ignore(true)
         .git_exclude(true)
         .require_git(true)
+        .current_dir(canon_root)
         .follow_links(follow_links);
     wb.add_custom_ignore_filename(".rgignore");
     wb
@@ -663,7 +664,7 @@ pub(super) fn execute_fused_dirfd_search(
     let (total_muts, next_slice) = (AtomicUsize::new(0), AtomicUsize::new(0));
     let worker_template =
         args.search_worker(matcher, args.searcher()?, args.printer(mode, bufwtr.buffer()))?;
-    let cap_threads = if idx.num_files() > 40_000 { 16 } else { 8 };
+    let cap_threads = if idx.num_files() > 40_000 { 8 } else { 6 };
     let nthreads = args.threads().min(cap_threads).min(slices.len().max(1));
 
     run_cloned_workers(nthreads, 512 * 1024, &worker_template, |mut worker| {
@@ -819,7 +820,7 @@ pub(super) fn execute_candidate_search(
         (AtomicBool::new(false), AtomicBool::new(false), AtomicUsize::new(0));
     let worker_template =
         args.search_worker(matcher, args.searcher()?, args.printer(mode, bufwtr.buffer()))?;
-    let thread_cap = if display_paths.len() >= 256 { 16 } else { 8 };
+    let thread_cap = if display_paths.len() >= 512 { 8 } else { 4 };
     let scaled_threads = if args.has_file_separator() {
         display_paths.len()
     } else {

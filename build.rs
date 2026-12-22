@@ -1,5 +1,6 @@
 fn main() {
     set_git_revision_hash();
+    set_engine_fingerprint();
     set_windows_exe_options();
 }
 
@@ -26,6 +27,61 @@ fn set_windows_exe_options() {
     // Embed the Windows application manifest file.
     println!("cargo:rustc-link-arg-bin=zrg=/MANIFEST:EMBED");
     println!("cargo:rustc-link-arg-bin=zrg=/MANIFESTINPUT:{manifest}");
+}
+
+/// Embed `ZRG_ENGINE_FP`, 8 hex digits identifying the engine's source code.
+///
+/// Background watchers outlive upgrades, so clients only talk to a watcher with
+/// the same fingerprint. The git hash is not enough: a build from an uncommitted
+/// tree carries the hash of the commit before it.
+fn set_engine_fingerprint() {
+    fn collect(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for ent in rd.flatten() {
+            let Ok(ft) = ent.file_type() else { continue };
+            let path = ent.path();
+            if ft.is_dir() {
+                collect(&path, out);
+            } else if ft.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+                out.push(path);
+            }
+        }
+    }
+
+    let mut files = vec!["Cargo.toml".into(), "Cargo.lock".into()];
+    collect("crates".as_ref(), &mut files);
+    files.sort();
+    // FNV-1a over every path and its contents.
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for path in &files {
+        let body = std::fs::read(path).unwrap_or_default();
+        for &b in path.to_string_lossy().as_bytes().iter().chain(&body) {
+            h = (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    let fp = (h >> 32) as u32 ^ h as u32;
+    println!("cargo:rustc-env=ZRG_ENGINE_FP={fp:08x}");
+
+    for path in ["build.rs", "Cargo.toml", "Cargo.lock", "crates"] {
+        if std::path::Path::new(path).exists() {
+            println!("cargo:rerun-if-changed={path}");
+        }
+    }
+    // Track `.git/logs/HEAD` for both normal repos and linked worktrees (`.git` file with `gitdir:`).
+    let git_meta = std::path::Path::new(".git");
+    let git_dir = if git_meta.is_file() {
+        std::fs::read_to_string(git_meta)
+            .ok()
+            .and_then(|s| s.trim().strip_prefix("gitdir:").map(|p| std::path::PathBuf::from(p.trim())))
+    } else {
+        Some(git_meta.to_path_buf())
+    };
+    if let Some(gd) = git_dir {
+        let head_log = gd.join("logs/HEAD");
+        if head_log.exists() {
+            println!("cargo:rerun-if-changed={}", head_log.display());
+        }
+    }
 }
 
 /// Make the current git hash available to the build as the environment

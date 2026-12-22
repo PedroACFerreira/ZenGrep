@@ -109,7 +109,7 @@ const SPECS: &[ZrgFlagSpec] = &[
     ZrgFlagSpec::switch(
         "index", Some("no-index"), &["zrg-index"], ZrgAction::Index,
         "Force or disable ZenGrep's self-verifying trigram index cache.",
-        "\nForce synchronous creation and use of ZenGrep's self-verifying 64 KiB\nsuperchunked ZRGIDX08 trigram catalog in \\fB$XDG_CACHE_HOME/zrg/v2\\fP or\n\\fB$HOME/.cache/zrg/v2\\fP (or \\fB$ZRG_CACHE_DIR\\fP; alias: \\fB\\-\\-zrg\\-index\\fP).\nBy default, ZenGrep maintains this cache automatically for eligible repositories\nand verifies nanosecond file/directory metadata on every query so results are\nnever stale. Pass \\fB\\-\\-no\\-index\\fP to bypass the index cache.\n",
+        "\nForce synchronous creation and use of ZenGrep's self-verifying 64 KiB\nsuperchunked ZRGIDX09 trigram catalog in \\fB$XDG_CACHE_HOME/zrg/v2\\fP or\n\\fB$HOME/.cache/zrg/v2\\fP (or \\fB$ZRG_CACHE_DIR\\fP; alias: \\fB\\-\\-zrg\\-index\\fP).\nBy default, ZenGrep maintains this cache automatically for eligible repositories\nand verifies nanosecond file/directory metadata on every query so results are\nnever stale. Pass \\fB\\-\\-no\\-index\\fP to bypass the index cache.\n",
     ),
     ZrgFlagSpec::switch(
         "watch", Some("no-watch"), &["zrg-watch"], ZrgAction::Watch,

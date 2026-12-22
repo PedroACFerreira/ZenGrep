@@ -72,6 +72,59 @@ binary file matches (found \"\\0\" byte around offset 77041)
     eqnice!(expected, cmd.stdout());
 });
 
+// Small explicit files are searched from a heap copy instead of a memory map
+// (which dies with SIGBUS if the file is truncated mid-search). That must keep
+// ripgrep's memory map semantics, which find matches after a late NUL byte that
+// the incremental reader stops at.
+rgtest!(small_explicit_file_matches_mmap, |dir: Dir, _: TestCommand| {
+    let line = "some filler text without the word\n";
+    for (len, nul) in [
+        (100, 50),
+        (40_000, 39_000),
+        (65_536, 65_535),
+        (100_000, 10),
+        (100_000, 90_000),
+        (131_072, 70_000),
+    ] {
+        let mut data = line.repeat(len / line.len() + 1).into_bytes();
+        data.truncate(len);
+        for at in (0..len - 10).step_by(9_000) {
+            data[at..at + 8].copy_from_slice(b"\nneedle\n");
+        }
+        data[nul] = 0;
+        dir.create_bytes("hay", &data);
+        for args in [
+            &["-n"][..],
+            &["-c"],
+            &["-c", "-v"],
+            &["-o", "-b"],
+            &["-U", "-n"],
+            &["-l"],
+        ] {
+            let run = |extra: &[&str]| {
+                let mut cmd = dir.command();
+                cmd.args(extra).args(args).args(&["needle", "hay"]);
+                cmd.stdout()
+            };
+            eqnice!(run(&["--mmap"]), run(&[]));
+        }
+    }
+});
+
+// A file just over the small-file limit is read in the same steps as any other
+// reader, so a line completed by the byte after the first full buffer is not
+// searched when that same read also brings in a NUL.
+#[cfg(unix)]
+rgtest!(no_short_read_past_small_file_limit, |dir: Dir, _: TestCommand| {
+    let mut data = vec![b'x'; 65_536];
+    data[99] = b'\n';
+    data[200..206].copy_from_slice(b"needle");
+    data.extend_from_slice(b"\nmore\0tail\n");
+    dir.create_bytes("hay", &data);
+
+    dir.command().args(&["--no-index", "-o", "needle", "./"]).assert_err();
+});
+
 // Test with --count option to ensure full file scanning works with mmap.
 #[cfg(not(target_os = "macos"))]
 rgtest!(mmap_match_count, |dir: Dir, mut cmd: TestCommand| {

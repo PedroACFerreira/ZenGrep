@@ -845,6 +845,23 @@ impl Searcher {
             log::trace!("{:?}: searching via memory map", path);
             return self.search_slice(matcher, slice, write_to);
         }
+        if let Some(limit) = self.config.mmap.snapshot_limit(file, path) {
+            let mut rdr = file;
+            let mut buf = Vec::with_capacity(limit.min(8 * 1024));
+            let max_bytes = self.config.max_bytes.unwrap_or(u64::MAX);
+            (&mut rdr)
+                .take(max_bytes.min(limit as u64 + 1))
+                .read_to_end(&mut buf)
+                .map_err(S::Error::error_io)?;
+            if buf.len() <= limit {
+                log::trace!("{:?}: searching via heap snapshot", path);
+                return self.search_slice(matcher, &buf, write_to);
+            }
+            // The file grew past the limit since it was stat'ed: carry on
+            // from the bytes already read.
+            let rest = io::Cursor::new(buf).chain(rdr);
+            return self.search_reader(matcher, rest, write_to);
+        }
         // Fast path for multi-line searches of files when memory maps are not
         // enabled. This pre-allocates a buffer roughly the size of the file,
         // which isn't possible when searching an arbitrary std::io::Read.
@@ -909,7 +926,7 @@ impl Searcher {
                         )
                         .is_ok() =>
                     {
-                        let rdr = io::Cursor::new(&buf[..n]).chain(file);
+                        let rdr = PrefixReader { prefix: &buf[..n], file };
                         self.search_reader(matcher, rdr, write_to)
                     }
                     _ => self.search_reader(matcher, file, write_to),
@@ -1482,6 +1499,35 @@ fn pread_up_to(
         }
     }
     Ok(off)
+}
+
+/// Replays bytes already read from `file`, then continues with the file itself.
+///
+/// Unlike `Read::chain`, a read that drains the prefix is topped up from the
+/// file. Binary detection runs once per read, so a short read at the seam
+/// would let lines be searched before a NUL just after them is seen.
+#[cfg(unix)]
+struct PrefixReader<'a> {
+    prefix: &'a [u8],
+    file: &'a File,
+}
+
+#[cfg(unix)]
+impl io::Read for PrefixReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.prefix.len().min(buf.len());
+        buf[..n].copy_from_slice(&self.prefix[..n]);
+        self.prefix = &self.prefix[n..];
+        if n == buf.len() {
+            return Ok(n);
+        }
+        match self.file.read(&mut buf[n..]) {
+            Ok(m) => Ok(n + m),
+            // Report the bytes in hand; a lasting error recurs on the next read.
+            Err(_) if n > 0 => Ok(n),
+            Err(err) => Err(err),
+        }
+    }
 }
 
 fn peek_multi_line_quit_byte(

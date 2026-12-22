@@ -528,6 +528,48 @@ fn scan_outside_brackets(s: &str, is_glob: bool, mut on_outside: impl FnMut(u8) 
     false
 }
 
+/// Whether shell glob `glob` could match all of `text` in `O(glob.len() * text.len())` time.
+/// Errs towards `true`: a bracket expression or escape can match any suffix, and `?` advances
+/// one or more bytes (conservative for multi-byte UTF-8 characters).
+fn glob_may_match(glob: &[u8], text: &[u8]) -> bool {
+    let n = text.len();
+    let mut cur = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    cur[0] = true;
+    for &g in glob {
+        match g {
+            b'[' | b'\\' => return cur.iter().any(|&ok| ok),
+            b'*' => {
+                let mut seen = false;
+                for i in 0..=n {
+                    seen |= cur[i];
+                    next[i] = seen;
+                }
+            }
+            b'?' => {
+                next[0] = false;
+                let mut seen = false;
+                for i in 1..=n {
+                    seen |= cur[i - 1];
+                    next[i] = seen;
+                }
+            }
+            _ => {
+                next[0] = false;
+                for i in 0..n {
+                    next[i + 1] = cur[i]
+                        && (g == text[i] || (cfg!(windows) && g.eq_ignore_ascii_case(&text[i])));
+                }
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+        if !cur.iter().any(|&ok| ok) {
+            return false;
+        }
+    }
+    cur[n]
+}
+
 fn has_unescaped_ere_alt(pat: &str) -> bool {
     scan_outside_brackets(pat, false, |c| c == b'|')
 }
@@ -1083,22 +1125,18 @@ fn translate_to_zrg_with(
             Some("explicit_file_ignore_binary")
         );
         bail_if!(!is_dir && !opts.file_globs.is_empty(), Some("include_exclude_explicit_file"));
-        if opts.recursive && is_dir && !opts.exclude_dirs.is_empty() {
-            let trimmed_p = p.trim_end_matches(std::path::is_separator);
-            if let Some((ancestors, _)) = trimmed_p.rsplit_once(std::path::is_separator) {
-                let ancestor_collision = ancestors
-                    .split(std::path::is_separator)
-                    .filter(|s| !s.is_empty() && *s != ".")
-                    .any(|seg| {
-                        opts.exclude_dirs.iter().any(|ed| {
-                            ed == seg
-                                || (cfg!(windows) && ed.eq_ignore_ascii_case(seg))
-                                || ed.contains(['*', '?', '['])
-                        })
-                    });
-                bail_if!(ancestor_collision, Some("exclude_dir_ancestor"));
-            }
-        }
+        // GNU also tests the operand itself, as typed: `--exclude-dir='.*' .` skips everything,
+        // `--exclude-dir=a a/` skips nothing. Leave any such overlap to GNU.
+        bail_if!(
+            opts.recursive
+                && is_dir
+                && opts.exclude_dirs.iter().any(|glob| {
+                    std::iter::once(p.as_str())
+                        .chain(p.split(std::path::is_separator))
+                        .any(|part| glob_may_match(glob.as_bytes(), part.as_bytes()))
+                }),
+            Some("exclude_dir_operand")
+        );
         if idx == 0 {
             first_is_dir = is_dir;
         }
@@ -1470,6 +1508,9 @@ mod tests {
             &["-o", "^", "Cargo.toml"][..],
             &["-rn", "--exclude-dir=.", "needle", "."][..],
             &["-rn", "--exclude-dir=..", "needle", "."][..],
+            &["-rn", "--exclude-dir=.*", "needle", "."][..],
+            &["-rn", "--exclude-dir=src", "needle", "src/"][..],
+            &["-rn", "--exclude-dir=s?c", "needle", "./src"][..],
             &["-rn", "--exclude-dir=crates", "needle", env!("CARGO_MANIFEST_DIR")][..],
         ] {
             assert!(
@@ -1482,5 +1523,21 @@ mod tests {
         assert_eq!(hex.len(), 8);
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(!tag.contains("ZenGrep") && !tag.contains("grep-shim"));
+    }
+
+    #[test]
+    fn glob_may_match_polynomial_on_pathological_wildcards() {
+        let a40 = vec![b'a'; 40];
+        let stars = b"*a*a*a*a*a*a*a*a*a*aX";
+        let qmarks = b"??????????X";
+        let t0 = std::time::Instant::now();
+        assert!(!glob_may_match(stars, &a40));
+        assert!(!glob_may_match(qmarks, &a40));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+        assert!(glob_may_match(b"*a*a*", &a40));
+        assert!(glob_may_match(b"src", b"src"));
+        assert!(glob_may_match(b"s?c", b"src"));
+        assert!(glob_may_match(b"s[a-z]c", b"src"));
+        assert!(!glob_may_match(b"foo", b"bar"));
     }
 }

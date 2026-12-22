@@ -1019,6 +1019,13 @@ fn gitconfig_global_env_path() -> Option<PathBuf> {
 }
 
 fn gitconfig_system_path() -> Option<PathBuf> {
+    let nosystem = std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|v| {
+        let s = v.to_string_lossy();
+        !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
+    });
+    if nosystem {
+        return None;
+    }
     Some(
         env_path("GIT_CONFIG_SYSTEM")
             .unwrap_or_else(|| PathBuf::from("/etc/gitconfig")),
@@ -1974,14 +1981,8 @@ fn repo_remote_urls_match(
     included_out: &mut Vec<PathBuf>,
 ) -> bool {
     let mut cfg_paths = Vec::with_capacity(6);
-    let nosystem = std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|v| {
-        let s = v.to_string_lossy();
-        !s.is_empty() && s != "0" && !s.eq_ignore_ascii_case("false")
-    });
-    if !nosystem {
-        if let Some(sys_p) = gitconfig_system_path() {
-            cfg_paths.push(sys_p);
-        }
+    if let Some(sys_p) = gitconfig_system_path() {
+        cfg_paths.push(sys_p);
     }
     if let Some(glob_env) = gitconfig_global_env_path() {
         cfg_paths.push(glob_env);

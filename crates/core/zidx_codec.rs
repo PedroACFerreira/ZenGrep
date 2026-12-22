@@ -10,8 +10,10 @@ use grep::regex::TrigramPlan;
 
 use super::{
     LoadedIndex, POST_FLAG_BITMAP, StatStamp, compute_posting_csum32, encode_varint, pack_tri,
+    promote_to_enclosing_git_root,
     zidx_vfs::{self, read_bounded_owner_regular_string},
 };
+use crate::flags::IndexTarget;
 pub(super) use super::zidx_vfs::read_bounded_owner_regular_bytes;
 
 pub(super) const CHUNK_FILE_MASK: u32 = 0x07FF_FFFF;
@@ -75,7 +77,7 @@ pub(super) fn mark_chunk_span_bits(packed: u32, num_files: usize, fbits: &mut [u
     true
 }
 
-/// Streaming encoder for `ZRGIDX08` Nibble-Pair + RLE postings:
+/// Streaming encoder for `ZRGIDX09` Nibble-Pair + RLE postings:
 /// - `0x00` + `varint(run - 2)`: `run >= 2` consecutive `+1` deltas.
 /// - `0x10..=0xEF`: high nibble `d1` (`1..=14`), low nibble `d2` (`0` = none, `1..=15` = second delta).
 /// - `0xF0..=0xF7`: single delta `15 + (b & 7)` (`15..=22`).
@@ -531,6 +533,37 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
         b"resolved_global_excl",
     );
     h
+}
+
+/// Whether the user's global excludes file has a rule anchored to a directory (`/notes`,
+/// `.idea/dict.xml`) and some target's repository root is not `cwd`.
+///
+/// ripgrep anchors such rules to the working directory. An index is shared by every working
+/// directory and anchors them to the repository root, so the two agree only when run from there.
+pub(super) fn global_excludes_follow_cwd(cwd: &Path, targets: &[IndexTarget]) -> bool {
+    let is_anchored = |line: &[u8]| {
+        let line = line.trim_ascii();
+        let rule = line.strip_prefix(b"!").unwrap_or(line);
+        let rule = rule.strip_suffix(b"/").unwrap_or(rule);
+        !line.starts_with(b"#") && rule.strip_prefix(b"**/").unwrap_or(rule).contains(&b'/')
+    };
+    targets.iter().any(|target| {
+        let IndexTarget::Dir { canon_root, .. } = target else { return false };
+        let root = promote_to_enclosing_git_root(canon_root);
+        if root == cwd {
+            return false;
+        }
+        let git_dirs = ignore::resolve_verified_git_dirs(&root);
+        let git_dir = git_dirs.as_ref().map(|(_, git_dir)| git_dir.as_path());
+        let (excludes, _) = ignore::gitignore::gitconfig_excludes_and_includes_for_repo(git_dir, Some(&root));
+        let Some(file) = excludes.and_then(|p| ignore::gitignore::open_safe_ignore_file(&p).ok()) else {
+            return false;
+        };
+        let mut rules = Vec::new();
+        // An unreadable file counts as anchored: the plain walk is always right.
+        file.take(ignore::gitignore::MAX_IGNORE_FILE_BYTES).read_to_end(&mut rules).is_err()
+            || rules.split(|&b| b == b'\n').any(is_anchored)
+    })
 }
 
 #[inline]
@@ -1846,8 +1879,78 @@ impl LoadedIndex {
 }
 
 #[cfg(test)]
-mod sparse_intersect_tests {
-    use super::{EvalSet, intersect_eval_sets};
+mod eval_set_tests {
+    use std::collections::BTreeSet;
+
+    use super::{EvalSet, intersect_eval_sets, sparse_to_bits, union_eval_sets};
+
+    /// 12,000 seeded draws over list-length ratios, id strides, and overlaps, checked against
+    /// `BTreeSet` in every `Sparse`/`Bits` representation. Half of the needles sit at gallop
+    /// landing offsets (`1, 3, 7, 15, ...` past the previous hit, and one either side), which is
+    /// where an off-by-one in the probe window silently drops ids.
+    #[test]
+    fn set_algebra_matches_btreeset_on_seeded_random_lists() {
+        const ROUNDS: usize = 12_000;
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut below = |n: usize| -> usize {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) as usize % n.max(1)
+        };
+        let ids = |s: EvalSet| -> Vec<u32> {
+            match s {
+                EvalSet::All => panic!("finite operands never yield All"),
+                EvalSet::Sparse(v) => v,
+                EvalSet::Bits(b) => (0..b.len() as u32 * 64).filter(|&i| b[i as usize / 64] >> (i % 64) & 1 == 1).collect(),
+            }
+        };
+        let (mut spare, mut galloped, mut hits) = (Vec::new(), 0usize, 0usize);
+        for round in 0..ROUNDS {
+            // Straddles the `n > 64` and `n > 8 * short` switches to the galloping search.
+            let long_len = [below(4), 60 + below(10), below(300), 300 + below(1_500)][below(4)];
+            let short_len = [below(3), long_len / 8 + below(3), below(long_len + 1), long_len / 64][below(4)];
+            let stride = 1 + below(6);
+            let mut long = Vec::with_capacity(long_len);
+            let mut next = below(5) as u32;
+            for _ in 0..long_len {
+                long.push(next);
+                next += 1 + below(stride) as u32;
+            }
+            let mut short = BTreeSet::new();
+            let mut at = 0usize;
+            for _ in 0..short_len {
+                if below(2) == 0 && at < long.len() {
+                    at = (at + (1usize << below(11)) + below(3)).saturating_sub(2).min(long.len());
+                    short.insert(long.get(at).copied().unwrap_or(next));
+                } else {
+                    short.insert(below(next as usize + 3) as u32);
+                }
+            }
+            if below(4) == 0 {
+                short.extend(long.first().into_iter().chain(long.last()).copied());
+            }
+            let long_set: BTreeSet<u32> = long.iter().copied().collect();
+            let short: Vec<u32> = short.into_iter().collect();
+            galloped += usize::from(long.len() > 64 && long.len() > short.len() * 8);
+
+            let both: Vec<u32> = short.iter().copied().filter(|x| long_set.contains(x)).collect();
+            let either: Vec<u32> = long_set.iter().copied().chain(short.iter().copied()).collect::<BTreeSet<_>>().into_iter().collect();
+            hits += both.len();
+            let words = (next as usize + 3).div_ceil(64);
+            let ctx = || format!("round {round}: short {short:?} long {long:?}");
+            let set = |v: &[u32], bits: bool| if bits { EvalSet::Bits(sparse_to_bits(v, words)) } else { EvalSet::Sparse(v.to_vec()) };
+            let (a, b) = (set(&short, round & 1 != 0), set(&long, round & 2 != 0));
+            let (a, b) = if round & 4 != 0 { (b, a) } else { (a, b) };
+            if round & 8 != 0 {
+                assert_eq!(ids(intersect_eval_sets(a, b, &mut spare)), both, "intersect, {}", ctx());
+            } else {
+                assert_eq!(ids(union_eval_sets(a, b, words)), either, "union, {}", ctx());
+            }
+            assert_eq!(ids(intersect_eval_sets(set(&short, false), set(&long, false), &mut spare)), both, "{}", ctx());
+        }
+        assert!(galloped > ROUNDS / 4 && hits > ROUNDS, "weak draws: {galloped} galloped, {hits} hits");
+    }
 
     #[test]
     fn sparse_gallop_and_merge_match_exact_intersection() {

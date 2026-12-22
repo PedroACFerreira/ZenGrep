@@ -404,28 +404,31 @@ impl HiArgs {
         });
 
         let mmap_choice = {
-            let maybe = unsafe { grep::searcher::MmapChoice::auto() };
-            let never = grep::searcher::MmapChoice::never();
+            use grep::searcher::MmapChoice;
+            const SNAPSHOT_MAX_LEN: usize = 128 * 1024;
             match low.mmap {
-                // For <= 10 explicit tiny files (<= 128 KiB), allow bounded mmap
-                // while files >= 128 KiB use bounded-RAM streaming / `pread`
-                // slicing so Peak RSS stays below stock `ripgrep` everywhere.
+                // ripgrep maps <= 10 explicit files. A mapping dies with SIGBUS when
+                // another process truncates the file mid-search, so tiny files are
+                // copied to the heap instead, which keeps ripgrep's whole-slice binary
+                // detection byte for byte. Larger files use bounded-RAM streaming /
+                // `pread` slicing. Real mappings are opt-in through `--mmap`.
                 MmapMode::Auto => {
                     if !crate::messages::is_gnu_grep_compat()
                         && paths.paths.len() <= 10
                         && paths.paths.iter().all(|p| {
                             p.metadata().is_ok_and(|m| {
-                                m.is_file() && m.len() <= 128 * 1024
+                                m.is_file() && m.len() <= SNAPSHOT_MAX_LEN as u64
                             })
                         })
                     {
-                        maybe
+                        MmapChoice::heap_snapshot(SNAPSHOT_MAX_LEN)
                     } else {
-                        never
+                        MmapChoice::never()
                     }
                 }
-                MmapMode::AlwaysTryMmap => maybe,
-                MmapMode::Never => never,
+                // SAFETY: the user explicitly accepted the truncation hazard with `--mmap`.
+                MmapMode::AlwaysTryMmap => unsafe { MmapChoice::auto() },
+                MmapMode::Never => MmapChoice::never(),
             }
         };
 
