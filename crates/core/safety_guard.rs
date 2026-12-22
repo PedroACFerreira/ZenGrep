@@ -279,7 +279,8 @@ fn bail_umbrella(key: &str, resolved: &Path) -> anyhow::Result<()> {
     };
     anyhow::bail!(
         "zrg safety guard: refusing unbounded recursive scan of umbrella directory '{}'.\n\
-         Scope zrg to a specific project directory ({suggestion}), pass --max-depth 2, or set ZRG_ALLOW_UMBRELLA=1.",
+         Scope zrg to a specific project directory ({suggestion}), pass --max-depth 2, or set ZRG_ALLOW_UMBRELLA=1.\n\
+         For whole-disk filename searches, use ZenFind (`zf` / `zfd`) instead.",
         crate::messages::sanitize_display_path(resolved),
     )
 }

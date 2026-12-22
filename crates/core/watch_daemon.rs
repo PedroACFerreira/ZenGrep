@@ -1420,6 +1420,14 @@ mod imp {
                 self.invalidated = true;
                 return;
             }
+            if (mask & libc::IN_IGNORED) != 0 {
+                match self.wd_map.remove(&wd) {
+                    Some(WatchKind::CacheDir) => self.zidx_replaced = true,
+                    Some(_) => self.invalidated = true,
+                    None => {}
+                }
+                return;
+            }
             let Some(&kind) = self.wd_map.get(&wd) else { return };
             let self_gone = (mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF)) != 0;
             let is_ignore_or_git = matches!(name, b".ignore" | b".rgignore" | b".gitignore" | b".git");
@@ -1460,6 +1468,10 @@ mod imp {
         if cur_stamp != active.zidx_stamp || want_csum.is_some_and(|w| w != active.header_checksum) {
             let Some(reloaded) = build_active_watch(canon_root) else { return false };
             *active = reloaded;
+            #[cfg(target_env = "gnu")]
+            unsafe {
+                libc::malloc_trim(0);
+            }
         } else {
             active.zidx_replaced = false;
         }
@@ -1667,7 +1679,15 @@ mod imp {
             }
             return;
         }
-        unsafe { let _ = libc::setsid(); }
+        unsafe {
+            let _ = libc::setsid();
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            #[cfg(target_env = "gnu")]
+            {
+                const M_ARENA_MAX: libc::c_int = -8;
+                libc::mallopt(M_ARENA_MAX, 2);
+            }
+        }
         let cdir = cache_dir();
         if ensure_private_cache_dir(&cdir).is_err() {
             return;
@@ -1676,6 +1696,10 @@ mod imp {
             return;
         };
         let Some(mut active) = build_active_watch(canon_root) else { return };
+        #[cfg(target_env = "gnu")]
+        unsafe {
+            libc::malloc_trim(0);
+        }
 
         let sock_path = cdir.join(watch_sock_name(canon_root));
         let tmp_name = format!("{}.wsock.t{}", hash_root(canon_root), std::process::id());
@@ -1716,6 +1740,27 @@ mod imp {
                     continue;
                 }
                 break;
+            }
+            if prc == 0 {
+                let mut trimmed = false;
+                if req_buf.capacity() > 65_536 {
+                    req_buf = Vec::with_capacity(512);
+                    trimmed = true;
+                }
+                if resp_buf.capacity() > 65_536 {
+                    resp_buf = Vec::with_capacity(512);
+                    trimmed = true;
+                }
+                if active.eval_scratch.trim_if_over(65_536) {
+                    trimmed = true;
+                }
+                if trimmed {
+                    #[cfg(target_env = "gnu")]
+                    unsafe {
+                        libc::malloc_trim(0);
+                    }
+                }
+                continue;
             }
             if (pfds[1].revents & libc::POLLIN) != 0
                 && !refresh_or_reload_active(canon_root, &idx_path, &mut active, None, true)

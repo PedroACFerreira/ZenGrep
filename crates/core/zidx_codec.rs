@@ -1379,9 +1379,32 @@ fn intersect_eval_sets(a: EvalSet, b: EvalSet, spare_ids: &mut Vec<u32>) -> Eval
                 std::mem::swap(&mut sa, &mut sb);
             }
             let mut j = 0usize;
-            sa.retain(|&x| {
-                if sb.len() - j > 32 {
-                    match sb[j..].binary_search(&x) {
+            let n = sb.len();
+            if n > sa.len().saturating_mul(8) && n > 64 {
+                // Exponential galloping search stays L1-cache-local instead of jumping to mid-slice.
+                sa.retain(|&x| {
+                    if j >= n {
+                        return false;
+                    }
+                    if sb[j] >= x {
+                        if sb[j] == x {
+                            j += 1;
+                            return true;
+                        }
+                        return false;
+                    }
+                    let mut step = 1usize;
+                    let mut hi = j + 1;
+                    while hi < n && sb[hi] < x {
+                        j = hi;
+                        step <<= 1;
+                        hi = j.saturating_add(step).min(n);
+                    }
+                    if hi < n && sb[hi] == x {
+                        j = hi + 1;
+                        return true;
+                    }
+                    match sb[j..hi].binary_search(&x) {
                         Ok(k) => {
                             j += k + 1;
                             true
@@ -1391,13 +1414,21 @@ fn intersect_eval_sets(a: EvalSet, b: EvalSet, spare_ids: &mut Vec<u32>) -> Eval
                             false
                         }
                     }
-                } else {
-                    while j < sb.len() && sb[j] < x {
+                });
+            } else {
+                // Similar-density sorted lists: branch-light two-pointer scan.
+                sa.retain(|&x| {
+                    while j < n && sb[j] < x {
                         j += 1;
                     }
-                    j < sb.len() && sb[j] == x
-                }
-            });
+                    if j < n && sb[j] == x {
+                        j += 1;
+                        true
+                    } else {
+                        false
+                    }
+                });
+            }
             if sb.capacity() > spare_ids.capacity() {
                 sb.clear();
                 *spare_ids = sb;
@@ -1486,16 +1517,21 @@ impl EvalScratch {
     /// Bounds persistent daemon scratch memory on huge monorepos while keeping
     /// BLAKE3-verified trigram buckets hot across queries in normal repos.
     #[cfg(target_os = "linux")]
-    pub(super) fn trim_if_over(&mut self, max_arena_entries: usize) {
+    pub(super) fn trim_if_over(&mut self, max_arena_entries: usize) -> bool {
+        let mut trimmed = false;
         if self.tri_cache.arena.len() > max_arena_entries {
             self.tri_cache = super::TriBucketCache::default();
+            trimmed = true;
         }
         if self.raw_buf.capacity() > 256 * 1024 {
             self.raw_buf = Vec::new();
+            trimmed = true;
         }
         if self.spare_ids.capacity() > 65_536 {
             self.spare_ids = Vec::new();
+            trimmed = true;
         }
+        trimmed
     }
 }
 
@@ -1806,5 +1842,47 @@ impl LoadedIndex {
             EvalSet::Bits(b) => Some((b, false)),
             EvalSet::Sparse(sp) => Some((sparse_to_bits(&sp, num_words), false)),
         }
+    }
+}
+
+#[cfg(test)]
+mod sparse_intersect_tests {
+    use super::{EvalSet, intersect_eval_sets};
+
+    #[test]
+    fn sparse_gallop_and_merge_match_exact_intersection() {
+        // Exercises the galloping path (n > sa.len() * 8 && n > 64) including exact
+        // exponential-probe landing indices (1, 3, 7, 15, 31, 63, 127, 255) and misses.
+        let sb: Vec<u32> = (0u32..512).map(|i| i * 2 + 1).collect();
+        let sa: Vec<u32> = vec![
+            1,   // idx 0 (exact sb[j])
+            3,   // idx 1 (exact gallop hi = j + 1)
+            6,   // miss between idx 2 and 3
+            7,   // idx 3 (exact gallop hi)
+            15,  // idx 7 (exact gallop hi)
+            31,  // idx 15 (exact gallop hi)
+            63,  // idx 31 (exact gallop hi)
+            127, // idx 63 (exact gallop hi)
+            255, // idx 127 (exact gallop hi)
+            511, // idx 255 (exact gallop hi)
+            1023, // last element (idx 511)
+            2000, // beyond end
+        ];
+        let mut spare = Vec::new();
+        let res = intersect_eval_sets(EvalSet::Sparse(sa.clone()), EvalSet::Sparse(sb.clone()), &mut spare);
+        let EvalSet::Sparse(got) = res else { panic!("expected sparse result") };
+        let expected: Vec<u32> = sa.into_iter().filter(|x| sb.binary_search(x).is_ok()).collect();
+        assert_eq!(got, expected);
+
+        // Also test similar-density two-pointer merge path.
+        let a2: Vec<u32> = (0u32..100).map(|i| i * 3).collect();
+        let b2: Vec<u32> = (0u32..100).map(|i| i * 5).collect();
+        let EvalSet::Sparse(got2) =
+            intersect_eval_sets(EvalSet::Sparse(a2.clone()), EvalSet::Sparse(b2.clone()), &mut spare)
+        else {
+            panic!("expected sparse result");
+        };
+        let exp2: Vec<u32> = a2.into_iter().filter(|x| b2.binary_search(x).is_ok()).collect();
+        assert_eq!(got2, exp2);
     }
 }
