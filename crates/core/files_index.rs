@@ -1208,7 +1208,7 @@ fn try_stream_sorted_path_root(
     };
     let dirs = qsc.idx.dirs();
     let check_globs = !args.effective_globs_empty();
-    let skip_hidden_dirs = !args.hidden();
+    let skip_hidden_dirs = !args.hidden() && !qsc.has_whitelist_globs();
 
     let mut flat: Vec<(&str, u32)> = Vec::with_capacity(vr.scoped_dir_count);
     for (di, drec) in dirs.iter().enumerate() {
@@ -1443,74 +1443,104 @@ fn execute_compact_time_sort_root(
     let root_fd = vr.root_dir_file.as_raw_fd();
     let check_globs = !args.effective_globs_empty();
     let check_types = !args.types().is_empty();
-    let skip_hidden_dirs = !args.hidden();
+    let skip_hidden_dirs = !args.hidden() && !qsc.has_whitelist_globs();
     let req_suffixes = args.required_basename_suffixes();
     let trust_indexed_mtime =
         vr.watcher_clean && matches!(kind, SortModeKind::LastModified) && !args.follow();
 
-    let mut disp_buf = PathBuf::with_capacity(if check_globs { 192 } else { 0 });
-    let mut fst = std::mem::MaybeUninit::<libc::stat>::uninit();
     let init_cap = if check_globs || check_types { 1_024 } else { idx.num_files().min(65_536) };
-    let mut stamped = Vec::with_capacity(init_cap);
-
-    for (di, drec) in dirs.iter().enumerate() {
-        if drec.num_files == 0 {
-            continue;
-        }
-        let Ok(Some(local_dir_rel)) = qsc.scoped_dir_local_rel(drec, skip_hidden_dirs) else {
-            continue;
-        };
-        if check_globs
-            && !dir_allowed_by_globs(args.globs(), &vr.user_root, qsc.has_implicit, local_dir_rel)
-        {
-            continue;
-        }
-        if check_globs {
-            qsc.push_dir_base(local_dir_rel, &mut disp_buf);
-        }
-        let base_len = disp_buf.as_os_str().len();
-
-        let dir_fd_guard = if trust_indexed_mtime {
-            OwnedDirFd::empty()
-        } else {
-            let Some(g) = open_indexed_dir_guard(idx, root_fd, drec) else {
-                return Ok(None);
-            };
-            g
-        };
-
-        let start = drec.first_file as usize;
-        let Some(dir_recs) = all_files.get(start..start + drec.num_files as usize) else {
-            return Ok(None);
-        };
-        for (off_i, frec) in dir_recs.iter().enumerate() {
-            let Some(name_str) =
-                qsc.rec_visible_name(start + off_i, frec, None, &[], req_suffixes)
-            else {
-                continue;
-            };
-            if !qsc.file_passes_prechecked_dir(name_str, check_globs, check_types, base_len, &mut disp_buf) {
+    let stamp_dirs = |range: std::ops::Range<usize>, stamped: &mut Vec<CompactStampedFile>| -> bool {
+        let mut disp_buf = PathBuf::with_capacity(if check_globs { 192 } else { 0 });
+        let mut fst = std::mem::MaybeUninit::<libc::stat>::uninit();
+        for (di, drec) in dirs.iter().enumerate().take(range.end).skip(range.start) {
+            if drec.num_files == 0 {
                 continue;
             }
-            let (sec, nsec) = if trust_indexed_mtime {
-                (frec.mtime_sec, frec.mtime_nsec as i32)
+            let Ok(Some(local_dir_rel)) = qsc.scoped_dir_local_rel(drec, skip_hidden_dirs) else {
+                continue;
+            };
+            if check_globs
+                && !dir_allowed_by_globs(args.globs(), &vr.user_root, qsc.has_implicit, local_dir_rel)
+            {
+                continue;
+            }
+            if check_globs {
+                qsc.push_dir_base(local_dir_rel, &mut disp_buf);
+            }
+            let base_len = disp_buf.as_os_str().len();
+
+            let dir_fd_guard = if trust_indexed_mtime {
+                OwnedDirFd::empty()
             } else {
-                let Some(name_cptr) = idx.rec_safe_basename_cstr(frec, None, &[]) else {
+                let Some(g) = open_indexed_dir_guard(idx, root_fd, drec) else {
+                    return false;
+                };
+                g
+            };
+
+            let start = drec.first_file as usize;
+            let Some(dir_recs) = all_files.get(start..start + drec.num_files as usize) else {
+                return false;
+            };
+            for (off_i, frec) in dir_recs.iter().enumerate() {
+                let Some(name_str) =
+                    qsc.rec_visible_name(start + off_i, frec, None, &[], req_suffixes)
+                else {
                     continue;
                 };
-                if unsafe { libc::fstatat(dir_fd_guard.raw(), name_cptr, fst.as_mut_ptr(), 0) } != 0 {
-                    (0, -1)
-                } else {
-                    libc_sort_ts(unsafe { fst.assume_init_ref() }, kind)
+                if !qsc.file_passes_prechecked_dir(name_str, check_globs, check_types, base_len, &mut disp_buf) {
+                    continue;
                 }
-            };
-            stamped.push(CompactStampedFile {
-                sec,
-                nsec,
-                dir_idx: di as u32,
-                name_off: frec.name_off,
-                name_len: frec.name_len,
-            });
+                let (sec, nsec) = if trust_indexed_mtime {
+                    (frec.mtime_sec, frec.mtime_nsec as i32)
+                } else {
+                    let Some(name_cptr) = idx.rec_safe_basename_cstr(frec, None, &[]) else {
+                        continue;
+                    };
+                    if unsafe { libc::fstatat(dir_fd_guard.raw(), name_cptr, fst.as_mut_ptr(), 0) } != 0 {
+                        (0, -1)
+                    } else {
+                        libc_sort_ts(unsafe { fst.assume_init_ref() }, kind)
+                    }
+                };
+                stamped.push(CompactStampedFile {
+                    sec,
+                    nsec,
+                    dir_idx: di as u32,
+                    name_off: frec.name_off,
+                    name_len: frec.name_len,
+                });
+            }
+        }
+        true
+    };
+
+    let mut stamped = Vec::with_capacity(init_cap);
+    let n_workers = args.intra_file_threads().clamp(1, 8);
+    if trust_indexed_mtime || n_workers == 1 || idx.num_files() < 4_096 {
+        if !stamp_dirs(0..dirs.len(), &mut stamped) {
+            return Ok(None);
+        }
+    } else {
+        // One `fstatat` per file dominates here; the sort below makes the merge order irrelevant.
+        const DIRS_PER_BATCH: usize = 32;
+        let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let merged = Mutex::new(&mut stamped);
+        run_scoped_workers(n_workers, 256 * 1024, || {
+            let mut local = Vec::new();
+            while !failed.load(AtomicOrdering::Relaxed) {
+                let start = next.fetch_add(DIRS_PER_BATCH, AtomicOrdering::Relaxed);
+                if start >= dirs.len() {
+                    break;
+                }
+                if !stamp_dirs(start..(start + DIRS_PER_BATCH).min(dirs.len()), &mut local) {
+                    failed.store(true, AtomicOrdering::Relaxed);
+                }
+            }
+            merged.lock().unwrap().append(&mut local);
+        });
+        if failed.into_inner() {
+            return Ok(None);
         }
     }
 

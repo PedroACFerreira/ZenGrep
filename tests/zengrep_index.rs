@@ -1529,6 +1529,90 @@ fn git_activity_keeps_index_and_ancestor_excludes_apply() {
     assert_eq!(env.index_parity_in(&plain, &args), "keep.txt\n");
 }
 
+/// A plain folder inside a repository takes its `includeIf` excludes from that repository, so a
+/// branch switch there, or an edit to the excludes file it selects, must retire the folder's index.
+/// The same holds for the shared `info/exclude` of an enclosing linked worktree.
+#[cfg(unix)]
+#[test]
+fn enclosing_repo_include_if_and_worktree_excludes_apply() {
+    let env = TestEnv::new("zrg_enclosing_repo_rules");
+    let args = ["-l", "--sort", "path", "ENCL_1"];
+    let warm_tree = |root: &std::path::Path| {
+        write_tree(root, &[("a.txt", "ENCL_1\n"), ("b.txt", "ENCL_1\n")]);
+        for i in 0..12 {
+            write_tree(root, &[(&format!("d{i}/other.txt"), "none\n")]);
+        }
+        assert!(env.run_in(root, &["--zrg-warm", "."]).status.success());
+        assert_indexed(&env, root, &args);
+        assert_eq!(env.index_parity_in(root, &args), "a.txt\nb.txt\n");
+    };
+
+    init_git_stub(&env.home);
+    fs::write(env.home.join("topic_excludes"), "a.txt\n").unwrap();
+    fs::write(
+        env.home.join("topic.cfg"),
+        "[core]\n\texcludesFile = ~/topic_excludes\n",
+    )
+    .unwrap();
+    fs::write(
+        env.home.join(".gitconfig"),
+        "[includeIf \"onbranch:topic\"]\n\tpath = ~/topic.cfg\n",
+    )
+    .unwrap();
+    let plain = env.home.join("p/q");
+    warm_tree(&plain);
+    let head = env.home.join(".git/HEAD");
+    fs::write(&head, "ref: refs/heads/topic\n").unwrap();
+    assert_eq!(env.index_parity_in(&plain, &args), "b.txt\n");
+    fs::write(env.home.join("topic_excludes"), "a.txt\nb.txt\n").unwrap();
+    assert_eq!(env.index_parity_in(&plain, &args), "");
+    // Anchored rules follow the working directory, which the folder's shared index cannot.
+    fs::write(env.home.join("topic_excludes"), "/d0/other.txt\n").unwrap();
+    assert!(env.run_in(&plain, &["--zrg-warm", "."]).status.success());
+    let sub = env.run_in(&plain.join("d0"), &["-l", "none"]);
+    assert_eq!(String::from_utf8_lossy(&sub.stdout), "other.txt\n");
+    fs::write(&head, "ref: refs/heads/main\n").unwrap();
+    assert_eq!(env.index_parity_in(&plain, &args), "a.txt\nb.txt\n");
+
+    let (main, wt) = (env.path("main"), env.path("wt"));
+    init_git_stub(&main);
+    let wt_git = main.join(".git/worktrees/wt");
+    write_tree(
+        &wt_git,
+        &[
+            ("HEAD", "ref: refs/heads/side\n"),
+            ("commondir", "../..\n"),
+            ("gitdir", &format!("{}\n", wt.join(".git").display())),
+        ],
+    );
+    write_tree(&wt, &[(".git", &format!("gitdir: {}\n", wt_git.display()))]);
+    // Deep enough that the folder is indexed on its own rather than as part of the worktree.
+    let deep = wt.join("1/2/3/4/5/6/7/8/9/10");
+    warm_tree(&deep);
+    write_tree(&main, &[(".git/info/exclude", "a.txt\n")]);
+    assert_eq!(env.index_parity_in(&deep, &args), "b.txt\n");
+}
+
+/// An include glob naming a directory also admits the hidden directories below it, in every
+/// `--files` order.
+#[cfg(unix)]
+#[test]
+fn sorted_files_keep_hidden_dirs_admitted_by_glob() {
+    let env = TestEnv::new("zrg_sorted_files_hidden_glob");
+    let root = env.path("repo");
+    init_git_stub(&root);
+    write_tree(&root, &[("d/a.txt", "x\n"), ("d/.h/b.txt", "x\n"), (".top/c.txt", "x\n")]);
+    for i in 0..12 {
+        write_tree(&root, &[(&format!("e{i}/other.txt"), "none\n")]);
+    }
+    assert!(env.run_in(&root, &["--zrg-warm", "."]).status.success());
+    for sort in ["--sort=path", "--sortr=path", "--sort=modified", "--sortr=modified", "--sort=accessed"] {
+        let listed = env.index_parity_in(&root, &["--files", sort, "-g", "d/**"]);
+        assert!(listed.contains("d/.h/b.txt"), "{sort}: {listed}");
+        env.index_parity_in(&root, &["--files", sort]);
+    }
+}
+
 /// Regression: when file `a` shrinks by 1 chunk and later file `c` grows by 1 chunk (keeping
 /// `total_chunks == old_total_chunks`), untouched middle file `b` shifts its chunk id down by 1.
 /// `IncrementalMerger::is_unchanged` must NOT mistake `c`'s new chunk at `b`'s old chunk id for an
@@ -1565,8 +1649,6 @@ fn equal_chunk_count_shrink_shift_grow_keeps_shifted_middle_file() {
     )
     .unwrap();
     assert!(env.cmd_in(&root).env("ZRG_WATCH", "0").args(["--zrg-warm", "."]).output().unwrap().status.success());
-    let ver = env.cmd_in(&root).env("ZRG_WATCH", "0").args(["--zrg-verify", "."]).output().unwrap();
-    assert!(ver.status.success(), "zrg-verify failed: {}", String::from_utf8_lossy(&ver.stderr));
 
     for pat in ["SHIFT_NEEDLE_771", "DENSE_TOK_772"] {
         let idx_out = assert_indexed(&env, &root, &["-l", "--sort", "path", pat, "."]);

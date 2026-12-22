@@ -231,16 +231,24 @@ fn shim_fallbacks_pcre2_notbol_and_loop_guards() {
     assert_ne!((fs::metadata(bin1.join("grep")).unwrap().dev(), fs::metadata(bin1.join("grep")).unwrap().ino()),
                (fs::metadata(bin2.join("grep")).unwrap().dev(), fs::metadata(bin2.join("grep")).unwrap().ino()));
     let dual_path = format!("{}:{}:{}", bin1.display(), bin2.display(), lay.sys.parent().unwrap().display());
-    let mut child = Command::new(bin1.join("grep"))
-        .env("PATH", &dual_path)
-        .env("LC_ALL", "C.UTF-8")
-        .env_remove("ZRG_SHIM_DEPTH")
-        .args([r"\(ab\)\1"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = loop {
+        match Command::new(bin1.join("grep"))
+            .env("PATH", &dual_path)
+            .env("LC_ALL", "C.UTF-8")
+            .env_remove("ZRG_SHIM_DEPTH")
+            .args([r"\(ab\)\1"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(c) => break c,
+            Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => panic!("spawn bin1/grep failed: {e}"),
+        }
+    };
     child.stdin.take().unwrap().write_all(b"nope\nabab\n").unwrap();
     let st = wait_with_deadline(&mut child, Duration::from_secs(10));
     let out = child.wait_with_output().unwrap();
@@ -368,6 +376,15 @@ fn shim_merged_streams_binary_utf8_and_dev_full_write_errors() {
         assert_eq!(got.stderr.is_empty(), exp.stderr.is_empty());
     }
 
+    // A file holding a NUL prints no text at all, so no context separator precedes its notice
+    // even when a matching line is also invalid UTF-8.
+    fs::write(dir.path().join("sep_ok.txt"), "hit\nz\n").unwrap();
+    for body in [&b"q\nhit\xff\0x\n"[..], b"q\nhit\xffx\nq\n\0\n", b"q\nhit\xffx\n"] {
+        fs::write(dir.path().join("sep_bin.txt"), body).unwrap();
+        let args = ["-C1", "-e", "hit", "sep_ok.txt", "sep_bin.txt"];
+        assert_eq!(run_merged(&lay.grep, &args), run_merged(&lay.sys, &args), "{body:?}");
+    }
+
     if Path::new("/dev/full").exists() {
         let probe = dir.path().join("dev_full_probe");
         write_tree(&probe, &[("one.txt", "HIT_DEV_FULL_SMALL\n")]);
@@ -397,5 +414,6 @@ fn shim_merged_streams_binary_utf8_and_dev_full_write_errors() {
         for args in [&["HIT_DEV_FULL_SMALL", probe_s][..], &["--no-index", "--files", "-j1", probe_s], &["--version"]] {
             assert_eq!(run_devfull(&zrg, args).status.code(), Some(2), "{args:?}");
         }
+        let _ = Command::new(&zrg).env("ZRG_CACHE_DIR", &cache_tmp).args(["--zrg-watch-internal", "--stop-all"]).output();
     }
 }

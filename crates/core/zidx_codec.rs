@@ -10,7 +10,7 @@ use grep::regex::TrigramPlan;
 
 use super::{
     LoadedIndex, POST_FLAG_BITMAP, StatStamp, compute_posting_csum32, encode_varint, pack_tri,
-    promote_to_enclosing_git_root,
+    index_file_path, promote_to_enclosing_git_root,
     zidx_vfs::{self, read_bounded_owner_regular_string},
 };
 use crate::flags::IndexTarget;
@@ -308,14 +308,19 @@ pub(super) fn decode_nibrle_to_bits(
 pub(super) use crate::telemetry::compute_bytes_checksum;
 
 /// Mixes an ancestor `.git`/`.jj`. A real one is a directory whose own mtime moves on every commit
-/// or `git status`, so only its identity and the excludes it contributes count.
+/// or `git status`, so only its identity counts here.
 fn mix_ancestor_vcs(h: &mut u64, tag: &[u8], p: &Path) {
     let Some(m) = fs::metadata(p).ok().filter(fs::Metadata::is_dir) else { return mix_meta_stamp(h, tag, p) };
     *h = compute_bytes_checksum(*h, tag);
     *h = compute_bytes_checksum(*h, p.as_os_str().as_encoded_bytes());
     *h = compute_bytes_checksum(*h, &m.ino().to_le_bytes());
     *h = compute_bytes_checksum(*h, &[2, u8::from(ignore::gitignore::has_valid_git_head(p))]);
-    mix_meta_stamp(h, b"anc_excl", &p.join("info/exclude"));
+}
+
+/// The repository whose `includeIf` outcome governs `dir`: its own, or else the nearest enclosing one,
+/// as `(git_dir, work_dir)`.
+fn governing_repo(dir: &Path) -> Option<(PathBuf, &Path)> {
+    dir.ancestors().find_map(|d| ignore::resolve_verified_git_dirs(d).map(|(_, git_dir)| (git_dir, d)))
 }
 
 fn mix_meta_stamp(h: &mut u64, tag: &[u8], p: &Path) {
@@ -473,6 +478,7 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
         probe
     }
     let mut probe = PathBuf::with_capacity(canon_root.as_os_str().len() + 32);
+    let mut enclosing_repo: Option<(PathBuf, &Path)> = None;
 
     for anc in canon_root.ancestors().skip(1) {
         for (tag, name) in [
@@ -484,6 +490,10 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
         }
         mix_ancestor_vcs(&mut h, b"anc_dotgit", set_probe(&mut probe, anc, ".git"));
         mix_ancestor_vcs(&mut h, b"anc_dotjj", set_probe(&mut probe, anc, ".jj"));
+        if let Some((common_gd, final_gd)) = ignore::resolve_verified_git_dirs(anc) {
+            mix_meta_stamp(&mut h, b"anc_excl", set_probe(&mut probe, &common_gd, "info/exclude"));
+            enclosing_repo.get_or_insert((final_gd, anc));
+        }
     }
 
     let dot_git = canon_root.join(".git");
@@ -529,10 +539,11 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
     if let Some(git_cfg_global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
         hash_gitconfig_excludes(&mut h, Path::new(&git_cfg_global), home.as_deref());
     }
+    let governing = effective_git_dir.map(|gd| (gd, canon_root)).or(enclosing_repo);
     mix_repo_git_state(
         &mut h,
-        effective_git_dir.as_deref(),
-        canon_root,
+        governing.as_ref().map(|(gd, _)| gd.as_path()),
+        governing.as_ref().map_or(canon_root, |(_, work_dir)| work_dir),
         b"eff_git_head",
         b"inc_gitcfg",
         b"resolved_global_excl",
@@ -555,12 +566,19 @@ pub(super) fn global_excludes_follow_cwd(cwd: &Path, targets: &[IndexTarget]) ->
     targets.iter().any(|target| {
         let IndexTarget::Dir { canon_root, .. } = target else { return false };
         let root = promote_to_enclosing_git_root(canon_root);
+        let repo = governing_repo(&root);
         if root == cwd {
-            return false;
+            // A plain folder without its own index is served from that of a folder above it.
+            let owns_index = repo.as_ref().is_none_or(|&(_, work_dir)| work_dir == root)
+                || index_file_path(&root).exists()
+                || !root.ancestors().skip(1).take(8).any(|above| index_file_path(above).exists());
+            if owns_index {
+                return false;
+            }
         }
-        let git_dirs = ignore::resolve_verified_git_dirs(&root);
-        let git_dir = git_dirs.as_ref().map(|(_, git_dir)| git_dir.as_path());
-        let (excludes, _) = ignore::gitignore::gitconfig_excludes_and_includes_for_repo(git_dir, Some(&root));
+        let git_dir = repo.as_ref().map(|(git_dir, _)| git_dir.as_path());
+        let work_dir = repo.as_ref().map_or(root.as_path(), |(_, work_dir)| work_dir);
+        let (excludes, _) = ignore::gitignore::gitconfig_excludes_and_includes_for_repo(git_dir, Some(work_dir));
         let Some(file) = excludes.and_then(|p| ignore::gitignore::open_safe_ignore_file(&p).ok()) else {
             return false;
         };

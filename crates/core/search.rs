@@ -528,6 +528,9 @@ impl<S: grep::searcher::Sink> grep::searcher::Sink for StandardCliSink<'_, S> {
     #[inline]
     fn utf8_binary_line(&mut self, searcher: &grep::searcher::Searcher) -> Result<bool, Self::Error> {
         self.saw_binary_match = true;
+        if self.gnu_compat_convert && self.saw_binary {
+            return Ok(false);
+        }
         self.maybe_emit_leading_sep(searcher)?;
         Ok(true)
     }
