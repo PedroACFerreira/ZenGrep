@@ -1736,7 +1736,8 @@ pub(crate) fn is_valid_git_head_content(raw: &str) -> bool {
         || (matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-pub(crate) fn has_valid_git_head(gitdir: &Path) -> bool {
+#[doc(hidden)]
+pub fn has_valid_git_head(gitdir: &Path) -> bool {
     read_bounded_git_meta(&gitdir.join("HEAD"))
         .is_ok_and(|s| is_valid_git_head_content(&s))
 }

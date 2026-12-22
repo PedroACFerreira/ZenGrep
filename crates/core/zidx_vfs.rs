@@ -1649,6 +1649,11 @@ impl<'a> PostingsWriter<'a> {
         Ok(false)
     }
 
+    /// Re-emits an old posting whose chunk set is unchanged; `raw` was already checksum-verified.
+    pub(super) fn emit_unchanged(&mut self, e: DiskTriEntry, raw: &[u8]) -> anyhow::Result<()> {
+        self.emit_raw(e.tri, e.doc_freq, e.post_len & POST_FLAG_BITMAP, raw)
+    }
+
     #[inline]
     pub(super) fn emit_bitmap(&mut self, tri: u32, doc_freq: u32, bits: &[u64]) -> anyhow::Result<()> {
         assert_eq!(bits.len(), self.exact_bitmap_words);

@@ -1459,7 +1459,7 @@ mod imp {
             match kind {
                 WatchKind::CacheDir if self_gone || name == self.zidx_file_name.as_slice() => self.zidx_replaced = true,
                 WatchKind::AncestorDir if self_gone || is_ignore_or_git => self.invalidated = true,
-                WatchKind::GitMetaDir if self_gone || matches!(name, b"exclude" | b"info" | b"config") => {
+                WatchKind::GitMetaDir if self_gone || matches!(name, b"exclude" | b"info") => {
                     self.invalidated = true;
                 }
                 WatchKind::IndexedDir(di) => {

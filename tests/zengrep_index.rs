@@ -1486,3 +1486,45 @@ fn sharded_incremental_parity_and_watcher_folder_self_heal() {
         );
     }
 }
+
+/// Commits, branch switches, and config edits in a repository or an enclosing one keep its index
+/// in use, while an edit to an enclosing repository's `info/exclude` still takes effect.
+#[cfg(unix)]
+#[test]
+fn git_activity_keeps_index_and_ancestor_excludes_apply() {
+    let env = TestEnv::new("zrg_git_activity_index");
+    let (outer, inner) = (env.path("outer"), env.path("outer/inner"));
+    for repo in [&outer, &inner] {
+        init_git_stub(repo);
+        write_tree(repo, &[("keep.txt", "GITACT_1\n")]);
+        for i in 0..6 {
+            write_tree(repo, &[(&format!("d{i}/other.txt"), "none\n")]);
+        }
+        assert!(env.run_in(repo, &["--zrg-warm", "."]).status.success());
+        assert_indexed(&env, repo, &["-l", "GITACT_1"]);
+    }
+    fs::write(outer.join(".git/index.lock"), "").unwrap();
+    fs::write(inner.join(".git/HEAD"), "ref: refs/heads/topic-branch\n")
+        .unwrap();
+    fs::write(inner.join(".git/config"), "[branch \"t\"]\n\tremote = o\n")
+        .unwrap();
+    for repo in [&outer, &inner] {
+        assert_indexed(&env, repo, &["-l", "GITACT_1"]);
+    }
+
+    init_git_stub(&env.home);
+    let plain = env.home.join("a/b");
+    write_tree(
+        &plain,
+        &[("keep.txt", "ANCEXCL_1\n"), ("hidden.txt", "ANCEXCL_1\n")],
+    );
+    for i in 0..12 {
+        write_tree(&plain, &[(&format!("d{i}/other.txt"), "none\n")]);
+    }
+    assert!(env.run_in(&plain, &["--zrg-warm", "."]).status.success());
+    let args = ["-l", "--sort", "path", "ANCEXCL_1"];
+    assert_indexed(&env, &plain, &args);
+    assert_eq!(env.index_parity_in(&plain, &args), "hidden.txt\nkeep.txt\n");
+    fs::write(env.home.join(".git/info/exclude"), "hidden.txt\n").unwrap();
+    assert_eq!(env.index_parity_in(&plain, &args), "keep.txt\n");
+}

@@ -1741,6 +1741,14 @@ fn execute_incremental_write(
         }
     }
 
+    let moved_words = (total_chunks == old_total_chunks).then(|| {
+        let word_mask = |(w, ids): (usize, &[u32])| {
+            let moved = |(k, &c): (usize, &u32)| u64::from(c as usize != w * 64 + k) << k;
+            (w, ids.iter().enumerate().map(moved).fold(0, |m, b| m | b))
+        };
+        chunk_remap.chunks(64).enumerate().map(word_mask).filter(|&(_, m)| m != 0).collect()
+    });
+
     let old_tris = old_idx.try_tri_entries().ok_or_else(|| anyhow::anyhow!("old tri entries unreadable"))?;
     let old_tri_csums = old_idx.try_tri_csums().ok_or_else(|| anyhow::anyhow!("old tri csums unreadable"))?;
     let mut delta_keys: Vec<u32> = delta_shards.iter().flat_map(|sh| sh.map.keys().copied()).collect();
@@ -1755,6 +1763,7 @@ fn execute_incremental_write(
             old_tri_csums,
             chunk_remap: &chunk_remap,
             word_contig_base: &word_contig_base,
+            moved_words,
             decoded_old_cids: Vec::with_capacity(4096),
             remapped_cids: Vec::with_capacity(4096),
             enc_buf: Vec::with_capacity(4096),
@@ -1827,6 +1836,9 @@ struct IncrementalMerger<'a> {
     old_tri_csums: &'a [u32],
     chunk_remap: &'a [u32],
     word_contig_base: &'a [u32],
+    /// Bitmap words holding chunks that did not keep their id, with those chunks' bits. `None`
+    /// when the chunk count changed, which changes how every posting may be encoded.
+    moved_words: Option<Vec<(usize, u64)>>,
     decoded_old_cids: Vec<u32>,
     remapped_cids: Vec<u32>,
     enc_buf: Vec<u8>,
@@ -1848,6 +1860,35 @@ impl IncrementalMerger<'_> {
             "old posting checksum mismatch"
         );
         Ok(raw)
+    }
+
+    /// Whether an old posting still describes exactly the same chunks: every chunk it lists kept
+    /// its id, except re-extracted ones, which must reappear in `delta` under that same id.
+    fn is_unchanged(&self, e: DiskTriEntry, raw: &[u8], delta: &[u32]) -> bool {
+        let Some(moved) = &self.moved_words else { return false };
+        if (e.post_len & POST_FLAG_BITMAP) != 0 {
+            let word = |w: usize| u64::from_ne_bytes(raw[w * 8..w * 8 + 8].try_into().unwrap());
+            let mut reextracted = 0usize;
+            for &(w, mask) in moved {
+                reextracted += (word(w) & mask).count_ones() as usize;
+                if reextracted > delta.len() {
+                    return false;
+                }
+            }
+            return reextracted == delta.len()
+                && delta.iter().all(|&c| (word(c as usize >> 6) >> (c & 63)) & 1 != 0);
+        }
+        let mut rest = delta;
+        zidx_codec::decode_nibrle_core(raw, self.old_total_chunks, |start, run| {
+            (start..start + run as u32).all(|c| {
+                self.chunk_remap[c as usize] == c
+                    || rest.split_first().is_some_and(|(&d, tail)| {
+                        rest = tail;
+                        d == c
+                    })
+            })
+        }) == Some(e.doc_freq as usize)
+            && rest.is_empty()
     }
 
     fn merge_and_emit(
@@ -1875,6 +1916,9 @@ impl IncrementalMerger<'_> {
             let byte_len = (e.post_len & !POST_FLAG_BITMAP) as usize;
             anyhow::ensure!((byte_len & 7) == 0, "unaligned old bitmap");
             let raw = self.read_verified_old(e_idx, e, byte_len, reader)?;
+            if byte_len == pw.exact_bitmap_bytes && self.is_unchanged(e, raw, delta_slice) {
+                return pw.emit_unchanged(e, raw);
+            }
             let n_words = (byte_len / 8).min(self.old_bitmap_words);
             for (w, &contig) in self.word_contig_base[..n_words].iter().enumerate() {
                 let off = w * 8;
@@ -1909,6 +1953,9 @@ impl IncrementalMerger<'_> {
         let mut non_mono = false;
         if let Some((e_idx, e)) = opt_old.filter(|(_, e)| e.post_len > 0) {
             let raw = self.read_verified_old(e_idx, e, e.post_len as usize, reader)?;
+            if self.is_unchanged(e, raw, delta_slice) {
+                return pw.emit_unchanged(e, raw);
+            }
             anyhow::ensure!(
                 zidx_codec::decode_posting_nibrle_checked(
                     raw,

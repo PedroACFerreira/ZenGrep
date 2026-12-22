@@ -193,7 +193,7 @@ fn read_varint_at(slice: &[u8], pos: &mut usize) -> Option<u32> {
 }
 
 #[inline]
-fn decode_nibrle_core(
+pub(super) fn decode_nibrle_core(
     slice: &[u8],
     max_chunks: usize,
     mut on_span: impl FnMut(u32, usize) -> bool,
@@ -306,6 +306,17 @@ pub(super) fn decode_nibrle_to_bits(
 }
 
 pub(super) use crate::telemetry::compute_bytes_checksum;
+
+/// Mixes an ancestor `.git`/`.jj`. A real one is a directory whose own mtime moves on every commit
+/// or `git status`, so only its identity and the excludes it contributes count.
+fn mix_ancestor_vcs(h: &mut u64, tag: &[u8], p: &Path) {
+    let Some(m) = fs::metadata(p).ok().filter(fs::Metadata::is_dir) else { return mix_meta_stamp(h, tag, p) };
+    *h = compute_bytes_checksum(*h, tag);
+    *h = compute_bytes_checksum(*h, p.as_os_str().as_encoded_bytes());
+    *h = compute_bytes_checksum(*h, &m.ino().to_le_bytes());
+    *h = compute_bytes_checksum(*h, &[2, u8::from(ignore::gitignore::has_valid_git_head(p))]);
+    mix_meta_stamp(h, b"anc_excl", &p.join("info/exclude"));
+}
 
 fn mix_meta_stamp(h: &mut u64, tag: &[u8], p: &Path) {
     *h = compute_bytes_checksum(*h, tag);
@@ -420,24 +431,20 @@ fn hash_gitconfig_excludes(h: &mut u64, cfg_path: &Path, home: Option<&Path>) {
     }
 }
 
-#[inline]
-fn mix_git_dir_excludes(h: &mut u64, tag: &[u8], gd: &Path, home: Option<&Path>) {
-    mix_meta_stamp(h, tag, &gd.join("info/exclude"));
-    hash_gitconfig_excludes(h, &gd.join("config"), home);
-}
-
+/// `HEAD` and the repository's `config` reach the ignore rules only through `includeIf`, whose
+/// outcome is mixed in here, so commits, branch switches, and `push -u` keep an index usable.
 #[inline]
 fn mix_repo_git_state(
     h: &mut u64,
     git_dir: Option<&Path>,
     work_dir: &Path,
-    head_tags: Option<(&[u8], &[u8])>,
+    head_tag: &[u8],
     inc_tag: &[u8],
     excl_tag: &[u8],
 ) {
-    if let (Some(gd), Some((h_tag, r_tag))) = (git_dir, head_tags) {
-        mix_meta_stamp(h, h_tag, &gd.join("HEAD"));
-        mix_meta_stamp(h, r_tag, &gd.join("reftable/tables.list"));
+    if let Some(gd) = git_dir {
+        *h = compute_bytes_checksum(*h, head_tag);
+        *h = compute_bytes_checksum(*h, &[u8::from(ignore::gitignore::has_valid_git_head(gd))]);
     }
     let (res_excl, inc_cfgs) =
         ignore::gitignore::gitconfig_excludes_and_includes_for_repo(git_dir, Some(work_dir));
@@ -472,29 +479,27 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
             (&b"anc_ig"[..], ".ignore"),
             (b"anc_rgig", ".rgignore"),
             (b"anc_gitig", ".gitignore"),
-            (b"anc_dotgit", ".git"),
-            (b"anc_dotjj", ".jj"),
         ] {
             mix_meta_stamp(&mut h, tag, set_probe(&mut probe, anc, name));
         }
+        mix_ancestor_vcs(&mut h, b"anc_dotgit", set_probe(&mut probe, anc, ".git"));
+        mix_ancestor_vcs(&mut h, b"anc_dotjj", set_probe(&mut probe, anc, ".jj"));
     }
 
     let dot_git = canon_root.join(".git");
     let mut effective_git_dir: Option<PathBuf> = None;
     if let Ok(gm) = fs::symlink_metadata(&dot_git) {
         if gm.is_dir() {
-            hash_gitconfig_excludes(&mut h, set_probe(&mut probe, &dot_git, "config"), home.as_deref());
             effective_git_dir = Some(dot_git);
         } else if gm.file_type().is_symlink() {
             if let Some((common_gd, sym_gd)) = ignore::resolve_verified_git_dirs(canon_root) {
                 mix_meta_stamp(&mut h, b"sym_git_excl", set_probe(&mut probe, &common_gd, "info/exclude"));
-                hash_gitconfig_excludes(&mut h, set_probe(&mut probe, &sym_gd, "config"), home.as_deref());
                 effective_git_dir = Some(sym_gd);
             }
         } else if gm.is_file() && gm.len() <= 4096 {
             if let Some((wt_gd, common)) = resolve_verified_worktree_dirs(canon_root, false) {
-                mix_git_dir_excludes(&mut h, b"wt_excl", &wt_gd, home.as_deref());
-                mix_git_dir_excludes(&mut h, b"common_excl", &common, home.as_deref());
+                mix_meta_stamp(&mut h, b"wt_excl", &wt_gd.join("info/exclude"));
+                mix_meta_stamp(&mut h, b"common_excl", &common.join("info/exclude"));
                 effective_git_dir = Some(wt_gd);
             } else if let Some((txt, _, _)) = read_bounded_owner_regular_string(&dot_git, 4096)
                 && let Some(gd_t) = txt
@@ -505,7 +510,7 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
             {
                 let sub_gd = resolve_rel_or_abs(canon_root, Path::new(gd_t));
                 if ignore::verify_submodule_gitdir_for_index(canon_root, &sub_gd) {
-                    mix_git_dir_excludes(&mut h, b"submod_excl", &sub_gd, home.as_deref());
+                    mix_meta_stamp(&mut h, b"submod_excl", &sub_gd.join("info/exclude"));
                     effective_git_dir = Some(sub_gd);
                 }
             }
@@ -528,7 +533,7 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
         &mut h,
         effective_git_dir.as_deref(),
         canon_root,
-        Some((b"eff_git_head", b"eff_git_reftable")),
+        b"eff_git_head",
         b"inc_gitcfg",
         b"resolved_global_excl",
     );
@@ -659,7 +664,6 @@ pub(super) fn mix_nested_external_ignores(
     canon_root: &Path,
     nested_drels: &[String],
 ) -> u64 {
-    let home = std::env::var_os("HOME").map(PathBuf::from);
     for drel in nested_drels {
         h = compute_bytes_checksum(h, &ignore::gitignore::fnv64_bytes(drel.as_bytes()).to_le_bytes());
         let abs_dir = canon_root.join(drel);
@@ -667,15 +671,15 @@ pub(super) fn mix_nested_external_ignores(
             h = compute_bytes_checksum(h, &[0xff]);
             continue;
         };
-        mix_git_dir_excludes(&mut h, b"nested_common_excl", &common_gd, home.as_deref());
+        mix_meta_stamp(&mut h, b"nested_common_excl", &common_gd.join("info/exclude"));
         if common_gd != final_gd {
-            mix_git_dir_excludes(&mut h, b"nested_wt_excl", &final_gd, home.as_deref());
+            mix_meta_stamp(&mut h, b"nested_wt_excl", &final_gd.join("info/exclude"));
         }
         mix_repo_git_state(
             &mut h,
             Some(&final_gd),
             &abs_dir,
-            Some((b"nested_head", b"nested_reftable")),
+            b"nested_head",
             b"nested_inc_cfg",
             b"nested_res_excl",
         );

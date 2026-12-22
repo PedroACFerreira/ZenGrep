@@ -1790,7 +1790,8 @@ pub(super) fn ignore_stamps_match(idx: &LoadedIndex, root_fd: libc::c_int) -> Op
             let st_ref = unsafe { st.assume_init_ref() };
             ig.existed != 0
                 && (st_ref.st_mode & libc::S_IFMT) == libc::S_IFREG
-                && ig.matches_libc_file(st_ref)
+                // A nested repository's HEAD only has to exist; `ext_ignore_hash` covers its effects.
+                && (ig.matches_libc_file(st_ref) || rel_s.ends_with("/.git/HEAD"))
         } else {
             ig.existed == 0
         };
