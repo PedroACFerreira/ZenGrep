@@ -24,17 +24,33 @@ IS_DARWIN, IS_WINDOWS = sys.platform == "darwin", sys.platform == "win32"
 
 
 def _is_volatile_tmp_dir(raw: str) -> bool:
-    return any((p := Path(c).parts) == ("/",) or p[:2] == ("/", "tmp") or p[:3] == ("/", "private", "tmp") for c in (raw, os.path.realpath(raw)))
+    for c in (os.path.abspath(raw), os.path.realpath(raw)):
+        p = Path(c).parts
+        if (
+            p == ("/",)
+            or p[:2] == ("/", "tmp")
+            or p[:3] == ("/", "private", "tmp")
+            or p[:3] == ("/", "dev", "shm")
+            or p[:3] == ("/", "run", "user")
+        ):
+            return True
+    return False
 
 
 def default_scratch_root() -> Path:
     if IS_WINDOWS:
         return Path(os.environ.get("TEMP", os.path.expanduser("~"))) / "zrg-repro-bench"
     for key, sub in (("TMPDIR", ("zrg-repro-bench",)), ("XDG_CACHE_HOME", ("zrg", "repro-bench"))):
-        if (raw := os.environ.get(key, "")) and Path(raw).is_absolute() and not _is_volatile_tmp_dir(raw):
-            return Path(raw).joinpath(*sub)
+        raw = os.environ.get(key, "").strip()
+        if not raw:
+            continue
+        expanded = os.path.expanduser(raw)
+        if Path(expanded).is_absolute() and not _is_volatile_tmp_dir(expanded):
+            return Path(os.path.abspath(expanded)).joinpath(*sub)
     home = Path.home()
-    return (home / ".cache/zrg/repro-bench") if str(home) not in ("", "/") else Path(f"/var/tmp/zrg-repro-bench-{os.getuid() if hasattr(os, 'getuid') else 0}")
+    if str(home) not in ("", "/") and not _is_volatile_tmp_dir(str(home)):
+        return home / ".cache/zrg/repro-bench"
+    return Path(f"/var/tmp/zrg-repro-bench-{os.getuid() if hasattr(os, 'getuid') else 0}")
 
 
 def discover_zrg_binary() -> Path:
