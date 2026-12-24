@@ -42,5 +42,5 @@
 ## Engineering Guardrails
 
 - Preserve 100% `ripgrep 16.0.0` CLI flag, `.gitignore`, exit-code, binary-detection, and stdout byte parity across both `--index` and `--no-index`.
-- Keep every maintained Rust source and integration test file under `120 KB`.
+- Keep new Rust source and integration test files under `120 KB`, and do not grow legacy files already above that cap (`crates/core/flags/defs.rs`, `crates/printer/src/standard.rs`, `crates/core/watch_daemon.rs`).
 - Never write build artifacts, benchmark corpora, or test scratch directories to `/tmp` on RAM-backed `tmpfs` hosts when `$TMPDIR` or `$XDG_CACHE_HOME` is available.
