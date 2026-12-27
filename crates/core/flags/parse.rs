@@ -187,10 +187,14 @@ impl Parser {
         P.get_or_init(|| {
             let mut infos = Vec::with_capacity(384);
             for flag in all_flags() {
-                infos.push(FlagInfo { flag, kind: FlagInfoKind::StandardLong });
+                infos
+                    .push(FlagInfo { flag, kind: FlagInfoKind::StandardLong });
                 for (idx, _) in flag.aliases().iter().enumerate() {
                     let idx = u8::try_from(idx).expect("<= 255 flag aliases");
-                    infos.push(FlagInfo { flag, kind: FlagInfoKind::Alias(idx) });
+                    infos.push(FlagInfo {
+                        flag,
+                        kind: FlagInfoKind::Alias(idx),
+                    });
                 }
                 if let Some(byte) = flag.name_short() {
                     infos.push(FlagInfo {
@@ -342,7 +346,9 @@ enum FlagInfoKind {
 impl std::fmt::Display for FlagInfo {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         match self.kind {
-            FlagInfoKind::StandardLong => write!(f, "--{}", self.flag.name_long()),
+            FlagInfoKind::StandardLong => {
+                write!(f, "--{}", self.flag.name_long())
+            }
             FlagInfoKind::StandardShort(b) => write!(f, "-{}", char::from(b)),
             FlagInfoKind::Negated => {
                 write!(f, "--{}", self.flag.name_negated().unwrap_or(""))
@@ -388,7 +394,9 @@ impl FlagMap {
                     long.push((alias.as_bytes(), id));
                 }
                 FlagInfoKind::StandardShort(byte) => {
-                    assert!(byte < 128 && short[usize::from(byte)] == u16::MAX);
+                    assert!(
+                        byte < 128 && short[usize::from(byte)] == u16::MAX
+                    );
                     short[usize::from(byte)] = id;
                 }
             }

@@ -160,7 +160,10 @@ pub(crate) fn expand_clean_rel_dir_prefixes(
     max_single_len: usize,
     out: &mut Vec<Vec<u8>>,
 ) -> bool {
-    if dir_expr.is_empty() || dir_expr.ends_with(' ') || dir_expr.contains('\\') {
+    if dir_expr.is_empty()
+        || dir_expr.ends_with(' ')
+        || dir_expr.contains('\\')
+    {
         return false;
     }
     if !dir_expr.contains('{') && !dir_expr.contains('}') {
@@ -182,7 +185,11 @@ pub(crate) fn expand_clean_rel_dir_prefixes(
         &dir_expr[open + 1..open + 1 + close_rel],
         &dir_expr[open + 2 + close_rel..],
     );
-    if inner.is_empty() || inner.contains('{') || tail.contains('{') || tail.contains('}') {
+    if inner.is_empty()
+        || inner.contains('{')
+        || tail.contains('{')
+        || tail.contains('}')
+    {
         return false;
     }
     let start_len = out.len();
@@ -226,7 +233,9 @@ impl HiArgs {
 
         // We modify the mode in-place on `low` so that subsequent conversions
         if low.fix {
-            anyhow::bail!("--fix is only valid with --audit-agents (try: zrg --audit-agents --fix)");
+            anyhow::bail!(
+                "--fix is only valid with --audit-agents (try: zrg --audit-agents --fix)"
+            );
         }
         // see the correct mode.
         match low.mode {
@@ -292,8 +301,8 @@ impl HiArgs {
                 break;
             }
         }
-        let all_globs_case_insensitive =
-            low.glob_case_insensitive || (!low.iglobs.is_empty() && low.globs.is_empty());
+        let all_globs_case_insensitive = low.glob_case_insensitive
+            || (!low.iglobs.is_empty() && low.globs.is_empty());
         let binary = BinaryDetection::from_low_args(&state, &low);
         let colors = take_color_specs(&mut state, &mut low);
         let hyperlink_config = take_hyperlink_config(&mut state, &mut low)?;
@@ -303,17 +312,16 @@ impl HiArgs {
         let pre_globs = preprocessor_globs(&state, &low)?;
         let glob_case_insensitive =
             low.glob_case_insensitive || !low.iglobs.is_empty();
-        let required_basename_suffixes = if !glob_case_insensitive
-            && !raw_positive_globs.is_empty()
-        {
-            extract_required_basename_suffixes(
-                raw_positive_globs.iter().map(String::as_str),
-            )
-        } else if globs.num_whitelists() == 0 && types.has_selected() {
-            extract_required_basename_suffixes(types.selected_globs())
-        } else {
-            None
-        };
+        let required_basename_suffixes =
+            if !glob_case_insensitive && !raw_positive_globs.is_empty() {
+                extract_required_basename_suffixes(
+                    raw_positive_globs.iter().map(String::as_str),
+                )
+            } else if globs.num_whitelists() == 0 && types.has_selected() {
+                extract_required_basename_suffixes(types.selected_globs())
+            } else {
+                None
+            };
 
         let color = match low.color {
             ColorChoice::Auto if !state.is_terminal_stdout => {
@@ -417,7 +425,8 @@ impl HiArgs {
                         && paths.paths.len() <= 10
                         && paths.paths.iter().all(|p| {
                             p.metadata().is_ok_and(|m| {
-                                m.is_file() && m.len() <= SNAPSHOT_MAX_LEN as u64
+                                m.is_file()
+                                    && m.len() <= SNAPSHOT_MAX_LEN as u64
                             })
                         })
                     {
@@ -432,9 +441,9 @@ impl HiArgs {
             }
         };
 
-        let watch_enabled = low
-            .watch
-            .unwrap_or_else(|| crate::telemetry::env_bool_flag("ZRG_WATCH") != Some(false));
+        let watch_enabled = low.watch.unwrap_or_else(|| {
+            crate::telemetry::env_bool_flag("ZRG_WATCH") != Some(false)
+        });
         Ok(HiArgs {
             mode: low.mode,
             patterns,
@@ -615,7 +624,9 @@ impl HiArgs {
         {
             let mut builder = grep::pcre2::RegexMatcherBuilder::new();
             builder
-                .multi_line(!self.null_data || !crate::messages::is_gnu_grep_compat())
+                .multi_line(
+                    !self.null_data || !crate::messages::is_gnu_grep_compat(),
+                )
                 .fixed_strings(self.fixed_strings)
                 .gnu_record_terminator(if self.null_data {
                     b'\0'
@@ -1027,7 +1038,8 @@ impl HiArgs {
                 })
                 .collect(),
         };
-        with_timestamps.sort_by(|(_, t1), (_, t2)| cmp_ts_only(t1, t2, sort.reverse));
+        with_timestamps
+            .sort_by(|(_, t1), (_, t2)| cmp_ts_only(t1, t2, sort.reverse));
         Box::new(with_timestamps.into_iter().map(|(s, _)| s))
     }
 
@@ -1196,20 +1208,24 @@ impl HiArgs {
         let mut common: Option<&str> = None;
         for g in &self.raw_positive_globs {
             if g.starts_with('/')
-                || g.split('/').any(|seg| seg.is_empty() || seg.starts_with('.'))
+                || g.split('/')
+                    .any(|seg| seg.is_empty() || seg.starts_with('.'))
             {
                 return None;
             }
             let (dir_part, _) = g.rsplit_once('/')?;
             let mut plen = 0usize;
             for seg in dir_part.split('/') {
-                if seg
-                    .bytes()
-                    .any(|b| matches!(b, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\'))
-                {
+                if seg.bytes().any(|b| {
+                    matches!(
+                        b,
+                        b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\'
+                    )
+                }) {
                     break;
                 }
-                plen = if plen == 0 { seg.len() } else { plen + 1 + seg.len() };
+                plen =
+                    if plen == 0 { seg.len() } else { plen + 1 + seg.len() };
             }
             if plen == 0 {
                 return None;
@@ -1223,7 +1239,11 @@ impl HiArgs {
                         if a != b {
                             break;
                         }
-                        shared = if shared == 0 { a.len() } else { shared + 1 + a.len() };
+                        shared = if shared == 0 {
+                            a.len()
+                        } else {
+                            shared + 1 + a.len()
+                        };
                     }
                     if shared == 0 {
                         return None;
@@ -1250,7 +1270,8 @@ impl HiArgs {
         let mut prefs = Vec::with_capacity(self.raw_positive_globs.len());
         for g in &self.raw_positive_globs {
             if g.starts_with('/')
-                || g.split('/').any(|seg| seg.is_empty() || seg.starts_with('.'))
+                || g.split('/')
+                    .any(|seg| seg.is_empty() || seg.starts_with('.'))
             {
                 return None;
             }
@@ -1278,20 +1299,26 @@ impl HiArgs {
                                 seg.starts_with('.')
                                     || seg.starts_with("{.")
                                     || seg.contains(",.")
-                                    || matches!(seg.as_bytes().first(), Some(b'?' | b'['))
+                                    || matches!(
+                                        seg.as_bytes().first(),
+                                        Some(b'?' | b'[')
+                                    )
                             })
                         }))
                         || self.positive_glob_dir_spec().is_some())))
     }
 
-    pub(crate) fn exact_watcher_wildcard_suffixes(&self) -> Option<&[Vec<u8>]> {
+    pub(crate) fn exact_watcher_wildcard_suffixes(
+        &self,
+    ) -> Option<&[Vec<u8>]> {
         let exact_types = self.effective_globs_empty()
             && self.types.has_selected()
             && !self.types.has_negated()
-            && self
-                .types
-                .selected_globs()
-                .all(|g| g.strip_prefix('*').is_some_and(|s| !s.is_empty() && !s.contains('/') && !s.contains('*')));
+            && self.types.selected_globs().all(|g| {
+                g.strip_prefix('*').is_some_and(|s| {
+                    !s.is_empty() && !s.contains('/') && !s.contains('*')
+                })
+            });
         let exact_globs = self.types.is_empty()
             && !self.raw_positive_globs.is_empty()
             && self.globs.num_whitelists() > 0
@@ -1309,13 +1336,18 @@ impl HiArgs {
     }
 
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    fn extract_exact_neg_glob_filter_inner(&self) -> Option<(u8, Vec<(bool, Vec<u8>)>)> {
+    fn extract_exact_neg_glob_filter_inner(
+        &self,
+    ) -> Option<(u8, Vec<(bool, Vec<u8>)>)> {
         if self.hidden
             || self.glob_case_insensitive
             || self.effective_globs_empty()
             || self.raw_negative_globs.is_empty()
             || !self.pos_globs_precede_neg_globs
-            || !self.raw_negative_globs.iter().all(|g| !g.starts_with('!') && !g.starts_with('#'))
+            || !self
+                .raw_negative_globs
+                .iter()
+                .all(|g| !g.starts_with('!') && !g.starts_with('#'))
         {
             return None;
         }
@@ -1323,9 +1355,11 @@ impl HiArgs {
             let t = g.trim_start_matches("**/");
             !t.contains('/') && !t.starts_with('.')
         }) && let Some(v) = extract_exact_watcher_name_pats(
-            self.raw_negative_globs.iter().map(|g| g.trim_start_matches("**/")),
+            self.raw_negative_globs
+                .iter()
+                .map(|g| g.trim_start_matches("**/")),
         )
-            .filter(|v| v.iter().all(|(ex, b)| !(*ex && b.starts_with(b"."))))
+        .filter(|v| v.iter().all(|(ex, b)| !(*ex && b.starts_with(b"."))))
         {
             return Some((4, v));
         }
@@ -1335,13 +1369,17 @@ impl HiArgs {
                     && !g.contains('\\')
                     && g.strip_prefix("**/")
                         .and_then(|s| s.strip_suffix("/**"))
-                        .is_some_and(|seg| !seg.is_empty() && !seg.contains('/') && !seg.starts_with('.'))
+                        .is_some_and(|seg| {
+                            !seg.is_empty()
+                                && !seg.contains('/')
+                                && !seg.starts_with('.')
+                        })
             }) && let Some(v) = extract_exact_watcher_name_pats(
                 self.raw_negative_globs.iter().filter_map(|g| {
                     g.strip_prefix("**/").and_then(|s| s.strip_suffix("/**"))
                 }),
             )
-                .filter(|v| v.iter().all(|(ex, b)| !(*ex && b.starts_with(b"."))))
+            .filter(|v| v.iter().all(|(ex, b)| !(*ex && b.starts_with(b"."))))
             {
                 return Some((7, v));
             }
@@ -1358,15 +1396,22 @@ impl HiArgs {
                 }
             }
             if !prefs.is_empty() {
-                return Some((5, prefs.into_iter().map(|b| (false, b)).collect()));
+                return Some((
+                    5,
+                    prefs.into_iter().map(|b| (false, b)).collect(),
+                ));
             }
         }
         None
     }
 
     #[cfg_attr(not(unix), allow(dead_code))]
-    fn extract_exact_neg_glob_filter(&self) -> Option<(u8, Vec<(bool, Vec<u8>)>)> {
-        if !self.raw_positive_globs.is_empty() || self.globs.num_whitelists() != 0 {
+    fn extract_exact_neg_glob_filter(
+        &self,
+    ) -> Option<(u8, Vec<(bool, Vec<u8>)>)> {
+        if !self.raw_positive_globs.is_empty()
+            || self.globs.num_whitelists() != 0
+        {
             return None;
         }
         self.extract_exact_neg_glob_filter_inner()
@@ -1377,8 +1422,13 @@ impl HiArgs {
         if self.effective_globs_empty() && self.types.is_empty() {
             return WatcherFilterSpec { is_exact: true, ..Default::default() };
         }
-        if !self.raw_positive_globs.is_empty() && self.globs.num_whitelists() > 0 {
-            if !self.hidden && !self.glob_case_insensitive && self.types.is_empty() {
+        if !self.raw_positive_globs.is_empty()
+            && self.globs.num_whitelists() > 0
+        {
+            if !self.hidden
+                && !self.glob_case_insensitive
+                && self.types.is_empty()
+            {
                 let neg_opt = if self.globs.num_ignores() == 0 {
                     Some(None)
                 } else {
@@ -1389,10 +1439,13 @@ impl HiArgs {
                         let t = g.trim_start_matches("**/");
                         !t.contains('/') && !t.starts_with('.')
                     }) && let Some(pats) = extract_exact_watcher_name_pats(
-                        self.raw_positive_globs.iter().map(|g| g.trim_start_matches("**/")),
+                        self.raw_positive_globs
+                            .iter()
+                            .map(|g| g.trim_start_matches("**/")),
                     )
-                        .filter(|v| v.iter().all(|(ex, b)| !(*ex && b.starts_with(b"."))))
-                    {
+                    .filter(|v| {
+                        v.iter().all(|(ex, b)| !(*ex && b.starts_with(b".")))
+                    }) {
                         return WatcherFilterSpec {
                             pos_names: Some(pats),
                             neg_filter,
@@ -1405,11 +1458,14 @@ impl HiArgs {
                             let g = self.raw_positive_globs[0].as_str();
                             if !g.ends_with(' ')
                                 && !g.contains('\\')
-                                && let Some((dir_part, "**")) = g.rsplit_once('/')
+                                && let Some((dir_part, "**")) =
+                                    g.rsplit_once('/')
                                 && is_clean_rel_dir_prefix(dir_part, 2048)
                             {
                                 return WatcherFilterSpec {
-                                    pos_dir: Some(PosDirSpec::Single(dir_part)),
+                                    pos_dir: Some(PosDirSpec::Single(
+                                        dir_part,
+                                    )),
                                     dir_pref_exact: true,
                                     neg_filter,
                                     is_exact: true,
@@ -1417,7 +1473,8 @@ impl HiArgs {
                                 };
                             }
                         }
-                        let mut multi_dirs = Vec::with_capacity(self.raw_positive_globs.len());
+                        let mut multi_dirs =
+                            Vec::with_capacity(self.raw_positive_globs.len());
                         let all_dir_all = self.raw_positive_globs.iter().all(|g| {
                             !g.ends_with(' ')
                                 && !g.contains('\\')
@@ -1437,11 +1494,15 @@ impl HiArgs {
                         }
                         let mut first_dir: Option<&str> = None;
                         let mut first_tail: Option<&str> = None;
-                        let (mut same_dir, mut same_tail, mut all_dir_ext) = (true, true, true);
-                        let mut dir_prefs = Vec::with_capacity(self.raw_positive_globs.len());
-                        let mut tails: Vec<&str> = Vec::with_capacity(self.raw_positive_globs.len());
+                        let (mut same_dir, mut same_tail, mut all_dir_ext) =
+                            (true, true, true);
+                        let mut dir_prefs =
+                            Vec::with_capacity(self.raw_positive_globs.len());
+                        let mut tails: Vec<&str> =
+                            Vec::with_capacity(self.raw_positive_globs.len());
                         for g in &self.raw_positive_globs {
-                            let Some((dir_part, tail)) = g.split_once("/**/") else {
+                            let Some((dir_part, tail)) = g.split_once("/**/")
+                            else {
                                 all_dir_ext = false;
                                 break;
                             };
@@ -1467,15 +1528,23 @@ impl HiArgs {
                         }
                         if all_dir_ext
                             && (same_dir || same_tail)
-                            && let Some(pats) = extract_exact_watcher_name_pats(tails)
-                                .filter(|v| v.iter().all(|(ex, b)| !(*ex && b.starts_with(b"."))))
+                            && let Some(pats) =
+                                extract_exact_watcher_name_pats(tails).filter(
+                                    |v| {
+                                        v.iter().all(|(ex, b)| {
+                                            !(*ex && b.starts_with(b"."))
+                                        })
+                                    },
+                                )
                         {
                             if same_dir
                                 && let Some(dir_part) = first_dir
                                 && is_clean_rel_dir_prefix(dir_part, 2048)
                             {
                                 return WatcherFilterSpec {
-                                    pos_dir: Some(PosDirSpec::Single(dir_part)),
+                                    pos_dir: Some(PosDirSpec::Single(
+                                        dir_part,
+                                    )),
                                     dir_pref_exact: true,
                                     pos_names: Some(pats),
                                     neg_filter,
@@ -1483,14 +1552,23 @@ impl HiArgs {
                                     ..Default::default()
                                 };
                             }
-                            let dirs_ok = self.raw_positive_globs.iter().all(|g| {
-                                g.split_once("/**/").is_some_and(|(dir_part, _)| {
-                                    expand_clean_rel_dir_prefixes(dir_part, 64, &mut dir_prefs)
-                                })
-                            });
+                            let dirs_ok =
+                                self.raw_positive_globs.iter().all(|g| {
+                                    g.split_once("/**/").is_some_and(
+                                        |(dir_part, _)| {
+                                            expand_clean_rel_dir_prefixes(
+                                                dir_part,
+                                                64,
+                                                &mut dir_prefs,
+                                            )
+                                        },
+                                    )
+                                });
                             if dirs_ok && !dir_prefs.is_empty() {
                                 return WatcherFilterSpec {
-                                    pos_dir: Some(PosDirSpec::Multi(dir_prefs)),
+                                    pos_dir: Some(PosDirSpec::Multi(
+                                        dir_prefs,
+                                    )),
                                     dir_pref_exact: true,
                                     pos_names: Some(pats),
                                     neg_filter,
@@ -1510,9 +1588,13 @@ impl HiArgs {
                     g.is_ascii() && !t.contains('/') && !t.starts_with('.')
                 })
                 && let Some(pats) = extract_exact_watcher_name_pats(
-                    self.raw_positive_globs.iter().map(|g| g.trim_start_matches("**/")),
+                    self.raw_positive_globs
+                        .iter()
+                        .map(|g| g.trim_start_matches("**/")),
                 )
-                    .filter(|v| v.iter().all(|(ex, b)| !(*ex && b.starts_with(b"."))))
+                .filter(|v| {
+                    v.iter().all(|(ex, b)| !(*ex && b.starts_with(b".")))
+                })
             {
                 return WatcherFilterSpec {
                     pos_names: Some(pats),
@@ -1533,7 +1615,9 @@ impl HiArgs {
             && self.globs.num_whitelists() == 0
         {
             if !self.hidden && !self.glob_case_insensitive {
-                if let Some(pats) = extract_exact_watcher_name_pats(self.types.selected_globs()) {
+                if let Some(pats) = extract_exact_watcher_name_pats(
+                    self.types.selected_globs(),
+                ) {
                     if self.effective_globs_empty() {
                         return WatcherFilterSpec {
                             pos_names: Some(pats),
@@ -1562,7 +1646,9 @@ impl HiArgs {
             && self.globs.num_whitelists() == 0
         {
             if self.effective_globs_empty() && self.types.has_negated() {
-                if let Some(v) = extract_exact_watcher_name_pats(self.types.negated_globs()) {
+                if let Some(v) =
+                    extract_exact_watcher_name_pats(self.types.negated_globs())
+                {
                     return WatcherFilterSpec {
                         neg_filter: Some((3, v)),
                         is_exact: true,
@@ -1592,7 +1678,8 @@ impl HiArgs {
     }
 
     pub(crate) fn cwd_for_status(&self) -> Option<PathBuf> {
-        (!crate::safety_guard::is_umbrella_dir(&self.cwd)).then(|| self.cwd.clone())
+        (!crate::safety_guard::is_umbrella_dir(&self.cwd))
+            .then(|| self.cwd.clone())
     }
 
     pub(crate) fn first_target_dir(&self) -> Option<PathBuf> {
@@ -1601,7 +1688,9 @@ impl HiArgs {
         resolved.is_dir().then_some(resolved)
     }
 
-    fn targets_to_dir_roots(targets: &[IndexTarget]) -> Option<Vec<(PathBuf, PathBuf)>> {
+    fn targets_to_dir_roots(
+        targets: &[IndexTarget],
+    ) -> Option<Vec<(PathBuf, PathBuf)>> {
         let roots: Vec<(PathBuf, PathBuf)> = targets
             .iter()
             .filter_map(|t| match t {
@@ -1615,7 +1704,9 @@ impl HiArgs {
     }
 
     fn cached_targets(&self) -> Option<&[IndexTarget]> {
-        self.cached_index_targets.get_or_init(|| self.compute_index_targets()).as_deref()
+        self.cached_index_targets
+            .get_or_init(|| self.compute_index_targets())
+            .as_deref()
     }
 
     fn compute_index_targets(&self) -> Option<Vec<IndexTarget>> {
@@ -1624,7 +1715,9 @@ impl HiArgs {
             tel::record_index_miss(tel::MISS_DISABLED);
             return None;
         }
-        if self.paths.is_explicit_files_only || crate::haystack::has_gnu_file_globs() {
+        if self.paths.is_explicit_files_only
+            || crate::haystack::has_gnu_file_globs()
+        {
             return None;
         }
         if self.paths.paths.is_empty() || self.paths.paths.len() > 16 {
@@ -1637,7 +1730,10 @@ impl HiArgs {
                     || self.invert_match
                     || self.include_zero
                     || matches!(self.context, ContextMode::Passthru)
-                    || self.sort.as_ref().is_some_and(|s| !matches!(s.kind, SortModeKind::Path))
+                    || self
+                        .sort
+                        .as_ref()
+                        .is_some_and(|s| !matches!(s.kind, SortModeKind::Path))
                     || (self.stats.is_some() && self.quit_after_match())
                 {
                     tel::record_index_miss(tel::MISS_INVERT_OR_MODE);
@@ -1661,7 +1757,10 @@ impl HiArgs {
             && (!self.implicit_quits_on_nul()
                 || self.pre.is_some()
                 || self.search_zip
-                || !matches!(self.encoding, EncodingMode::Auto | EncodingMode::Disabled))
+                || !matches!(
+                    self.encoding,
+                    EncodingMode::Auto | EncodingMode::Disabled
+                ))
         {
             tel::record_index_miss(tel::MISS_BINARY_OR_ZIP);
             return None;
@@ -1687,7 +1786,8 @@ impl HiArgs {
             Vec::with_capacity(if n > 1 { n } else { 0 }),
         );
         for user_path in &self.paths.paths {
-            if user_path.as_os_str().is_empty() || user_path == Path::new("-") {
+            if user_path.as_os_str().is_empty() || user_path == Path::new("-")
+            {
                 tel::record_index_miss(tel::MISS_MULTI_OR_FILE);
                 return None;
             }
@@ -1731,9 +1831,14 @@ impl HiArgs {
                 if n > 1 {
                     dir_canons.push(canon.clone());
                 }
-                targets.push(IndexTarget::Dir { user_root: user_path.clone(), canon_root: canon });
+                targets.push(IndexTarget::Dir {
+                    user_root: user_path.clone(),
+                    canon_root: canon,
+                });
             } else if meta.is_file() {
-                targets.push(IndexTarget::ExplicitFile { user_path: user_path.clone() });
+                targets.push(IndexTarget::ExplicitFile {
+                    user_path: user_path.clone(),
+                });
             } else {
                 tel::record_index_miss(tel::MISS_MULTI_OR_FILE);
                 return None;
@@ -1756,10 +1861,14 @@ impl HiArgs {
     }
 
     pub(crate) fn eligible_index_targets(&self) -> Option<&[IndexTarget]> {
-        matches!(self.mode, Mode::Search(_)).then(|| self.cached_targets()).flatten()
+        matches!(self.mode, Mode::Search(_))
+            .then(|| self.cached_targets())
+            .flatten()
     }
 
-    pub(crate) fn eligible_index_roots(&self) -> Option<Vec<(PathBuf, PathBuf)>> {
+    pub(crate) fn eligible_index_roots(
+        &self,
+    ) -> Option<Vec<(PathBuf, PathBuf)>> {
         matches!(self.mode, Mode::Search(_))
             .then(|| Self::targets_to_dir_roots(self.cached_targets()?))
             .flatten()
@@ -1769,11 +1878,17 @@ impl HiArgs {
         self.binary.implicit == grep::searcher::BinaryDetection::quit(b'\x00')
     }
 
-    pub(crate) fn eligible_files_index_targets(&self) -> Option<&[IndexTarget]> {
-        matches!(self.mode, Mode::Files).then(|| self.cached_targets()).flatten()
+    pub(crate) fn eligible_files_index_targets(
+        &self,
+    ) -> Option<&[IndexTarget]> {
+        matches!(self.mode, Mode::Files)
+            .then(|| self.cached_targets())
+            .flatten()
     }
 
-    pub(crate) fn eligible_files_index_roots(&self) -> Option<Vec<(PathBuf, PathBuf)>> {
+    pub(crate) fn eligible_files_index_roots(
+        &self,
+    ) -> Option<Vec<(PathBuf, PathBuf)>> {
         matches!(self.mode, Mode::Files)
             .then(|| Self::targets_to_dir_roots(self.cached_targets()?))
             .flatten()
@@ -1838,7 +1953,10 @@ impl HiArgs {
             for path in self.ignore_file.iter() {
                 if let Some(err) = builder.add_ignore(path) {
                     if emit_ignore_errs {
-                        ignore_message!("{}", crate::messages::stderr_error(err));
+                        ignore_message!(
+                            "{}",
+                            crate::messages::stderr_error(err)
+                        );
                     }
                 }
             }
@@ -2147,10 +2265,13 @@ impl Paths {
             let is_one_file = paths.len() == 1 && is_non_dir(&paths[0]);
             let is_existing_non_dir = |p: &Path| {
                 p == Path::new("-")
-                    || resolve_against_cwd(&state.cwd, p).metadata().is_ok_and(|m| !m.is_dir())
+                    || resolve_against_cwd(&state.cwd, p)
+                        .metadata()
+                        .is_ok_and(|m| !m.is_dir())
             };
-            let is_explicit_files_only =
-                paths.len() <= 16 && (is_one_file || paths.iter().all(|p| is_existing_non_dir(p)));
+            let is_explicit_files_only = paths.len() <= 16
+                && (is_one_file
+                    || paths.iter().all(|p| is_existing_non_dir(p)));
             log::debug!("is_one_file? {is_one_file:?}");
             return Ok(Paths {
                 paths,
@@ -2263,22 +2384,24 @@ impl Paths {
         input: InputSource,
         output: &mut Vec<PathBuf>,
     ) -> anyhow::Result<()> {
-        let mut push_record = |record: &[u8], disp: &InputSource| -> std::io::Result<bool> {
-            if record == b"-" {
-                if state.stdin_consumed {
-                    return Err(std::io::Error::other(format!(
-                        "error: attempted to read `-` line in {} from \
+        let mut push_record =
+            |record: &[u8], disp: &InputSource| -> std::io::Result<bool> {
+                if record == b"-" {
+                    if state.stdin_consumed {
+                        return Err(std::io::Error::other(format!(
+                            "error: attempted to read `-` line in {} from \
                          stdin: stdin has already been consumed",
-                        disp.flag().unwrap_or("input"),
-                    )));
+                            disp.flag().unwrap_or("input"),
+                        )));
+                    }
+                    state.stdin_consumed = true;
                 }
-                state.stdin_consumed = true;
-            }
-            let s = ByteSlice::to_path(record)
-                .map_err(|err| std::io::Error::other(format!("{disp}: {err}")))?;
-            output.push(PathBuf::from(s));
-            Ok(true)
-        };
+                let s = ByteSlice::to_path(record).map_err(|err| {
+                    std::io::Error::other(format!("{disp}: {err}"))
+                })?;
+                output.push(PathBuf::from(s));
+                Ok(true)
+            };
         match input {
             InputSource::PositionalArgument(osstr) => {
                 output.push(PathBuf::from(osstr));
@@ -2295,7 +2418,9 @@ impl Paths {
                     push_record(line, &input)
                 })?,
             InputSource::NulTerminated(_) => std::io::BufReader::new(read)
-                .for_byte_record(b'\x00', |record| push_record(record, &input))?,
+                .for_byte_record(b'\x00', |record| {
+                    push_record(record, &input)
+                })?,
         };
         Ok(())
     }
@@ -2315,7 +2440,11 @@ pub(crate) fn extract_sort_timestamp(
 }
 
 #[inline]
-pub(crate) fn cmp_ts_only<T: Ord>(t1: &Option<T>, t2: &Option<T>, reverse: bool) -> std::cmp::Ordering {
+pub(crate) fn cmp_ts_only<T: Ord>(
+    t1: &Option<T>,
+    t2: &Option<T>,
+    reverse: bool,
+) -> std::cmp::Ordering {
     use std::cmp::Ordering;
     let ord = match (t1, t2) {
         (Some(a), Some(b)) => a.cmp(b),
@@ -2510,11 +2639,14 @@ fn expand_simple_glob_body(
                 prefix.truncate(orig);
                 return false;
             };
-            let (cls, tail) = (&rem[i + 1..i + 1 + close_rel], &rem[i + 2 + close_rel..]);
+            let (cls, tail) =
+                (&rem[i + 1..i + 1 + close_rel], &rem[i + 2 + close_rel..]);
             if cls.is_empty()
                 || cls.len() > 8
                 || !cls.is_ascii()
-                || cls.bytes().any(|b| matches!(b, b'!' | b'^' | b'-') || is_glob_meta_byte(b))
+                || cls.bytes().any(|b| {
+                    matches!(b, b'!' | b'^' | b'-') || is_glob_meta_byte(b)
+                })
             {
                 prefix.truncate(orig);
                 return false;
@@ -2522,7 +2654,13 @@ fn expand_simple_glob_body(
             cls.chars().all(|ch| {
                 prefix.truncate(mid);
                 prefix.push(ch);
-                expand_simple_glob_body(tail, prefix, bracket_depth + 1, used_braces, on_lit)
+                expand_simple_glob_body(
+                    tail,
+                    prefix,
+                    bracket_depth + 1,
+                    used_braces,
+                    on_lit,
+                )
             })
         }
         b'{' if !used_braces => {
@@ -2530,8 +2668,13 @@ fn expand_simple_glob_body(
                 prefix.truncate(orig);
                 return false;
             };
-            let (inner, tail) = (&rem[i + 1..i + 1 + close_rel], &rem[i + 2 + close_rel..]);
-            if inner.is_empty() || inner.contains('{') || tail.contains('{') || tail.contains('}') {
+            let (inner, tail) =
+                (&rem[i + 1..i + 1 + close_rel], &rem[i + 2 + close_rel..]);
+            if inner.is_empty()
+                || inner.contains('{')
+                || tail.contains('{')
+                || tail.contains('}')
+            {
                 prefix.truncate(orig);
                 return false;
             }
@@ -2545,7 +2688,13 @@ fn expand_simple_glob_body(
                 }
                 prefix.truncate(mid);
                 prefix.push_str(alt);
-                expand_simple_glob_body(tail, prefix, bracket_depth, true, on_lit)
+                expand_simple_glob_body(
+                    tail,
+                    prefix,
+                    bracket_depth,
+                    true,
+                    on_lit,
+                )
             })
         }
         _ => false,
@@ -2560,19 +2709,29 @@ fn expand_simple_glob_body(
 fn extract_exact_watcher_name_pats<'a>(
     globs: impl IntoIterator<Item = &'a str>,
 ) -> Option<Vec<(bool, Vec<u8>)>> {
-    let (mut out, mut scratch) = (Vec::with_capacity(8), String::with_capacity(32));
+    let (mut out, mut scratch) =
+        (Vec::with_capacity(8), String::with_capacity(32));
     for g in globs {
-        if g.is_empty() || g.contains('/') || g.ends_with(' ') || g.contains('\\') {
+        if g.is_empty()
+            || g.contains('/')
+            || g.ends_with(' ')
+            || g.contains('\\')
+        {
             return None;
         }
         let (exact_base, body) = match g.strip_prefix('*') {
-            Some(rest) if !rest.is_empty() && !rest.contains('*') => (false, rest),
+            Some(rest) if !rest.is_empty() && !rest.contains('*') => {
+                (false, rest)
+            }
             Some(_) => return None,
             None if !g.contains('*') => (true, g),
             None => return None,
         };
         if !expand_simple_glob_body(body, &mut scratch, 0, false, &mut |s| {
-            if s.is_empty() || s.len() > 64 || (exact_base && matches!(s, "." | "..")) {
+            if s.is_empty()
+                || s.len() > 64
+                || (exact_base && matches!(s, "." | ".."))
+            {
                 return false;
             }
             let item = (exact_base, s.as_bytes().to_vec());
@@ -2593,9 +2752,14 @@ fn extract_exact_watcher_name_pats<'a>(
 fn extract_required_basename_suffixes<'a>(
     raw_positive_globs: impl IntoIterator<Item = &'a str>,
 ) -> Option<Vec<Vec<u8>>> {
-    let (mut out, mut scratch) = (Vec::with_capacity(8), String::with_capacity(32));
+    let (mut out, mut scratch) =
+        (Vec::with_capacity(8), String::with_capacity(32));
     for g in raw_positive_globs {
-        if g.is_empty() || g.ends_with('/') || g.ends_with(' ') || g.contains('\\') {
+        if g.is_empty()
+            || g.ends_with('/')
+            || g.ends_with(' ')
+            || g.contains('\\')
+        {
             return None;
         }
         let seg = g.rsplit('/').next()?;
@@ -2604,16 +2768,22 @@ fn extract_required_basename_suffixes<'a>(
         }
         let after_star = seg.rsplit('*').next()?;
         if after_star.is_empty()
-            || !expand_simple_glob_body(after_star, &mut scratch, 0, false, &mut |s| {
-                if s.is_empty() || s.len() > 64 {
-                    return false;
-                }
-                let b = s.as_bytes().to_vec();
-                if !out.contains(&b) {
-                    out.push(b);
-                }
-                out.len() <= 48
-            })
+            || !expand_simple_glob_body(
+                after_star,
+                &mut scratch,
+                0,
+                false,
+                &mut |s| {
+                    if s.is_empty() || s.len() > 64 {
+                        return false;
+                    }
+                    let b = s.as_bytes().to_vec();
+                    if !out.contains(&b) {
+                        out.push(b);
+                    }
+                    out.len() <= 48
+                },
+            )
         {
             return None;
         }

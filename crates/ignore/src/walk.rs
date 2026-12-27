@@ -117,9 +117,7 @@ impl DirEntry {
 
     fn new_walkdir(dent: walkdir::DirEntry, err: Option<Error>) -> DirEntry {
         let known_len = if dent.depth() == 0 && dent.file_type().is_file() {
-            dent.metadata()
-                .ok()
-                .and_then(|m| (m.len() > 0).then_some(m.len()))
+            dent.metadata().ok().and_then(|m| (m.len() > 0).then_some(m.len()))
         } else {
             None
         };
@@ -1530,9 +1528,9 @@ impl WalkParallel {
                 return;
             }
         }
-        let all_leaf = stack.iter().all(|m| {
-            matches!(m, Message::Work(w) if w.is_symlink() || !w.is_dir())
-        });
+        let all_leaf = stack.iter().all(
+            |m| matches!(m, Message::Work(w) if w.is_symlink() || !w.is_dir()),
+        );
         let threads = if all_leaf {
             threads.min(stack.len()).max(1)
         } else {
@@ -1712,8 +1710,7 @@ impl Work {
         // growing at `READ_DIR_PROBE_ENTRIES` and the remainder is handed back
         // as a live iterator, so a huge directory never has its whole listing
         // resident at once.
-        let limit =
-            if stream { READ_DIR_PROBE_ENTRIES } else { usize::MAX };
+        let limit = if stream { READ_DIR_PROBE_ENTRIES } else { usize::MAX };
         let mut readdir = readdir;
         let mut exhausted = false;
         while result.entries.len() < limit {
@@ -2082,21 +2079,20 @@ impl<'s> Worker<'s> {
                 return WalkState::Continue;
             }
         }
-        let should_skip_filesize =
-            if let Some(max_fs) = self.max_filesize
-                && !dent.is_dir()
+        let should_skip_filesize = if let Some(max_fs) = self.max_filesize
+            && !dent.is_dir()
+        {
+            let md = dent.metadata().ok();
+            if let Some(ref m) = md
+                && m.is_file()
+                && m.len() > 0
             {
-                let md = dent.metadata().ok();
-                if let Some(ref m) = md
-                    && m.is_file()
-                    && m.len() > 0
-                {
-                    dent.known_len = Some(m.len());
-                }
-                skip_filesize(max_fs, dent.path(), &md)
-            } else {
-                false
-            };
+                dent.known_len = Some(m.len());
+            }
+            skip_filesize(max_fs, dent.path(), &md)
+        } else {
+            false
+        };
         let should_skip_filtered =
             if let Some(Filter(predicate)) = &self.filter {
                 !predicate(&dent)
@@ -2191,7 +2187,8 @@ impl<'s> Worker<'s> {
 
     #[inline]
     fn maybe_wake_idle(&self) {
-        if self.active_workers.load(AtomicOrdering::SeqCst) < self.num_workers {
+        if self.active_workers.load(AtomicOrdering::SeqCst) < self.num_workers
+        {
             self.unpark_all();
         }
     }
@@ -3249,7 +3246,9 @@ mod tests {
         let dir_seen = AtomicUsize::new(0);
         WalkBuilder::new(td.path()).threads(8).build_parallel().run(|| {
             Box::new(|res| {
-                if res.is_ok_and(|d| d.file_type().is_some_and(|ft| ft.is_file())) {
+                if res.is_ok_and(|d| {
+                    d.file_type().is_some_and(|ft| ft.is_file())
+                }) {
                     dir_seen.fetch_add(1, AtomicOrdering::SeqCst);
                 }
                 WalkState::Continue

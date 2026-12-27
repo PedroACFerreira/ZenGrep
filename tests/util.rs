@@ -40,7 +40,10 @@ pub fn sort_lines(lines: &str) -> String {
 
 /// Returns true if and only if the given program can be executed with `--help`.
 pub fn cmd_exists(program: &str) -> bool {
-    Command::new(program).arg("--help").output().is_ok_and(|o| o.status.success())
+    Command::new(program)
+        .arg("--help")
+        .output()
+        .is_ok_and(|o| o.status.success())
 }
 
 /// Dir represents a directory in which tests should be run.
@@ -55,8 +58,15 @@ impl Dir {
     /// Create a new test working directory with the given name.
     pub fn new(name: &str) -> Dir {
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let root = env::current_exe().unwrap().parent().expect("executable's directory").to_path_buf();
-        let non_tmp = |k: &str| env::var_os(k).filter(|p| !p.is_empty() && !Path::new(p).starts_with("/tmp"));
+        let root = env::current_exe()
+            .unwrap()
+            .parent()
+            .expect("executable's directory")
+            .to_path_buf();
+        let non_tmp = |k: &str| {
+            env::var_os(k)
+                .filter(|p| !p.is_empty() && !Path::new(p).starts_with("/tmp"))
+        };
         let base_tmp = if let Some(p) = non_tmp("TMPDIR") {
             PathBuf::from(p)
         } else if let Some(xdg) = non_tmp("XDG_CACHE_HOME") {
@@ -66,7 +76,10 @@ impl Dir {
         } else {
             env::temp_dir()
         };
-        let dir = base_tmp.join(TEST_DIR).join(name).join(format!("{}-{id}", process::id()));
+        let dir = base_tmp
+            .join(TEST_DIR)
+            .join(name)
+            .join(format!("{}-{id}", process::id()));
         if dir.exists() {
             nice_err(&dir, fs::remove_dir_all(&dir));
         }
@@ -87,7 +100,11 @@ impl Dir {
     }
 
     #[allow(dead_code)]
-    pub fn try_create<P: AsRef<Path>>(&self, name: P, contents: &str) -> io::Result<()> {
+    pub fn try_create<P: AsRef<Path>>(
+        &self,
+        name: P,
+        contents: &str,
+    ) -> io::Result<()> {
         self.try_create_bytes(self.dir.join(name), contents.as_bytes())
     }
 
@@ -102,7 +119,11 @@ impl Dir {
         nice_err(&path, self.try_create_bytes(name, contents));
     }
 
-    pub fn try_create_bytes<P: AsRef<Path>>(&self, name: P, contents: &[u8]) -> io::Result<()> {
+    pub fn try_create_bytes<P: AsRef<Path>>(
+        &self,
+        name: P,
+        contents: &[u8],
+    ) -> io::Result<()> {
         let mut file = File::create(self.dir.join(name))?;
         file.write_all(contents)?;
         file.flush()
@@ -133,7 +154,9 @@ impl Dir {
         let rg = env::var_os("CARGO_BIN_EXE_zrg")
             .or_else(|| env::var_os("CARGO_BIN_EXE_rg"))
             .map(PathBuf::from)
-            .unwrap_or_else(|| self.root.join(format!("../zrg{}", env::consts::EXE_SUFFIX)));
+            .unwrap_or_else(|| {
+                self.root.join(format!("../zrg{}", env::consts::EXE_SUFFIX))
+            });
         cmd_for_bin(&rg)
     }
 
@@ -158,13 +181,21 @@ impl Dir {
     }
 
     #[cfg(not(windows))]
-    pub fn link_file<S: AsRef<Path>, T: AsRef<Path>>(&self, src: S, target: T) {
+    pub fn link_file<S: AsRef<Path>, T: AsRef<Path>>(
+        &self,
+        src: S,
+        target: T,
+    ) {
         self.link_dir(src, target);
     }
 
     #[cfg(windows)]
     #[allow(dead_code)]
-    pub fn link_file<S: AsRef<Path>, T: AsRef<Path>>(&self, src: S, target: T) {
+    pub fn link_file<S: AsRef<Path>, T: AsRef<Path>>(
+        &self,
+        src: S,
+        target: T,
+    ) {
         use std::os::windows::fs::symlink_file;
         let (src, target) = (self.dir.join(src), self.dir.join(target));
         let _ = fs::remove_file(&target);
@@ -199,7 +230,11 @@ impl TestCommand {
     }
 
     #[allow(dead_code)]
-    pub fn env(&mut self, key: impl AsRef<OsStr>, val: impl AsRef<OsStr>) -> &mut TestCommand {
+    pub fn env(
+        &mut self,
+        key: impl AsRef<OsStr>,
+        val: impl AsRef<OsStr>,
+    ) -> &mut TestCommand {
         self.cmd.env(key, val);
         self
     }
@@ -269,7 +304,13 @@ impl TestCommand {
     pub fn assert_exit_code(&mut self, expected_code: i32) {
         let o = self.raw_output();
         if o.status.code() != Some(expected_code) {
-            self.fail(&format!("expected exit code {expected_code}, got {:?}", o.status.code()), &o);
+            self.fail(
+                &format!(
+                    "expected exit code {expected_code}, got {:?}",
+                    o.status.code()
+                ),
+                &o,
+            );
         }
     }
 
@@ -284,8 +325,15 @@ impl TestCommand {
     #[track_caller]
     fn expect_success(&self, o: process::Output) -> process::Output {
         if !o.status.success() {
-            let hint = if o.stderr.is_empty() { "\n\nDid your search end up with no results?" } else { "" };
-            self.fail(&format!("command failed but expected success!{hint}"), &o);
+            let hint = if o.stderr.is_empty() {
+                "\n\nDid your search end up with no results?"
+            } else {
+                ""
+            };
+            self.fail(
+                &format!("command failed but expected success!{hint}"),
+                &o,
+            );
         }
         o
     }
@@ -339,11 +387,17 @@ pub fn zrg_bin(dir: &Dir) -> PathBuf {
 pub fn ensure_shim(zrg: &Path) -> PathBuf {
     static SHIM: OnceLock<PathBuf> = OnceLock::new();
     SHIM.get_or_init(|| {
-        if let Some(p) = env::var_os("CARGO_BIN_EXE_zrg-grep-shim").map(PathBuf::from).filter(|p| p.is_file()) {
+        if let Some(p) = env::var_os("CARGO_BIN_EXE_zrg-grep-shim")
+            .map(PathBuf::from)
+            .filter(|p| p.is_file())
+        {
             return p;
         }
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-        let cand = zrg.parent().unwrap().join(format!("zrg-grep-shim{}", env::consts::EXE_SUFFIX));
+        let cand = zrg
+            .parent()
+            .unwrap()
+            .join(format!("zrg-grep-shim{}", env::consts::EXE_SUFFIX));
         let bin_mtime = fs::metadata(&cand).and_then(|m| m.modified()).ok();
         let stale = bin_mtime.is_none_or(|bm| {
             [
@@ -352,7 +406,11 @@ pub fn ensure_shim(zrg: &Path) -> PathBuf {
                 "crates/core/proc_shared.rs",
             ]
             .into_iter()
-            .filter_map(|rel| fs::metadata(manifest_dir.join(rel)).and_then(|m| m.modified()).ok())
+            .filter_map(|rel| {
+                fs::metadata(manifest_dir.join(rel))
+                    .and_then(|m| m.modified())
+                    .ok()
+            })
             .any(|sm| sm > bm)
         });
         if stale {
@@ -401,7 +459,8 @@ impl TestEnv {
     pub fn new(name: &str) -> Self {
         let dir = Dir::new(name);
         let zrg = zrg_bin(&dir);
-        let (home, cache) = (dir.path().join("home"), dir.path().join("cache"));
+        let (home, cache) =
+            (dir.path().join("home"), dir.path().join("cache"));
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&cache).unwrap();
         Self { dir, zrg, home, cache }
@@ -432,7 +491,12 @@ impl TestEnv {
     /// Asserts `--index` and `--no-index` agree on exit code and stdout, and
     /// returns that stdout.
     pub fn index_parity_in(&self, cwd: &Path, args: &[&str]) -> String {
-        let run = |mode: &str| self.run_in(cwd, &[&[mode, "--path-separator", "/"], args].concat());
+        let run = |mode: &str| {
+            self.run_in(
+                cwd,
+                &[&[mode, "--path-separator", "/"], args].concat(),
+            )
+        };
         let (idx, cold) = (run("--index"), run("--no-index"));
         assert_eq!(
             (idx.status.code(), &idx.stdout),
@@ -446,7 +510,9 @@ impl TestEnv {
 }
 
 fn cross_runner() -> Option<String> {
-    let runner = env::var("CROSS_RUNNER").ok().filter(|r| !r.is_empty() && r != "empty")?;
+    let runner = env::var("CROSS_RUNNER")
+        .ok()
+        .filter(|r| !r.is_empty() && r != "empty")?;
     let _ = runner;
     if cfg!(target_arch = "powerpc64") {
         Some("qemu-ppc64".to_string())
@@ -462,5 +528,8 @@ pub fn is_cross() -> bool {
 }
 
 fn strip_jemalloc_nonsense(data: &[u8]) -> Vec<u8> {
-    bstr::concat(data.lines_with_terminator().filter(|line| !line.starts_with_str("<jemalloc>:")))
+    bstr::concat(
+        data.lines_with_terminator()
+            .filter(|line| !line.starts_with_str("<jemalloc>:")),
+    )
 }

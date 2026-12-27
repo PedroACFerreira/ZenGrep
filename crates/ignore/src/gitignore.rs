@@ -239,7 +239,10 @@ impl Gitignore {
         })
     }
 
-    fn strip<'a, P: 'a + AsRef<Path> + ?Sized>(&'a self, path: &'a P) -> &'a Path {
+    fn strip<'a, P: 'a + AsRef<Path> + ?Sized>(
+        &'a self,
+        path: &'a P,
+    ) -> &'a Path {
         let mut path = path.as_ref();
         if let Some(p) = strip_prefix("./", path) {
             path = p;
@@ -389,8 +392,8 @@ impl GitignoreBuilder {
         let mut file_rdr;
         let rdr: &mut dyn BufRead = if observe_active {
             let mut raw = Vec::new();
-            if let Err(err) =
-                io::Read::take(file, MAX_IGNORE_FILE_BYTES).read_to_end(&mut raw)
+            if let Err(err) = io::Read::take(file, MAX_IGNORE_FILE_BYTES)
+                .read_to_end(&mut raw)
             {
                 return Some(Error::Io(err).with_path(path));
             }
@@ -398,7 +401,8 @@ impl GitignoreBuilder {
             cursor_rdr = io::Cursor::new(raw);
             &mut cursor_rdr
         } else {
-            file_rdr = BufReader::new(io::Read::take(file, MAX_IGNORE_FILE_BYTES));
+            file_rdr =
+                BufReader::new(io::Read::take(file, MAX_IGNORE_FILE_BYTES));
             &mut file_rdr
         };
 
@@ -416,8 +420,11 @@ impl GitignoreBuilder {
                     break;
                 }
             };
-            let line =
-                if i == 0 { line.trim_start_matches('\u{feff}') } else { &line };
+            let line = if i == 0 {
+                line.trim_start_matches('\u{feff}')
+            } else {
+                &line
+            };
             if let Err(err) = self.add_line(Some(path.to_path_buf()), line) {
                 let err = match err {
                     Error::Glob { .. } if is_symlink_source => Error::Glob {
@@ -551,7 +558,8 @@ pub(crate) fn record_observed_ignore_file(path: &Path, hash: Option<u64>) {
     let key = if path.is_absolute() {
         path.to_path_buf()
     } else {
-        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |c| c.join(path))
+        std::env::current_dir()
+            .map_or_else(|_| path.to_path_buf(), |c| c.join(path))
     };
     if let Ok(list) = OBSERVERS.lock() {
         for m in list.iter() {
@@ -587,7 +595,8 @@ impl WalkIgnoreObserverGuard {
 impl Drop for WalkIgnoreObserverGuard {
     fn drop(&mut self) {
         if let Ok(mut list) = OBSERVERS.lock()
-            && let Some(pos) = list.iter().position(|x| Arc::ptr_eq(x, &self.0))
+            && let Some(pos) =
+                list.iter().position(|x| Arc::ptr_eq(x, &self.0))
         {
             list.swap_remove(pos);
             ACTIVE_OBSERVERS.fetch_sub(1, Ordering::SeqCst);
@@ -685,7 +694,11 @@ pub fn is_windows_device_or_pipe_path(path: &Path) -> bool {
     let has_pfx = |pfx: &[u8]| {
         b.len() >= pfx.len()
             && b[..pfx.len()].iter().zip(pfx).all(|(&x, &p)| {
-                if p == b'/' { x == b'/' || x == b'\\' } else { x.eq_ignore_ascii_case(&p) }
+                if p == b'/' {
+                    x == b'/' || x == b'\\'
+                } else {
+                    x.eq_ignore_ascii_case(&p)
+                }
             })
     };
     if [b"//./".as_slice(), b"//?/pipe/", b"//?/globalroot/", b"//?/unc/./"]
@@ -725,7 +738,12 @@ pub(crate) fn open_safe_file(
         ));
     }
     let parent_md = path.parent().and_then(|p| {
-        std::fs::metadata(if p.as_os_str().is_empty() { Path::new(".") } else { p }).ok()
+        std::fs::metadata(if p.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            p
+        })
+        .ok()
     });
     let (p_uid, p_sticky_ww, p_grp_w, p_setgid) =
         parent_md.as_ref().map_or((euid, false, false, false), |pm| {
@@ -746,7 +764,8 @@ pub(crate) fn open_safe_file(
             parent_md.is_some() && !p_sticky_ww && !p_grp_w && uid == p_uid
         };
         parent_ok
-            && (!check_ancestors || !has_sticky_or_world_writable_ancestor(path))
+            && (!check_ancestors
+                || !has_sticky_or_world_writable_ancestor(path))
     };
     if !uid_trusted(lmd.uid(), false) {
         return Err(io::Error::new(
@@ -759,13 +778,22 @@ pub(crate) fn open_safe_file(
     } else {
         libc::O_NONBLOCK | libc::O_NOFOLLOW
     };
-    let file = std::fs::OpenOptions::new().read(true).custom_flags(flags).open(path)?;
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(flags)
+        .open(path)?;
     let md = file.metadata()?;
     if !md.is_file() {
-        return Err(io::Error::new(ErrorKind::InvalidInput, "not a regular file"));
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "not a regular file",
+        ));
     }
     if max_len.is_some_and(|cap| md.len() > cap) {
-        return Err(io::Error::new(ErrorKind::InvalidData, "oversized metadata file"));
+        return Err(io::Error::new(
+            ErrorKind::InvalidData,
+            "oversized metadata file",
+        ));
     }
     if (is_sym && md.uid() != euid && md.uid() != 0)
         || !uid_trusted(md.uid(), true)
@@ -877,11 +905,13 @@ pub fn has_sticky_or_world_writable_ancestor(path: &Path) -> bool {
 
     let (euid, _) = euid_egid();
     let check_chain = |start: &Path| -> bool {
-        let mut child_uid =
-            std::fs::symlink_metadata(start).map(|m| m.uid()).unwrap_or(u32::MAX);
+        let mut child_uid = std::fs::symlink_metadata(start)
+            .map(|m| m.uid())
+            .unwrap_or(u32::MAX);
         let mut cur = start.parent();
         while let Some(anc) = cur {
-            let probe = if anc.as_os_str().is_empty() { Path::new(".") } else { anc };
+            let probe =
+                if anc.as_os_str().is_empty() { Path::new(".") } else { anc };
             if let Ok(m) = std::fs::symlink_metadata(probe) {
                 if !m.is_dir() {
                     return true;
@@ -1021,7 +1051,9 @@ fn gitconfig_global_env_path() -> Option<PathBuf> {
 fn gitconfig_system_path() -> Option<PathBuf> {
     let nosystem = std::env::var_os("GIT_CONFIG_NOSYSTEM").is_some_and(|v| {
         let s = v.to_string_lossy();
-        !["", "0", "false", "no", "off"].iter().any(|f| s.eq_ignore_ascii_case(f))
+        !["", "0", "false", "no", "off"]
+            .iter()
+            .any(|f| s.eq_ignore_ascii_case(f))
     });
     if nosystem {
         return None;
@@ -1037,7 +1069,8 @@ fn gitconfig_home_path() -> Option<PathBuf> {
 }
 
 fn xdg_config_home() -> Option<PathBuf> {
-    env_path("XDG_CONFIG_HOME").or_else(|| home_dir().map(|p| p.join(".config")))
+    env_path("XDG_CONFIG_HOME")
+        .or_else(|| home_dir().map(|p| p.join(".config")))
 }
 
 fn gitconfig_xdg_path() -> Option<PathBuf> {
@@ -1117,9 +1150,13 @@ fn parse_ini_value_token(raw_rhs: &str) -> Option<String> {
     Some(out)
 }
 
-fn for_each_gitconfig_line(data: &[u8], mut f: impl FnMut(&str) -> bool) -> bool {
+fn for_each_gitconfig_line(
+    data: &[u8],
+    mut f: impl FnMut(&str) -> bool,
+) -> bool {
     let mut cur = Vec::new();
-    let (mut in_quote, mut in_comment, mut escaped, mut i) = (false, false, false, 0);
+    let (mut in_quote, mut in_comment, mut escaped, mut i) =
+        (false, false, false, 0);
     let mut emit = |buf: &mut Vec<u8>| -> bool {
         let stop = std::str::from_utf8(buf).ok().is_some_and(&mut f);
         buf.clear();
@@ -1182,7 +1219,11 @@ fn next_utf8_char(s: &str, idx: usize) -> (char, usize) {
     }
 }
 
-fn wm_posix_class_matches(name: &[u8], ch: char, case_fold: bool) -> Option<bool> {
+fn wm_posix_class_matches(
+    name: &[u8],
+    ch: char,
+    case_fold: bool,
+) -> Option<bool> {
     Some(match name {
         b"alnum" => ch.is_ascii_alphanumeric(),
         b"alpha" => ch.is_ascii_alphabetic(),
@@ -1190,11 +1231,23 @@ fn wm_posix_class_matches(name: &[u8], ch: char, case_fold: bool) -> Option<bool
         b"cntrl" => ch.is_ascii_control(),
         b"digit" => ch.is_ascii_digit(),
         b"graph" => ch.is_ascii_graphic(),
-        b"lower" => if case_fold { ch.is_ascii_alphabetic() } else { ch.is_ascii_lowercase() },
+        b"lower" => {
+            if case_fold {
+                ch.is_ascii_alphabetic()
+            } else {
+                ch.is_ascii_lowercase()
+            }
+        }
         b"print" => ch == ' ' || ch.is_ascii_graphic(),
         b"punct" => ch.is_ascii_punctuation(),
         b"space" => ch.is_ascii_whitespace(),
-        b"upper" => if case_fold { ch.is_ascii_alphabetic() } else { ch.is_ascii_uppercase() },
+        b"upper" => {
+            if case_fold {
+                ch.is_ascii_alphabetic()
+            } else {
+                ch.is_ascii_uppercase()
+            }
+        }
         b"xdigit" => ch.is_ascii_hexdigit(),
         _ => return None,
     })
@@ -1216,7 +1269,8 @@ fn wm_match_bracket(
 
     while i < pb.len() {
         if pb[i] == b']' && !first {
-            let ok = tc_raw != '/' && (if negated { !matched } else { matched });
+            let ok =
+                tc_raw != '/' && (if negated { !matched } else { matched });
             return Ok((ok, i + 1));
         }
         first = false;
@@ -1234,7 +1288,11 @@ fn wm_match_bracket(
             continue;
         }
 
-        if pb[i] == b'-' && prev_ch.is_some() && i + 1 < pb.len() && pb[i + 1] != b']' {
+        if pb[i] == b'-'
+            && prev_ch.is_some()
+            && i + 1 < pb.len()
+            && pb[i + 1] != b']'
+        {
             let lo = wm_fold(prev_ch.take().unwrap(), case_fold);
             i += 1 + usize::from(pb[i + 1] == b'\\');
             if i >= pb.len() {
@@ -1264,15 +1322,20 @@ fn wm_match_bracket(
 fn git_wildmatch(pat: &str, text: &str, case_fold: bool) -> bool {
     let (pb, tb) = (pat.as_bytes(), text.as_bytes());
     let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star, mut starstar): (Option<(usize, usize)>, Option<(usize, usize)>) =
-        (None, None);
+    let (mut star, mut starstar): (
+        Option<(usize, usize)>,
+        Option<(usize, usize)>,
+    ) = (None, None);
 
     loop {
         if pi < pb.len() {
             if pb[pi] == b'*' {
                 let at_seg_start = pi == 0 || pb[pi - 1] == b'/';
                 let k = pb[pi..].iter().take_while(|&&b| b == b'*').count();
-                if k >= 2 && at_seg_start && (pi + k == pb.len() || pb[pi + k] == b'/') {
+                if k >= 2
+                    && at_seg_start
+                    && (pi + k == pb.len() || pb[pi + k] == b'/')
+                {
                     if pi + k == pb.len() {
                         return true;
                     }
@@ -1302,15 +1365,17 @@ fn git_wildmatch(pat: &str, text: &str, case_fold: bool) -> bool {
                         continue;
                     }
                     b'?' => {}
-                    b'[' => match wm_match_bracket(&pat[pi + 1..], tc, case_fold) {
-                        Ok((true, consumed)) => {
-                            pi += 1 + consumed;
-                            ti += tw;
-                            continue;
+                    b'[' => {
+                        match wm_match_bracket(&pat[pi + 1..], tc, case_fold) {
+                            Ok((true, consumed)) => {
+                                pi += 1 + consumed;
+                                ti += tw;
+                                continue;
+                            }
+                            Ok((false, _)) => {}
+                            Err(()) => return false,
                         }
-                        Ok((false, _)) => {}
-                        Err(()) => return false,
-                    },
+                    }
                     b'\\' => {
                         if pi + 1 >= pb.len() {
                             return false;
@@ -1350,7 +1415,8 @@ fn git_wildmatch(pat: &str, text: &str, case_fold: bool) -> bool {
             && let Some(rel_slash) = memchr::memchr(b'/', &tb[ss_ti..])
         {
             let next_ti = ss_ti + rel_slash + 1;
-            (pi, ti, star, starstar) = (ss_pi, next_ti, None, Some((ss_pi, next_ti)));
+            (pi, ti, star, starstar) =
+                (ss_pi, next_ti, None, Some((ss_pi, next_ti)));
             continue;
         }
         return false;
@@ -1384,12 +1450,18 @@ fn match_git_path_glob(
         return false;
     }
     let esc_dir = |p: &Path| {
-        escape_wildmatch_literal(&normalize_git_cond_path(&p.to_string_lossy()))
+        escape_wildmatch_literal(&normalize_git_cond_path(
+            &p.to_string_lossy(),
+        ))
     };
     let norm_raw = normalize_git_cond_path(raw_pat);
     let mut pat = if norm_raw == "~" || norm_raw.starts_with("~/") {
         let Some(home) = home_dir() else { return false };
-        format!("{}{}", esc_dir(&home), norm_raw.strip_prefix('~').unwrap_or(""))
+        format!(
+            "{}{}",
+            esc_dir(&home),
+            norm_raw.strip_prefix('~').unwrap_or("")
+        )
     } else if let Some(rel) = norm_raw.strip_prefix("./") {
         match base_dir {
             Some(bd) => format!("{}/{rel}", esc_dir(bd)),
@@ -1460,7 +1532,11 @@ fn with_cond_targets<R>(
             p == target_dir && *a == allow_symlink_pwd
         };
         if !memo.iter().any(key) {
-            memo.push((target_dir.to_path_buf(), allow_symlink_pwd, compute()));
+            memo.push((
+                target_dir.to_path_buf(),
+                allow_symlink_pwd,
+                compute(),
+            ));
         }
         f(&memo.iter().find(|t| key(t)).unwrap().2)
     })
@@ -1482,7 +1558,9 @@ fn verified_logical_pwd() -> Option<PathBuf> {
     #[cfg(not(unix))]
     {
         (pwd.canonicalize().ok()
-            == std::env::current_dir().ok().and_then(|c| c.canonicalize().ok()))
+            == std::env::current_dir()
+                .ok()
+                .and_then(|c| c.canonicalize().ok()))
         .then_some(pwd)
     }
 }
@@ -1706,7 +1784,8 @@ fn parse_git_section_header(line: &str) -> Option<(String, Option<String>)> {
         return Some((sec, Some(sub)));
     }
     if let Some((sec_part, sub_part)) = inside.split_once('.') {
-        let (sec, sub) = (sec_part.trim().to_ascii_lowercase(), sub_part.trim());
+        let (sec, sub) =
+            (sec_part.trim().to_ascii_lowercase(), sub_part.trim());
         return (!sec.is_empty() && !sub.is_empty())
             .then(|| (sec, Some(sub.to_owned())));
     }
@@ -1733,7 +1812,8 @@ pub(crate) fn is_valid_git_head_content(raw: &str) -> bool {
     let Some(first) = raw.lines().next() else { return false };
     let h = first.trim_end_matches('\r').trim();
     h.starts_with("ref:")
-        || (matches!(h.len(), 40 | 64) && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        || (matches!(h.len(), 40 | 64)
+            && h.bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
 #[doc(hidden)]
@@ -1775,8 +1855,13 @@ pub fn worktree_backpointer_allows(wt_gitdir: &Path, dot_git: &Path) -> bool {
         else {
             return false;
         };
-        let Some(gd_val) = read_observed_ignore_bytes(dot_git, 4096)
-            .and_then(|b| std::str::from_utf8(&b).ok().and_then(parse_dot_git_gitdir).map(str::to_owned))
+        let Some(gd_val) =
+            read_observed_ignore_bytes(dot_git, 4096).and_then(|b| {
+                std::str::from_utf8(&b)
+                    .ok()
+                    .and_then(parse_dot_git_gitdir)
+                    .map(str::to_owned)
+            })
         else {
             return false;
         };
@@ -1786,7 +1871,8 @@ pub fn worktree_backpointer_allows(wt_gitdir: &Path, dot_git: &Path) -> bool {
         }
         return wt_canon.parent() == Some(main_repo)
             && !has_enclosing_git_repo_above(main_repo)
-            && std::fs::symlink_metadata(main_repo.join(".gitignore")).is_err();
+            && std::fs::symlink_metadata(main_repo.join(".gitignore"))
+                .is_err();
     };
     if !fm.is_file() || fm.len() > 4096 {
         return false;
@@ -1803,8 +1889,11 @@ pub fn worktree_backpointer_allows(wt_gitdir: &Path, dot_git: &Path) -> bool {
         return false;
     };
     let raw = Path::new(trimmed);
-    let resolved =
-        if raw.is_absolute() { raw.to_path_buf() } else { wt_gitdir.join(raw) };
+    let resolved = if raw.is_absolute() {
+        raw.to_path_buf()
+    } else {
+        wt_gitdir.join(raw)
+    };
 
     #[cfg(unix)]
     {
@@ -1865,7 +1954,8 @@ pub(crate) fn verify_linked_worktree_dirs(
     } else {
         real_git_dir.join(cd_path)
     };
-    let (Ok(rg), Ok(cd)) = (real_git_dir.canonicalize(), raw_cd.canonicalize())
+    let (Ok(rg), Ok(cd)) =
+        (real_git_dir.canonicalize(), raw_cd.canonicalize())
     else {
         return Err(false);
     };
@@ -1939,7 +2029,8 @@ where
                             )
                     })))
         {
-            let Some(val) = parse_ini_value_token(rhs).filter(|v| !v.is_empty())
+            let Some(val) =
+                parse_ini_value_token(rhs).filter(|v| !v.is_empty())
             else {
                 return false;
             };
@@ -1948,7 +2039,8 @@ where
             let inc_p = if expanded.is_absolute() {
                 expanded
             } else {
-                base_dir.map_or_else(|| expanded.clone(), |bd| bd.join(&expanded))
+                base_dir
+                    .map_or_else(|| expanded.clone(), |bd| bd.join(&expanded))
             };
             if !included_out.contains(&inc_p) {
                 included_out.push(inc_p.clone());
@@ -2057,14 +2149,17 @@ fn include_if_condition_matches(
             return false;
         }
         let Some(gd) = git_dir else { return false };
-        let Some(head_bytes) = read_observed_ignore_bytes(&gd.join("HEAD"), 4096)
+        let Some(head_bytes) =
+            read_observed_ignore_bytes(&gd.join("HEAD"), 4096)
         else {
             return false;
         };
         let raw_branch = std::str::from_utf8(&head_bytes)
             .ok()
             .and_then(|s| s.lines().next())
-            .and_then(|l| l.trim_end_matches('\r').strip_prefix("ref: refs/heads/"));
+            .and_then(|l| {
+                l.trim_end_matches('\r').strip_prefix("ref: refs/heads/")
+            });
         let branch = match raw_branch {
             Some(".invalid") => resolve_reftable_head_branch(gd),
             Some(b) if !b.is_empty() => Some(b.to_owned()),
@@ -2111,8 +2206,8 @@ fn parse_excludes_file_bytes(
                 && key.eq_ignore_ascii_case("excludesfile")
                 && let Some(val) = parse_ini_value_token(rhs)
             {
-                resolved =
-                    (!val.is_empty()).then(|| PathBuf::from(expand_tilde(&val)));
+                resolved = (!val.is_empty())
+                    .then(|| PathBuf::from(expand_tilde(&val)));
             }
             false
         },
@@ -2464,9 +2559,17 @@ mod tests {
         assert!(super::git_wildmatch("a[[:lower:]]b", "aZb", true));
         assert!(!super::git_wildmatch("a[[:bad:]]b", "axb", false));
         assert!(super::is_windows_device_or_pipe_path(Path::new(r"\\.\NUL")));
-        assert!(super::is_windows_device_or_pipe_path(Path::new("dir/com1.txt")));
-        assert!(super::is_windows_device_or_pipe_path(Path::new("conout$:ads")));
-        assert!(!super::is_windows_device_or_pipe_path(Path::new("dir/com0.txt")));
-        assert!(!super::is_windows_device_or_pipe_path(Path::new("dir/config")));
+        assert!(super::is_windows_device_or_pipe_path(Path::new(
+            "dir/com1.txt"
+        )));
+        assert!(super::is_windows_device_or_pipe_path(Path::new(
+            "conout$:ads"
+        )));
+        assert!(!super::is_windows_device_or_pipe_path(Path::new(
+            "dir/com0.txt"
+        )));
+        assert!(!super::is_windows_device_or_pipe_path(Path::new(
+            "dir/config"
+        )));
     }
 }

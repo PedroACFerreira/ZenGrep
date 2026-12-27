@@ -421,13 +421,7 @@ impl TypesBuilder {
         let set = build_set
             .build()
             .map_err(|err| Error::Glob { glob: None, err: err.to_string() })?;
-        Ok(Types {
-            defs,
-            selections,
-            has_selected,
-            glob_to_selection,
-            set,
-        })
+        Ok(Types { defs, selections, has_selected, glob_to_selection, set })
     }
 
     /// Return the set of current file type definitions.
@@ -687,7 +681,9 @@ mod tests {
         let full_globs: Vec<&str> = full_t.selected_globs().collect();
         let slim_globs: Vec<&str> = slim_t.selected_globs().collect();
         assert_eq!(slim_globs, full_globs);
-        for candidate in ["src/main.rs", "app.py", "types.pyi", "data.json", "README.md"] {
+        for candidate in
+            ["src/main.rs", "app.py", "types.pyi", "data.json", "README.md"]
+        {
             assert_eq!(
                 slim_t.matched(candidate, false).is_ignore(),
                 full_t.matched(candidate, false).is_ignore(),

@@ -79,20 +79,24 @@ impl Config {
     /// Returns whether the given patterns can be assembled directly into an
     /// alternation of `hir::Literal` values without AST parsing/translation.
     fn is_fixed_strings<P: AsRef<str>>(&self, patterns: &[P]) -> bool {
-        if self.case_insensitive || (!self.fixed_strings && self.ignore_whitespace) {
+        if self.case_insensitive
+            || (!self.fixed_strings && self.ignore_whitespace)
+        {
             return false;
         }
         if !self.fixed_strings
-            && patterns
-                .iter()
-                .any(|p| p.as_ref().chars().any(regex_syntax::is_meta_character))
+            && patterns.iter().any(|p| {
+                p.as_ref().chars().any(regex_syntax::is_meta_character)
+            })
         {
             return false;
         }
         if self.case_smart {
-            let any_non_empty = patterns.iter().any(|p| !p.as_ref().is_empty());
-            let any_upper =
-                patterns.iter().any(|p| p.as_ref().chars().any(char::is_uppercase));
+            let any_non_empty =
+                patterns.iter().any(|p| !p.as_ref().is_empty());
+            let any_upper = patterns
+                .iter()
+                .any(|p| p.as_ref().chars().any(char::is_uppercase));
             if any_non_empty && !any_upper {
                 return false;
             }
@@ -131,7 +135,10 @@ impl ConfiguredHIR {
                     .iter()
                     .map(|p| Hir::literal(p.as_ref().as_bytes()))
                     .collect();
-                log::debug!("assembling HIR from {} fixed literals", alts.len());
+                log::debug!(
+                    "assembling HIR from {} fixed literals",
+                    alts.len()
+                );
                 Hir::alternation(alts)
             }
         } else {
@@ -162,7 +169,9 @@ impl ConfiguredHIR {
         let ast = ast::parse::ParserBuilder::new()
             .nest_limit(config.nest_limit)
             .octal(config.octal)
-            .ignore_whitespace(config.ignore_whitespace && !config.fixed_strings)
+            .ignore_whitespace(
+                config.ignore_whitespace && !config.fixed_strings,
+            )
             .build()
             .parse(&pattern)
             .map_err(Error::generic)?;
@@ -282,7 +291,8 @@ impl ConfiguredHIR {
         } else {
             (hir::Look::StartLF, hir::Look::EndLF)
         };
-        let hir = Hir::concat(vec![Hir::look(start), self.hir, Hir::look(end)]);
+        let hir =
+            Hir::concat(vec![Hir::look(start), self.hir, Hir::look(end)]);
         ConfiguredHIR { config: self.config, hir }
     }
 
@@ -293,7 +303,8 @@ impl ConfiguredHIR {
         } else {
             (hir::Look::WordStartHalfAscii, hir::Look::WordEndHalfAscii)
         };
-        let hir = Hir::concat(vec![Hir::look(start), self.hir, Hir::look(end)]);
+        let hir =
+            Hir::concat(vec![Hir::look(start), self.hir, Hir::look(end)]);
         ConfiguredHIR { config: self.config, hir }
     }
 }

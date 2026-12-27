@@ -15,7 +15,10 @@ use std::time::{Duration, Instant};
 use crate::util::{Dir, ensure_shim, sort_lines, write_tree, zrg_bin};
 
 fn system_grep() -> Option<PathBuf> {
-    ["/usr/bin/grep", "/bin/grep"].into_iter().map(PathBuf::from).find(|p| p.is_file())
+    ["/usr/bin/grep", "/bin/grep"]
+        .into_iter()
+        .map(PathBuf::from)
+        .find(|p| p.is_file())
 }
 
 fn system_grep_is_gnu() -> bool {
@@ -27,7 +30,10 @@ fn system_grep_is_gnu() -> bool {
         })
 }
 
-fn wait_with_deadline(child: &mut Child, limit: Duration) -> Option<std::process::ExitStatus> {
+fn wait_with_deadline(
+    child: &mut Child,
+    limit: Duration,
+) -> Option<std::process::ExitStatus> {
     let deadline = Instant::now() + limit;
     loop {
         match child.try_wait() {
@@ -57,14 +63,30 @@ fn layout(dir: &Dir) -> Option<ShimLayout> {
     let (zrg, bin) = (zrg_bin(dir), dir.path().join("bin"));
     let shim = ensure_shim(&zrg);
     fs::create_dir_all(&bin).unwrap();
-    for (src, name) in [(&shim, "grep"), (&shim, "egrep"), (&shim, "fgrep"), (&zrg, "zrg")] {
+    for (src, name) in
+        [(&shim, "grep"), (&shim, "egrep"), (&shim, "fgrep"), (&zrg, "zrg")]
+    {
         symlink(src, bin.join(name)).unwrap();
     }
-    let path = format!("{}:{}", bin.display(), sys.parent().unwrap().display());
-    Some(ShimLayout { grep: bin.join("grep"), egrep: bin.join("egrep"), fgrep: bin.join("fgrep"), path, sys })
+    let path =
+        format!("{}:{}", bin.display(), sys.parent().unwrap().display());
+    Some(ShimLayout {
+        grep: bin.join("grep"),
+        egrep: bin.join("egrep"),
+        fgrep: bin.join("fgrep"),
+        path,
+        sys,
+    })
 }
 
-fn run_prog_lc(prog: &Path, cwd: Option<&Path>, path: &str, lc: &str, force_zrg: bool, args: &[&str]) -> Output {
+fn run_prog_lc(
+    prog: &Path,
+    cwd: Option<&Path>,
+    path: &str,
+    lc: &str,
+    force_zrg: bool,
+    args: &[&str],
+) -> Output {
     let mut cmd = Command::new(prog);
     if let Some(d) = cwd {
         cmd.current_dir(d);
@@ -72,12 +94,28 @@ fn run_prog_lc(prog: &Path, cwd: Option<&Path>, path: &str, lc: &str, force_zrg:
     if force_zrg {
         cmd.env("ZRG_FORCE_SHIM_ZRG", "1");
     }
-    cmd.env("PATH", path).env("LC_ALL", lc).env("ZRG_TELEMETRY", "0").env_remove("POSIXLY_CORRECT").args(args).output().unwrap()
+    cmd.env("PATH", path)
+        .env("LC_ALL", lc)
+        .env("ZRG_TELEMETRY", "0")
+        .env_remove("POSIXLY_CORRECT")
+        .args(args)
+        .output()
+        .unwrap()
 }
 
 fn assert_same(got: &Output, exp: &Output, sorted: bool, ctx: &str) {
-    let out = |o: &Output| if sorted { sort_lines(&String::from_utf8_lossy(&o.stdout)).into_bytes() } else { o.stdout.clone() };
-    assert_eq!((got.status.code(), out(got)), (exp.status.code(), out(exp)), "{ctx}");
+    let out = |o: &Output| {
+        if sorted {
+            sort_lines(&String::from_utf8_lossy(&o.stdout)).into_bytes()
+        } else {
+            o.stdout.clone()
+        }
+    };
+    assert_eq!(
+        (got.status.code(), out(got)),
+        (exp.status.code(), out(exp)),
+        "{ctx}"
+    );
 }
 
 #[cfg(feature = "pcre2")]
@@ -110,13 +148,33 @@ fn gnu_grep_egrep_fgrep_parity_exclude_dir_and_linear_ow() {
     js.push('\n');
     let mut cafe = "café ".repeat(12_000);
     cafe.push('\n');
-    for (fname, body, pat, hits) in [("bundle.min.js", js, "data", 25_000usize), ("cafe.txt", cafe, "café", 12_000usize)] {
+    for (fname, body, pat, hits) in [
+        ("bundle.min.js", js, "data", 25_000usize),
+        ("cafe.txt", cafe, "café", 12_000usize),
+    ] {
         let p = dir.path().join(fname);
         fs::write(&p, body).unwrap();
         let t0 = Instant::now();
-        let out = run_prog_lc(&lay.grep, None, &lay.path, "C.UTF-8", false, &["-o", "-w", pat, p.to_str().unwrap()]);
-        assert_eq!((out.status.code(), out.stdout.iter().filter(|&&b| b == b'\n').count()), (Some(0), hits));
-        assert!(t0.elapsed().as_secs_f64() < 2.0, "{fname} took {:?}", t0.elapsed());
+        let out = run_prog_lc(
+            &lay.grep,
+            None,
+            &lay.path,
+            "C.UTF-8",
+            false,
+            &["-o", "-w", pat, p.to_str().unwrap()],
+        );
+        assert_eq!(
+            (
+                out.status.code(),
+                out.stdout.iter().filter(|&&b| b == b'\n').count()
+            ),
+            (Some(0), hits)
+        );
+        assert!(
+            t0.elapsed().as_secs_f64() < 2.0,
+            "{fname} took {:?}",
+            t0.elapsed()
+        );
     }
 
     if !system_grep_is_gnu() {
@@ -143,7 +201,13 @@ fn gnu_grep_egrep_fgrep_parity_exclude_dir_and_linear_ow() {
     let root = corpus.to_str().unwrap();
     let p = |n: &str| corpus.join(n).to_str().unwrap().to_owned();
     let (a, b, br, words, blank, nonew, bin) = (
-        p("a.txt"), p("b.txt"), p("brackets.txt"), p("words.txt"), p("blank.txt"), p("nonewline.txt"), p("bin.dat"),
+        p("a.txt"),
+        p("b.txt"),
+        p("brackets.txt"),
+        p("words.txt"),
+        p("blank.txt"),
+        p("nonewline.txt"),
+        p("bin.dat"),
     );
 
     for (kind, args, sort, force) in [
@@ -166,7 +230,22 @@ fn gnu_grep_egrep_fgrep_parity_exclude_dir_and_linear_ow() {
         ("grep", &["-n", r"\<foo\>", &words], false, true),
         ("grep", &["-n", "^$", &blank], false, true),
         ("grep", &["-n", "tail-token", &nonew], false, true),
-        ("grep", &["-r", "--include", "*.txt", "--exclude", "*.log", "--exclude-dir", "sub", "keep", root], true, false),
+        (
+            "grep",
+            &[
+                "-r",
+                "--include",
+                "*.txt",
+                "--exclude",
+                "*.log",
+                "--exclude-dir",
+                "sub",
+                "keep",
+                root,
+            ],
+            true,
+            false,
+        ),
         ("grep", &["-a", "keep", &bin], false, false),
         ("grep", &["-I", "keep", &bin], false, false),
         ("egrep", &["foo|exact", &a], false, true),
@@ -183,23 +262,48 @@ fn gnu_grep_egrep_fgrep_parity_exclude_dir_and_linear_ow() {
         ref_args.extend_from_slice(args);
         assert_same(
             &run_prog_lc(prog, None, &lay.path, "C.UTF-8", force, args),
-            &run_prog_lc(&lay.sys, None, &lay.path, "C.UTF-8", false, &ref_args),
+            &run_prog_lc(
+                &lay.sys, None, &lay.path, "C.UTF-8", false, &ref_args,
+            ),
             sort,
             &format!("{kind} {args:?}"),
         );
     }
 
     for prog in [&lay.egrep, &lay.fgrep] {
-        let ver = run_prog_lc(prog, None, &lay.path, "C.UTF-8", false, &["--version"]);
-        assert!(ver.status.success() && !String::from_utf8_lossy(&ver.stderr).to_lowercase().contains("obsolescent"));
+        let ver = run_prog_lc(
+            prog,
+            None,
+            &lay.path,
+            "C.UTF-8",
+            false,
+            &["--version"],
+        );
+        assert!(
+            ver.status.success()
+                && !String::from_utf8_lossy(&ver.stderr)
+                    .to_lowercase()
+                    .contains("obsolescent")
+        );
     }
 
     let excl_root = dir.path().join("excl_probe");
     write_tree(&excl_root, &[("build/sub/hit.txt", "needle_here\n")]);
-    let (sub_dir, build_dir) = (excl_root.join("build/sub"), excl_root.join("build"));
+    let (sub_dir, build_dir) =
+        (excl_root.join("build/sub"), excl_root.join("build"));
     for args in [
-        &["-rn", "--exclude-dir=build", "needle_here", sub_dir.to_str().unwrap()][..],
-        &["-rn", "--exclude-dir=build", "needle_here", build_dir.to_str().unwrap()],
+        &[
+            "-rn",
+            "--exclude-dir=build",
+            "needle_here",
+            sub_dir.to_str().unwrap(),
+        ][..],
+        &[
+            "-rn",
+            "--exclude-dir=build",
+            "needle_here",
+            build_dir.to_str().unwrap(),
+        ],
         &["-rn", "--exclude-dir=.", "needle_here", sub_dir.to_str().unwrap()],
     ] {
         assert_same(
@@ -220,7 +324,9 @@ fn shim_fallbacks_pcre2_notbol_and_loop_guards() {
     // Two shim copies on `PATH` never recurse into each other.
     let marker = b"ZRG_GREP_SHIM_BINARY_MARKER_V01";
     let shim = ensure_shim(&zrg_bin(&dir));
-    assert!(fs::read(&shim).unwrap().windows(marker.len()).any(|w| w == marker));
+    assert!(
+        fs::read(&shim).unwrap().windows(marker.len()).any(|w| w == marker)
+    );
     let (bin1, bin2) = (dir.path().join("bin1"), dir.path().join("bin2"));
     fs::create_dir_all(&bin1).unwrap();
     fs::create_dir_all(&bin2).unwrap();
@@ -228,9 +334,22 @@ fn shim_fallbacks_pcre2_notbol_and_loop_guards() {
         fs::copy(&shim, &dst).unwrap();
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
     }
-    assert_ne!((fs::metadata(bin1.join("grep")).unwrap().dev(), fs::metadata(bin1.join("grep")).unwrap().ino()),
-               (fs::metadata(bin2.join("grep")).unwrap().dev(), fs::metadata(bin2.join("grep")).unwrap().ino()));
-    let dual_path = format!("{}:{}:{}", bin1.display(), bin2.display(), lay.sys.parent().unwrap().display());
+    assert_ne!(
+        (
+            fs::metadata(bin1.join("grep")).unwrap().dev(),
+            fs::metadata(bin1.join("grep")).unwrap().ino()
+        ),
+        (
+            fs::metadata(bin2.join("grep")).unwrap().dev(),
+            fs::metadata(bin2.join("grep")).unwrap().ino()
+        )
+    );
+    let dual_path = format!(
+        "{}:{}:{}",
+        bin1.display(),
+        bin2.display(),
+        lay.sys.parent().unwrap().display()
+    );
     let mut child = loop {
         match Command::new(bin1.join("grep"))
             .env("PATH", &dual_path)
@@ -252,28 +371,71 @@ fn shim_fallbacks_pcre2_notbol_and_loop_guards() {
     child.stdin.take().unwrap().write_all(b"nope\nabab\n").unwrap();
     let st = wait_with_deadline(&mut child, Duration::from_secs(10));
     let out = child.wait_with_output().unwrap();
-    assert_eq!((st.and_then(|s| s.code()), &out.stdout[..]), (Some(0), &b"abab\n"[..]));
+    assert_eq!(
+        (st.and_then(|s| s.code()), &out.stdout[..]),
+        (Some(0), &b"abab\n"[..])
+    );
 
     if !system_grep_is_gnu() {
         return;
     }
 
-    write_tree(dir.path(), &[("back.txt", "abab\nnope\n"), ("alt.txt", "ab\n")]);
-    for args in [&[r"\(ab\)\1", "back.txt"][..], &["-o", "-E", "a|ab", "alt.txt"], &["-o", "-E", "ab|a", "alt.txt"]] {
+    write_tree(
+        dir.path(),
+        &[("back.txt", "abab\nnope\n"), ("alt.txt", "ab\n")],
+    );
+    for args in [
+        &[r"\(ab\)\1", "back.txt"][..],
+        &["-o", "-E", "a|ab", "alt.txt"],
+        &["-o", "-E", "ab|a", "alt.txt"],
+    ] {
         assert_same(
-            &run_prog_lc(&lay.grep, Some(dir.path()), &lay.path, "C", false, args),
-            &run_prog_lc(&lay.sys, Some(dir.path()), &lay.path, "C", false, args),
+            &run_prog_lc(
+                &lay.grep,
+                Some(dir.path()),
+                &lay.path,
+                "C",
+                false,
+                args,
+            ),
+            &run_prog_lc(
+                &lay.sys,
+                Some(dir.path()),
+                &lay.path,
+                "C",
+                false,
+                args,
+            ),
             false,
             &format!("{args:?}"),
         );
     }
 
-    if Command::new("locale").arg("-a").output().is_ok_and(|o| String::from_utf8_lossy(&o.stdout).lines().any(|l| l.eq_ignore_ascii_case("tr_TR.utf8") || l.eq_ignore_ascii_case("tr_TR.UTF-8"))) {
+    if Command::new("locale").arg("-a").output().is_ok_and(|o| {
+        String::from_utf8_lossy(&o.stdout).lines().any(|l| {
+            l.eq_ignore_ascii_case("tr_TR.utf8")
+                || l.eq_ignore_ascii_case("tr_TR.UTF-8")
+        })
+    }) {
         let alt = dir.path().join("alt.txt");
         for pat in ["i", "I"] {
             assert_same(
-                &run_prog_lc(&lay.grep, None, &lay.path, "tr_TR.UTF-8", false, &["-i", pat, alt.to_str().unwrap()]),
-                &run_prog_lc(&lay.sys, None, &lay.path, "tr_TR.UTF-8", false, &["-i", pat, alt.to_str().unwrap()]),
+                &run_prog_lc(
+                    &lay.grep,
+                    None,
+                    &lay.path,
+                    "tr_TR.UTF-8",
+                    false,
+                    &["-i", pat, alt.to_str().unwrap()],
+                ),
+                &run_prog_lc(
+                    &lay.sys,
+                    None,
+                    &lay.path,
+                    "tr_TR.UTF-8",
+                    false,
+                    &["-i", pat, alt.to_str().unwrap()],
+                ),
                 false,
                 pat,
             );
@@ -287,12 +449,20 @@ fn shim_fallbacks_pcre2_notbol_and_loop_guards() {
         (&["-P", "-a", "-z", r"^foo"][..], &b"\x80\nfoo\0"[..]),
         (&["-P", "-a", "-z", r"(?m)^foo"][..], &b"\x80\nfoo\0"[..]),
     ] {
-        assert_same(&run_piped(&lay.grep, &lay.path, args, stdin), &run_piped(&lay.sys, &lay.path, args, stdin), false, &format!("{args:?}"));
+        assert_same(
+            &run_piped(&lay.grep, &lay.path, args, stdin),
+            &run_piped(&lay.sys, &lay.path, args, stdin),
+            false,
+            &format!("{args:?}"),
+        );
     }
 
     // `grep -R` warns on upward symlink loops without leaving the start directory.
     let top = dir.path().join("top");
-    write_tree(&top, &[("top_hit.txt", "needle\n"), ("sub/deeper/in_tree.txt", "needle\n")]);
+    write_tree(
+        &top,
+        &[("top_hit.txt", "needle\n"), ("sub/deeper/in_tree.txt", "needle\n")],
+    );
     symlink("../..", top.join("sub/deeper/up")).unwrap();
     let mut r_child = Command::new(&lay.grep)
         .current_dir(top.join("sub"))
@@ -307,8 +477,14 @@ fn shim_fallbacks_pcre2_notbol_and_loop_guards() {
     let r_st = wait_with_deadline(&mut r_child, Duration::from_secs(5));
     let r_out = r_child.wait_with_output().unwrap();
     assert_eq!(r_st.and_then(|s| s.code()), Some(0));
-    assert_eq!(String::from_utf8_lossy(&r_out.stdout), "./deeper/in_tree.txt:needle\n");
-    assert!(String::from_utf8_lossy(&r_out.stderr).contains("./deeper/up: warning: recursive directory loop"));
+    assert_eq!(
+        String::from_utf8_lossy(&r_out.stdout),
+        "./deeper/in_tree.txt:needle\n"
+    );
+    assert!(
+        String::from_utf8_lossy(&r_out.stderr)
+            .contains("./deeper/up: warning: recursive directory loop")
+    );
 }
 
 /// Merged stdout/stderr operand order, invalid-UTF-8 binary warnings, and `/dev/full` write errors match GNU grep.
@@ -336,7 +512,11 @@ fn shim_merged_streams_binary_utf8_and_dev_full_write_errors() {
             .unwrap();
         let mut merged = Vec::new();
         reader.read_to_end(&mut merged).unwrap();
-        (child.wait().unwrap().code(), String::from_utf8_lossy(&merged).replace(&prog.display().to_string(), "GREP"))
+        (
+            child.wait().unwrap().code(),
+            String::from_utf8_lossy(&merged)
+                .replace(&prog.display().to_string(), "GREP"),
+        )
     };
 
     for operands in [
@@ -344,15 +524,30 @@ fn shim_merged_streams_binary_utf8_and_dev_full_write_errors() {
         &["-H", "-E", ".", "missingQ.txt", "f1.txt"],
         &["-H", "-E", ".", "f1.txt", "missingQ.txt", "f2.txt"],
     ] {
-        assert_eq!(run_merged(&lay.grep, operands), run_merged(&lay.sys, operands), "{operands:?}");
+        assert_eq!(
+            run_merged(&lay.grep, operands),
+            run_merged(&lay.sys, operands),
+            "{operands:?}"
+        );
     }
 
     if unsafe { libc::geteuid() } != 0 {
         let dtree = dir.path().join("dtree");
         write_tree(&dtree, &[("a_ok.txt", "ab\n"), ("z_bad.txt", "ab\n")]);
-        fs::set_permissions(dtree.join("z_bad.txt"), fs::Permissions::from_mode(0o000)).unwrap();
-        let (gnu, shim) = (run_merged(&lay.sys, &["-r", "ab", "dtree"]), run_merged(&lay.grep, &["-r", "ab", "dtree"]));
-        fs::set_permissions(dtree.join("z_bad.txt"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(
+            dtree.join("z_bad.txt"),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        let (gnu, shim) = (
+            run_merged(&lay.sys, &["-r", "ab", "dtree"]),
+            run_merged(&lay.grep, &["-r", "ab", "dtree"]),
+        );
+        fs::set_permissions(
+            dtree.join("z_bad.txt"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
         assert_eq!((shim.0, sort_lines(&shim.1)), (gnu.0, sort_lines(&gnu.1)));
     }
 
@@ -362,16 +557,23 @@ fn shim_merged_streams_binary_utf8_and_dev_full_write_errors() {
     payload.extend_from_slice(b"HIT_BAD_UTF8 \x80\xff tail\n");
     let big_bad = utf8_root.join("big_bad.log");
     fs::write(&big_bad, &payload).unwrap();
-    fs::write(utf8_root.join("z_good.log"), b"ctx0\nHIT_BAD_UTF8 clean\nctx1\n").unwrap();
-    fs::write(utf8_root.join("nul_rec.bin"), b"HIT_NUL_REC \x80\xff\0").unwrap();
+    fs::write(
+        utf8_root.join("z_good.log"),
+        b"ctx0\nHIT_BAD_UTF8 clean\nctx1\n",
+    )
+    .unwrap();
+    fs::write(utf8_root.join("nul_rec.bin"), b"HIT_NUL_REC \x80\xff\0")
+        .unwrap();
 
     for args in [
         &["HIT_BAD_UTF8", big_bad.to_str().unwrap()][..],
         &["-rI", "HIT_BAD_UTF8", utf8_root.to_str().unwrap()],
         &["-rzI", "HIT_NUL_REC", utf8_root.to_str().unwrap()],
     ] {
-        let got = run_prog_lc(&lay.grep, None, &lay.path, "C.UTF-8", true, args);
-        let exp = run_prog_lc(&lay.sys, None, &lay.path, "C.UTF-8", false, args);
+        let got =
+            run_prog_lc(&lay.grep, None, &lay.path, "C.UTF-8", true, args);
+        let exp =
+            run_prog_lc(&lay.sys, None, &lay.path, "C.UTF-8", false, args);
         assert_same(&got, &exp, false, &format!("{args:?}"));
         assert_eq!(got.stderr.is_empty(), exp.stderr.is_empty());
     }
@@ -379,10 +581,16 @@ fn shim_merged_streams_binary_utf8_and_dev_full_write_errors() {
     // A file holding a NUL prints no text at all, so no context separator precedes its notice
     // even when a matching line is also invalid UTF-8.
     fs::write(dir.path().join("sep_ok.txt"), "hit\nz\n").unwrap();
-    for body in [&b"q\nhit\xff\0x\n"[..], b"q\nhit\xffx\nq\n\0\n", b"q\nhit\xffx\n"] {
+    for body in
+        [&b"q\nhit\xff\0x\n"[..], b"q\nhit\xffx\nq\n\0\n", b"q\nhit\xffx\n"]
+    {
         fs::write(dir.path().join("sep_bin.txt"), body).unwrap();
         let args = ["-C1", "-e", "hit", "sep_ok.txt", "sep_bin.txt"];
-        assert_eq!(run_merged(&lay.grep, &args), run_merged(&lay.sys, &args), "{body:?}");
+        assert_eq!(
+            run_merged(&lay.grep, &args),
+            run_merged(&lay.sys, &args),
+            "{body:?}"
+        );
     }
 
     if Path::new("/dev/full").exists() {
@@ -393,7 +601,8 @@ fn shim_merged_streams_binary_utf8_and_dev_full_write_errors() {
         let probe_s = probe.to_str().unwrap();
 
         let run_devfull = |prog: &Path, args: &[&str]| {
-            let devfull = fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+            let devfull =
+                fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
             Command::new(prog)
                 .env("PATH", &lay.path)
                 .env("LC_ALL", "C")
@@ -406,14 +615,46 @@ fn shim_merged_streams_binary_utf8_and_dev_full_write_errors() {
                 .output()
                 .unwrap()
         };
-        assert_eq!(run_devfull(&lay.grep, &["-rn", "HIT_DEV_FULL_SMALL", probe_s]).status.code(), Some(2));
-        assert_eq!(run_devfull(&lay.grep, &["-rn", "-q", "HIT_DEV_FULL_SMALL", probe_s]).status.code(), Some(0));
+        assert_eq!(
+            run_devfull(&lay.grep, &["-rn", "HIT_DEV_FULL_SMALL", probe_s])
+                .status
+                .code(),
+            Some(2)
+        );
+        assert_eq!(
+            run_devfull(
+                &lay.grep,
+                &["-rn", "-q", "HIT_DEV_FULL_SMALL", probe_s]
+            )
+            .status
+            .code(),
+            Some(0)
+        );
 
         let zrg = zrg_bin(&dir);
-        assert!(Command::new(&zrg).env("ZRG_CACHE_DIR", &cache_tmp).args(["--zrg-warm", probe_s]).output().unwrap().status.success());
-        for args in [&["HIT_DEV_FULL_SMALL", probe_s][..], &["--no-index", "--files", "-j1", probe_s], &["--version"]] {
-            assert_eq!(run_devfull(&zrg, args).status.code(), Some(2), "{args:?}");
+        assert!(
+            Command::new(&zrg)
+                .env("ZRG_CACHE_DIR", &cache_tmp)
+                .args(["--zrg-warm", probe_s])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        for args in [
+            &["HIT_DEV_FULL_SMALL", probe_s][..],
+            &["--no-index", "--files", "-j1", probe_s],
+            &["--version"],
+        ] {
+            assert_eq!(
+                run_devfull(&zrg, args).status.code(),
+                Some(2),
+                "{args:?}"
+            );
         }
-        let _ = Command::new(&zrg).env("ZRG_CACHE_DIR", &cache_tmp).args(["--zrg-watch-internal", "--stop-all"]).output();
+        let _ = Command::new(&zrg)
+            .env("ZRG_CACHE_DIR", &cache_tmp)
+            .args(["--zrg-watch-internal", "--stop-all"])
+            .output();
     }
 }

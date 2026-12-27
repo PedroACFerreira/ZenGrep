@@ -507,8 +507,9 @@ pub mod sinks {
 
     #[inline]
     fn require_line_number(mat: &SinkMatch<'_>) -> Result<u64, io::Error> {
-        mat.line_number()
-            .ok_or_else(|| io::Error::error_message("line numbers not enabled"))
+        mat.line_number().ok_or_else(|| {
+            io::Error::error_message("line numbers not enabled")
+        })
     }
 
     /// A sink that provides line numbers and matches as strings while ignoring

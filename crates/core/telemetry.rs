@@ -5,17 +5,22 @@ Schema (`\t`-separated, 8 columns, zero patterns, zero file contents, zero secre
 */
 
 use std::{
-    borrow::Cow, collections::BTreeMap, fmt::Write as _, fs::{self, File},
-    io::{BufRead, BufReader, IsTerminal, Write},
-    path::{Path, PathBuf}, sync::atomic::{AtomicBool, AtomicU8, Ordering},
+    borrow::Cow,
+    collections::BTreeMap,
+    fmt::Write as _,
+    fs::{self, File},
+    io::{BufRead, BufReader, IsTerminal, Read, Write},
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU8, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
 pub(crate) use crate::proc_shared::lock_down_owned_dir;
 pub(crate) use crate::proc_shared::{
-    env_bool_flag, env_non_empty_path, is_telemetry_configured, is_trusted_owner_dir,
-    parse_bool_flag, telemetry_dir, user_home_dir, xdg_or_home_dir,
+    env_bool_flag, env_non_empty_path, is_telemetry_configured,
+    is_trusted_owner_dir, parse_bool_flag, telemetry_dir, user_home_dir,
+    xdg_or_home_dir,
 };
 
 #[repr(u8)]
@@ -23,15 +28,28 @@ pub(crate) use crate::proc_shared::{
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EnginePath {
-    PATH_UNSET = 0, PATH_INDEXED_FUSED = 1, PATH_INDEXED_SELECTIVE = 2, PATH_PARALLEL_FILE = 3,
-    PATH_WALK_PARALLEL = 4, PATH_FILES_LISTING = 5, PATH_SINGLE_OR_SEQ = 6,
-    PATH_INDEX_BUILD_BG = 7, PATH_FILES_INDEXED = 8,
+    PATH_UNSET = 0,
+    PATH_INDEXED_FUSED = 1,
+    PATH_INDEXED_SELECTIVE = 2,
+    PATH_PARALLEL_FILE = 3,
+    PATH_WALK_PARALLEL = 4,
+    PATH_FILES_LISTING = 5,
+    PATH_SINGLE_OR_SEQ = 6,
+    PATH_INDEX_BUILD_BG = 7,
+    PATH_FILES_INDEXED = 8,
 }
 pub(crate) use EnginePath::*;
 
 const ENGINE_LABELS: [&str; 9] = [
-    "meta_or_help", "indexed_fused", "indexed_selective", "parallel_file",
-    "walk_parallel", "files_listing", "single_or_seq", "index_build_bg", "files_indexed",
+    "meta_or_help",
+    "indexed_fused",
+    "indexed_selective",
+    "parallel_file",
+    "walk_parallel",
+    "files_listing",
+    "single_or_seq",
+    "index_build_bg",
+    "files_indexed",
 ];
 
 #[repr(u8)]
@@ -39,17 +57,38 @@ const ENGINE_LABELS: [&str; 9] = [
 #[cfg_attr(not(unix), allow(dead_code))]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MissReason {
-    MISS_NONE = 0, MISS_DISABLED = 1, MISS_MULTI_OR_FILE = 2, MISS_FOLLOW = 3,
-    MISS_IGNORE_FILE = 4, MISS_NO_IGNORE = 5, MISS_MAX_DEPTH = 6, MISS_INVERT_OR_MODE = 7,
-    MISS_BINARY_OR_ZIP = 8, MISS_UNSELECTIVE_PLAN = 9, MISS_COLD_NO_ZIDX = 10,
-    MISS_GLOB_SKIP_DIR = 11, MISS_STALE_ZIDX = 12, MISS_HIDDEN_DOTGIT = 13,
+    MISS_NONE = 0,
+    MISS_DISABLED = 1,
+    MISS_MULTI_OR_FILE = 2,
+    MISS_FOLLOW = 3,
+    MISS_IGNORE_FILE = 4,
+    MISS_NO_IGNORE = 5,
+    MISS_MAX_DEPTH = 6,
+    MISS_INVERT_OR_MODE = 7,
+    MISS_BINARY_OR_ZIP = 8,
+    MISS_UNSELECTIVE_PLAN = 9,
+    MISS_COLD_NO_ZIDX = 10,
+    MISS_GLOB_SKIP_DIR = 11,
+    MISS_STALE_ZIDX = 12,
+    MISS_HIDDEN_DOTGIT = 13,
 }
 pub(crate) use MissReason::*;
 
 const MISS_LABELS: [&str; 14] = [
-    "", "disabled", "multi_path", "follow", "ignore_file", "no_ignore", "max_depth",
-    "invert_or_mode", "binary_or_zip", "unselective_plan", "cold_no_zidx",
-    "glob_skip_dir", "stale_zidx", "hidden_dotgit",
+    "",
+    "disabled",
+    "multi_path",
+    "follow",
+    "ignore_file",
+    "no_ignore",
+    "max_depth",
+    "invert_or_mode",
+    "binary_or_zip",
+    "unselective_plan",
+    "cold_no_zidx",
+    "glob_skip_dir",
+    "stale_zidx",
+    "hidden_dotgit",
 ];
 
 static ENGINE_PATH: AtomicU8 = AtomicU8::new(PATH_UNSET as u8);
@@ -57,7 +96,9 @@ static MISS_REASON: AtomicU8 = AtomicU8::new(MISS_NONE as u8);
 static SKIP_TELEMETRY: AtomicBool = AtomicBool::new(false);
 
 #[inline]
-pub(crate) fn mark_skip() { SKIP_TELEMETRY.store(true, Ordering::Relaxed); }
+pub(crate) fn mark_skip() {
+    SKIP_TELEMETRY.store(true, Ordering::Relaxed);
+}
 
 #[inline]
 pub(crate) fn record_index_miss(reason: MissReason) {
@@ -69,27 +110,47 @@ pub(crate) fn record_index_miss(reason: MissReason) {
 #[inline]
 pub(crate) fn record_engine_path(path: EnginePath) {
     if ENGINE_PATH.load(Ordering::Relaxed) == PATH_UNSET as u8
-        || matches!(path, PATH_INDEXED_FUSED | PATH_INDEXED_SELECTIVE | PATH_PARALLEL_FILE | PATH_FILES_INDEXED)
+        || matches!(
+            path,
+            PATH_INDEXED_FUSED
+                | PATH_INDEXED_SELECTIVE
+                | PATH_PARALLEL_FILE
+                | PATH_FILES_INDEXED
+        )
     {
         ENGINE_PATH.store(path as u8, Ordering::Relaxed);
     }
 }
 
-pub(crate) fn write_atomic_private(tmp_p: &Path, dest_p: &Path, contents: &[u8]) -> anyhow::Result<()> {
+pub(crate) fn write_atomic_private(
+    tmp_p: &Path,
+    dest_p: &Path,
+    contents: &[u8],
+) -> anyhow::Result<()> {
     if fs::symlink_metadata(dest_p).is_ok_and(|m| m.file_type().is_symlink()) {
-        anyhow::bail!("refusing to overwrite symlink '{}'; replace it with a regular file first", dest_p.display());
+        anyhow::bail!(
+            "refusing to overwrite symlink '{}'; replace it with a regular file first",
+            dest_p.display()
+        );
     }
     let _ = fs::remove_file(tmp_p);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut f = fs::OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(tmp_p)?;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(tmp_p)?;
         f.write_all(contents)?;
         f.sync_all()?;
     }
     #[cfg(not(unix))]
     fs::write(tmp_p, contents)?;
-    fs::rename(tmp_p, dest_p).inspect_err(|_| { let _ = fs::remove_file(tmp_p); })?;
+    fs::rename(tmp_p, dest_p).inspect_err(|_| {
+        let _ = fs::remove_file(tmp_p);
+    })?;
     Ok(())
 }
 
@@ -103,12 +164,15 @@ pub(crate) fn compute_bytes_checksum(seed: u64, bytes: &[u8]) -> u64 {
         h = (h.rotate_left(13) ^ w).wrapping_mul(0x517c_c1b7_2722_0a95);
     }
     for &b in chunks.remainder() {
-        h = (h.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        h = (h.rotate_left(5) ^ (b as u64))
+            .wrapping_mul(0x517c_c1b7_2722_0a95);
     }
     h ^ (h >> 32)
 }
 
-pub(crate) fn telemetry_file_path() -> PathBuf { telemetry_dir().join("events.tsv") }
+pub(crate) fn telemetry_file_path() -> PathBuf {
+    telemetry_dir().join("events.tsv")
+}
 
 fn is_enabled() -> bool {
     !SKIP_TELEMETRY.load(Ordering::Relaxed)
@@ -119,8 +183,18 @@ fn is_enabled() -> bool {
 }
 
 fn sanitize_token(raw: &str, max_len: usize) -> String {
-    let out: String = raw.chars().take(max_len)
-        .map(|ch| if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':') { ch } else { '_' })
+    let out: String = raw
+        .chars()
+        .take(max_len)
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric()
+                || matches!(ch, '_' | '-' | '.' | ':')
+            {
+                ch
+            } else {
+                '_'
+            }
+        })
         .collect();
     if out.is_empty() { "unknown".to_owned() } else { out }
 }
@@ -128,22 +202,41 @@ fn sanitize_token(raw: &str, max_len: usize) -> String {
 fn detect_invoked_as() -> String {
     env_non_empty_path("ZRG_INVOKED_AS")
         .map(|ov| sanitize_token(&ov.to_string_lossy(), 24))
-        .or_else(|| std::env::args_os().next().and_then(|a| Path::new(&a).file_name().map(|n| sanitize_token(&n.to_string_lossy(), 24))))
+        .or_else(|| {
+            std::env::args_os().next().and_then(|a| {
+                Path::new(&a)
+                    .file_name()
+                    .map(|n| sanitize_token(&n.to_string_lossy(), 24))
+            })
+        })
         .unwrap_or_else(|| "zrg".to_owned())
 }
 
 fn is_hashed_ws_tag(raw: &str) -> bool {
-    raw.split_once(":ws-").map(|(_, r)| r).or_else(|| raw.strip_prefix("ws-"))
-        .is_some_and(|r| r.len() == 8 && r.bytes().all(|b| b.is_ascii_hexdigit()))
+    raw.split_once(":ws-")
+        .map(|(_, r)| r)
+        .or_else(|| raw.strip_prefix("ws-"))
+        .is_some_and(|r| {
+            r.len() == 8 && r.bytes().all(|b| b.is_ascii_hexdigit())
+        })
 }
 
 fn redact_legacy_workspace_tag(raw: &str) -> String {
-    if is_hashed_ws_tag(raw) { raw.to_owned() } else { format!("ws-{:08x}", crate::proc_shared::fnv1a_32(raw.as_bytes())) }
+    if is_hashed_ws_tag(raw) {
+        raw.to_owned()
+    } else {
+        format!("ws-{:08x}", crate::proc_shared::fnv1a_32(raw.as_bytes()))
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn linux_own_vmhwm_kb() -> Option<u64> {
-    let fd = unsafe { libc::open(b"/proc/self/status\0".as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(
+            b"/proc/self/status\0".as_ptr().cast(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
     if fd < 0 {
         return None;
     }
@@ -152,10 +245,18 @@ fn linux_own_vmhwm_kb() -> Option<u64> {
     unsafe { libc::close(fd) };
     (n > 0)
         .then(|| {
-            buf[..(n as usize)].split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"VmHWM:")).map(|rest| {
-                rest.iter().skip_while(|b| !b.is_ascii_digit()).take_while(|b| b.is_ascii_digit())
-                    .fold(0u64, |acc, &b| acc.saturating_mul(10).saturating_add((b - b'0') as u64))
-            })
+            buf[..(n as usize)]
+                .split(|&b| b == b'\n')
+                .find_map(|l| l.strip_prefix(b"VmHWM:"))
+                .map(|rest| {
+                    rest.iter()
+                        .skip_while(|b| !b.is_ascii_digit())
+                        .take_while(|b| b.is_ascii_digit())
+                        .fold(0u64, |acc, &b| {
+                            acc.saturating_mul(10)
+                                .saturating_add((b - b'0') as u64)
+                        })
+                })
         })
         .flatten()
         .filter(|&d| d > 0)
@@ -168,18 +269,27 @@ fn self_rusage_us_and_rss_kb() -> (u64, u64) {
         return (0, 0);
     }
     let ru = unsafe { ru.assume_init() };
-    let tv_us = |tv: libc::timeval| (tv.tv_sec.max(0) as u64) * 1_000_000 + (tv.tv_usec.max(0) as u64);
+    let tv_us = |tv: libc::timeval| {
+        (tv.tv_sec.max(0) as u64) * 1_000_000 + (tv.tv_usec.max(0) as u64)
+    };
     #[cfg(target_os = "linux")]
-    let rss_kb = linux_own_vmhwm_kb().unwrap_or_else(|| ru.ru_maxrss.max(0) as u64);
+    let rss_kb =
+        linux_own_vmhwm_kb().unwrap_or_else(|| ru.ru_maxrss.max(0) as u64);
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     let rss_kb = (ru.ru_maxrss.max(0) as u64) / 1024;
-    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "ios")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios"
+    )))]
     let rss_kb = ru.ru_maxrss.max(0) as u64;
     (tv_us(ru.ru_utime).saturating_add(tv_us(ru.ru_stime)), rss_kb)
 }
 
 #[cfg(not(unix))]
-fn self_rusage_us_and_rss_kb() -> (u64, u64) { (0, 0) }
+fn self_rusage_us_and_rss_kb() -> (u64, u64) {
+    (0, 0)
+}
 
 #[inline]
 pub(crate) fn emit_telemetry_on_exit(started: Instant, exit_code: u8) {
@@ -193,12 +303,18 @@ pub(crate) fn emit_telemetry_on_exit(started: Instant, exit_code: u8) {
 fn emit_telemetry_slow(started: Instant, exit_code: u8) {
     let wall_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
     let (cpu_us, rss_kb) = self_rusage_us_and_rss_kb();
-    let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u128, |d| d.as_millis());
+    let epoch_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_millis());
     let code = ENGINE_PATH.load(Ordering::Relaxed);
-    let base_eng = ENGINE_LABELS.get(code as usize).copied().unwrap_or("meta_or_help");
+    let base_eng =
+        ENGINE_LABELS.get(code as usize).copied().unwrap_or("meta_or_help");
     let miss = MISS_REASON.load(Ordering::Relaxed);
-    let eng_cow: Cow<'static, str> = if code == PATH_WALK_PARALLEL as u8 || code == PATH_FILES_LISTING as u8 {
-        match MISS_LABELS.get(miss as usize).copied().filter(|s| !s.is_empty()) {
+    let eng_cow: Cow<'static, str> = if code == PATH_WALK_PARALLEL as u8
+        || code == PATH_FILES_LISTING as u8
+    {
+        match MISS_LABELS.get(miss as usize).copied().filter(|s| !s.is_empty())
+        {
             Some(m) => Cow::Owned(format!("{base_eng}:{m}")),
             None => Cow::Borrowed(base_eng),
         }
@@ -207,13 +323,23 @@ fn emit_telemetry_slow(started: Instant, exit_code: u8) {
     };
     let line = format!(
         "{epoch_ms}\t{}\t{eng_cow}\t{wall_us}\t{cpu_us}\t{rss_kb}\t{exit_code}\t{}\n",
-        detect_invoked_as(), crate::proc_shared::detect_project_tag()
+        detect_invoked_as(),
+        crate::proc_shared::detect_project_tag()
     );
-    crate::proc_shared::append_private_tsv(&telemetry_file_path(), line.as_bytes(), 32 << 20);
+    crate::proc_shared::append_private_tsv(
+        &telemetry_file_path(),
+        line.as_bytes(),
+        32 << 20,
+    );
 }
 
 struct EventRow {
-    epoch_ms: u64, invoked_as: String, engine: String, wall_us: u64, rss_kb: u64, project: String,
+    epoch_ms: u64,
+    invoked_as: String,
+    engine: String,
+    wall_us: u64,
+    rss_kb: u64,
+    project: String,
 }
 
 #[derive(Default)]
@@ -228,7 +354,8 @@ struct LatencyRssSummary {
 
 impl LatencyRssSummary {
     fn compute<'a>(rows: impl Iterator<Item = &'a EventRow>) -> Self {
-        let (mut walls, mut rss, mut total_wall_us) = (Vec::new(), Vec::new(), 0u64);
+        let (mut walls, mut rss, mut total_wall_us) =
+            (Vec::new(), Vec::new(), 0u64);
         for r in rows {
             walls.push(r.wall_us);
             total_wall_us = total_wall_us.saturating_add(r.wall_us);
@@ -243,24 +370,29 @@ impl LatencyRssSummary {
         rss.sort_unstable();
         let pct_ms = |p: f64| {
             let last = (walls.len() - 1) as f64;
-            (walls[(last * p).round().clamp(0.0, last) as usize] as f64) / 1000.0
+            (walls[(last * p).round().clamp(0.0, last) as usize] as f64)
+                / 1000.0
         };
         Self {
             total_wall_us,
             p50_ms: pct_ms(0.50),
             p90_ms: pct_ms(0.90),
             mean_ms: (total_wall_us as f64) / 1000.0 / (walls.len() as f64),
-            med_rss_mib: rss.get(rss.len() / 2).map_or(0.0, |&v| v as f64 / 1024.0),
+            med_rss_mib: rss
+                .get(rss.len() / 2)
+                .map_or(0.0, |&v| v as f64 / 1024.0),
             max_rss_mib: rss.last().map_or(0.0, |&v| v as f64 / 1024.0),
         }
     }
 }
 
 fn read_tsv_lines(f: File, mut on_line: impl FnMut(&[u8], &[&str])) {
-    let (mut rdr, mut raw) = (BufReader::with_capacity(64 * 1024, f), Vec::with_capacity(256));
+    let (mut rdr, mut raw) =
+        (BufReader::with_capacity(64 * 1024, f), Vec::with_capacity(256));
     while rdr.read_until(b'\n', &mut raw).is_ok_and(|n| n > 0) {
         let text = String::from_utf8_lossy(&raw);
-        let cols: Vec<&str> = text.trim_end_matches(['\r', '\n']).split('\t').collect();
+        let cols: Vec<&str> =
+            text.trim_end_matches(['\r', '\n']).split('\t').collect();
         on_line(&raw, &cols);
         raw.clear();
     }
@@ -271,13 +403,20 @@ fn load_event_rows() -> (PathBuf, Vec<EventRow>) {
     let rotated = path.with_extension("tsv.1");
     let mut all_rows = Vec::new();
     for seg in [&rotated, &path] {
-        let Some(f) = crate::proc_shared::open_owned_regular(seg, Some(64 << 20)) else { continue };
+        let Some(f) =
+            crate::proc_shared::open_owned_regular(seg, Some(64 << 20))
+        else {
+            continue;
+        };
         read_tsv_lines(f, |_, cols| {
             if cols.len() >= 8 {
                 if let Ok(epoch_ms) = cols[0].parse::<u64>() {
                     all_rows.push(EventRow {
-                        epoch_ms, invoked_as: cols[1].to_owned(), engine: cols[2].to_owned(),
-                        wall_us: cols[3].parse().unwrap_or(0), rss_kb: cols[5].parse().unwrap_or(0),
+                        epoch_ms,
+                        invoked_as: cols[1].to_owned(),
+                        engine: cols[2].to_owned(),
+                        wall_us: cols[3].parse().unwrap_or(0),
+                        rss_kb: cols[5].parse().unwrap_or(0),
                         project: cols[7].to_owned(),
                     });
                 }
@@ -287,13 +426,45 @@ fn load_event_rows() -> (PathBuf, Vec<EventRow>) {
     (path, all_rows)
 }
 
+fn count_telemetry_events() -> (PathBuf, usize) {
+    let path = telemetry_file_path();
+    let rotated = path.with_extension("tsv.1");
+    let mut total = 0usize;
+    let mut buf = [0u8; 64 * 1024];
+    for seg in [&rotated, &path] {
+        let Some(mut f) =
+            crate::proc_shared::open_owned_regular(seg, Some(64 << 20))
+        else {
+            continue;
+        };
+        let (mut saw_any, mut last_byte) = (false, b'\n');
+        while let Ok(n @ 1..) = f.read(&mut buf) {
+            saw_any = true;
+            let chunk = &buf[..n];
+            total += memchr::memchr_iter(b'\n', chunk).count();
+            last_byte = chunk[n - 1];
+        }
+        if saw_any && last_byte != b'\n' {
+            total += 1;
+        }
+    }
+    (path, total)
+}
+
 /// One-line telemetry summary for `--zrg-status`; `zrg --gain` renders the full scorecard.
 #[cold]
 #[inline(never)]
 pub(crate) fn render_telemetry_report() -> String {
-    let (path, rows) = load_event_rows();
-    let state = if is_telemetry_configured() { "enabled" } else { "disabled (opt in via `zrg --telemetry on`)" };
-    format!("Telemetry: {state}; {} event(s) in {} (run `zrg --gain` for the scorecard)\n", rows.len(), path.display())
+    let (path, count) = count_telemetry_events();
+    let state = if is_telemetry_configured() {
+        "enabled"
+    } else {
+        "disabled (opt in via `zrg --telemetry on`)"
+    };
+    format!(
+        "Telemetry: {state}; {count} event(s) in {} (run `zrg --gain` for the scorecard)\n",
+        path.display()
+    )
 }
 
 #[cold]
@@ -303,15 +474,28 @@ fn scrub_legacy_plaintext_projects_in_place() -> usize {
     let prev_p = main_p.with_extension("tsv.1");
     let mut scrubbed_rows = 0usize;
     for target in [&prev_p, &main_p] {
-        if fs::symlink_metadata(target).is_ok_and(|m| m.file_type().is_symlink()) {
-            eprintln!("zrg: refusing to scrub symlinked telemetry file: {}", target.display());
+        if fs::symlink_metadata(target)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            eprintln!(
+                "zrg: refusing to scrub symlinked telemetry file: {}",
+                target.display()
+            );
             continue;
         }
-        let Some(f) = crate::proc_shared::open_owned_regular(target, None) else { continue };
+        let Some(f) = crate::proc_shared::open_owned_regular(target, None)
+        else {
+            continue;
+        };
         let (mut out_buf, mut changed) = (Vec::new(), false);
         read_tsv_lines(f, |raw, cols| {
             if cols.len() >= 8 && !is_hashed_ws_tag(cols[7]) {
-                let _ = writeln!(&mut out_buf, "{}\t{}", cols[..7].join("\t"), redact_legacy_workspace_tag(cols[7]));
+                let _ = writeln!(
+                    &mut out_buf,
+                    "{}\t{}",
+                    cols[..7].join("\t"),
+                    redact_legacy_workspace_tag(cols[7])
+                );
                 scrubbed_rows += 1;
                 changed = true;
             } else {
@@ -319,7 +503,12 @@ fn scrub_legacy_plaintext_projects_in_place() -> usize {
             }
         });
         if changed {
-            let _ = write_atomic_private(&target.with_extension(format!("scrub.{}", std::process::id())), target, &out_buf);
+            let _ = write_atomic_private(
+                &target
+                    .with_extension(format!("scrub.{}", std::process::id())),
+                target,
+                &out_buf,
+            );
         }
     }
     scrubbed_rows
@@ -343,20 +532,38 @@ pub(crate) fn set_telemetry_mode(mode_raw: &str) -> anyhow::Result<String> {
         .ok_or_else(|| anyhow::anyhow!("HOME and XDG_CONFIG_HOME are unset"))?
         .join("zrg");
     let pref_file = zrg_cfg_dir.join("telemetry");
-    let (disp_pref, disp_tsv) = (crate::doctor::redact_home_path(&pref_file), crate::doctor::redact_home_path(&telemetry_file_path()));
+    let (disp_pref, disp_tsv) = (
+        crate::doctor::redact_home_path(&pref_file),
+        crate::doctor::redact_home_path(&telemetry_file_path()),
+    );
     let env_ov = env_bool_flag("ZRG_TELEMETRY").map(|on| {
-        if on { "ZRG_TELEMETRY=1 (forces telemetry ON in this shell)" } else { "ZRG_TELEMETRY=0 (forces telemetry OFF in this shell)" }
+        if on {
+            "ZRG_TELEMETRY=1 (forces telemetry ON in this shell)"
+        } else {
+            "ZRG_TELEMETRY=0 (forces telemetry OFF in this shell)"
+        }
     });
 
-    let toggle = parse_bool_flag(&mode).or_else(|| match mode.as_str() { "enable" => Some(true), "disable" => Some(false), _ => None });
+    let toggle = parse_bool_flag(&mode).or_else(|| match mode.as_str() {
+        "enable" => Some(true),
+        "disable" => Some(false),
+        _ => None,
+    });
     if let Some(turn_on) = toggle {
         fs::create_dir_all(&zrg_cfg_dir)?;
         #[cfg(unix)]
         if turn_on {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&zrg_cfg_dir, fs::Permissions::from_mode(0o700));
+            let _ = fs::set_permissions(
+                &zrg_cfg_dir,
+                fs::Permissions::from_mode(0o700),
+            );
         }
-        write_atomic_private(&zrg_cfg_dir.join(format!("telemetry.tmp.{}", std::process::id())), &pref_file, if turn_on { b"1\n" } else { b"0\n" })?;
+        write_atomic_private(
+            &zrg_cfg_dir.join(format!("telemetry.tmp.{}", std::process::id())),
+            &pref_file,
+            if turn_on { b"1\n" } else { b"0\n" },
+        )?;
         let mut msg = if turn_on {
             format!(
                 "Local ZenGrep timing enabled ({disp_pref} -> 1).\n\
@@ -367,39 +574,75 @@ pub(crate) fn set_telemetry_mode(mode_raw: &str) -> anyhow::Result<String> {
             format!("Local ZenGrep timing disabled ({disp_pref} -> 0).")
         };
         if let Some(ov) = env_ov {
-            let _ = write!(&mut msg, "\n{}: {ov}", if turn_on { "Active env override" } else { "Warning: active env override still present" });
+            let _ = write!(
+                &mut msg,
+                "\n{}: {ov}",
+                if turn_on {
+                    "Active env override"
+                } else {
+                    "Warning: active env override still present"
+                }
+            );
         }
         return Ok(msg);
     }
 
     match mode.as_str() {
-        "scrub" => Ok(format!("Scrubbed {} legacy workspace tag(s) in {disp_tsv} to anonymous ws-<hex> IDs.", scrub_legacy_plaintext_projects_in_place())),
+        "scrub" => Ok(format!(
+            "Scrubbed {} legacy workspace tag(s) in {disp_tsv} to anonymous ws-<hex> IDs.",
+            scrub_legacy_plaintext_projects_in_place()
+        )),
         "status" => {
-            let cfg_state = match crate::proc_shared::read_telemetry_config_flag() {
-                Some(true) => "config=on", Some(false) => "config=off", None => "config=unset",
-            };
+            let cfg_state =
+                match crate::proc_shared::read_telemetry_config_flag() {
+                    Some(true) => "config=on",
+                    Some(false) => "config=off",
+                    None => "config=unset",
+                };
             let eff_lbl = match (is_telemetry_configured(), env_ov.is_some()) {
-                (true, true) => "enabled (by env override)", (true, false) => "enabled",
-                (false, true) => "disabled (by env override)", (false, false) => "disabled (default)",
+                (true, true) => "enabled (by env override)",
+                (true, false) => "enabled",
+                (false, true) => "disabled (by env override)",
+                (false, false) => "disabled (default)",
             };
-            let mut msg = format!("Telemetry status: {eff_lbl} ({cfg_state}, file: {disp_pref}, log: {disp_tsv})");
-            if let Some(ov) = env_ov { let _ = write!(&mut msg, "\nActive env override: {ov}"); }
+            let mut msg = format!(
+                "Telemetry status: {eff_lbl} ({cfg_state}, file: {disp_pref}, log: {disp_tsv})"
+            );
+            if let Some(ov) = env_ov {
+                let _ = write!(&mut msg, "\nActive env override: {ov}");
+            }
             Ok(msg)
         }
-        _ => anyhow::bail!("invalid --telemetry mode '{mode}' (expected: on, off, status, or scrub)"),
+        _ => anyhow::bail!(
+            "invalid --telemetry mode '{mode}' (expected: on, off, status, or scrub)"
+        ),
     }
 }
 
 fn estimate_baseline_wall_us(r: &EventRow) -> u64 {
-    let mult = match r.engine.as_str() { "indexed_fused" | "indexed_selective" => 6, "files_indexed" => 4, "parallel_file" => 12, _ => 1 };
+    let mult = match r.engine.as_str() {
+        "indexed_fused" | "indexed_selective" => 6,
+        "files_indexed" => 4,
+        "parallel_file" => 12,
+        _ => 1,
+    };
     r.wall_us.saturating_mul(mult)
 }
 
 fn format_duration_us(us: u64) -> String {
-    if us < 1_000 { format!("{us} us") }
-    else if us < 1_000_000 { format!("{:.1} ms", (us as f64) / 1_000.0) }
-    else if us < 60_000_000 { format!("{:.2} s", (us as f64) / 1_000_000.0) }
-    else { format!("{}m {:04.1}s", us / 60_000_000, ((us % 60_000_000) as f64) / 1_000_000.0) }
+    if us < 1_000 {
+        format!("{us} us")
+    } else if us < 1_000_000 {
+        format!("{:.1} ms", (us as f64) / 1_000.0)
+    } else if us < 60_000_000 {
+        format!("{:.2} s", (us as f64) / 1_000_000.0)
+    } else {
+        format!(
+            "{}m {:04.1}s",
+            us / 60_000_000,
+            ((us % 60_000_000) as f64) / 1_000_000.0
+        )
+    }
 }
 
 fn epoch_days_to_ymd(days_since_epoch: u64) -> String {
@@ -416,22 +659,46 @@ fn epoch_days_to_ymd(days_since_epoch: u64) -> String {
 }
 
 #[inline]
-fn round2(v: f64) -> f64 { (v * 100.0).round() / 100.0 }
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
 
 #[cold]
 #[inline(never)]
 pub(crate) fn render_gain_report(as_json: bool) -> String {
-    const AGENT_KEYS: [&str; 7] = ["claude", "cursor", "codex", "antigravity", "grok", "opencode", "terminal"];
+    const AGENT_KEYS: [&str; 7] = [
+        "claude",
+        "cursor",
+        "codex",
+        "antigravity",
+        "grok",
+        "opencode",
+        "terminal",
+    ];
     let tty = !as_json && std::io::stdout().is_terminal();
     let (path, raw_rows) = load_event_rows();
-    let (enabled, disp_path) = (is_telemetry_configured(), crate::doctor::redact_home_path(&path));
-    let rows: Vec<&EventRow> = raw_rows.iter()
-        .filter(|r| r.engine != "index_build_bg" && r.engine != "meta_or_help" && !r.engine.starts_with("passthrough_gnu_grep"))
+    let (enabled, disp_path) =
+        (is_telemetry_configured(), crate::doctor::redact_home_path(&path));
+    let rows: Vec<&EventRow> = raw_rows
+        .iter()
+        .filter(|r| {
+            r.engine != "index_build_bg"
+                && r.engine != "meta_or_help"
+                && !r.engine.starts_with("passthrough_gnu_grep")
+        })
         .collect();
 
     if rows.is_empty() && !as_json {
-        let status_lbl = if enabled { "enabled (0 accelerated searches recorded yet)" } else { "OFF by default (0 accelerated searches recorded)" };
-        let hdr = if tty { "\x1b[1;32mZenGrep (zrg) Gain Scorecard\x1b[0m" } else { "ZenGrep (zrg) Gain Scorecard" };
+        let status_lbl = if enabled {
+            "enabled (0 accelerated searches recorded yet)"
+        } else {
+            "OFF by default (0 accelerated searches recorded)"
+        };
+        let hdr = if tty {
+            "\x1b[1;32mZenGrep (zrg) Gain Scorecard\x1b[0m"
+        } else {
+            "ZenGrep (zrg) Gain Scorecard"
+        };
         return format!(
             "{hdr}\n============================\nStatus:   {status_lbl}\nLog TSV:  {disp_path}\n\
              Privacy:  local only; zero patterns, file paths, or repo names stored.\n\n\
@@ -439,16 +706,21 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
         );
     }
 
-    let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u64, |d| d.as_millis() as u64);
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_millis() as u64);
     let (cut_24h, cut_7d, today_day) = (
         now_ms.saturating_sub(86_400_000),
         now_ms.saturating_sub(7 * 86_400_000),
         now_ms / 86_400_000,
     );
     let s = LatencyRssSummary::compute(rows.iter().copied());
-    let (mut total_base_us, mut saved_24h_us, mut saved_7d_us) = (0u64, 0u64, 0u64);
-    let (mut cnt_24h, mut cnt_7d, mut c_zrg, mut c_rg, mut c_grep) = (0usize, 0, 0, 0, 0);
-    let (mut p_idx, mut p_simd_file, mut p_seq, mut p_walk) = (0usize, 0usize, 0usize, 0usize);
+    let (mut total_base_us, mut saved_24h_us, mut saved_7d_us) =
+        (0u64, 0u64, 0u64);
+    let (mut cnt_24h, mut cnt_7d, mut c_zrg, mut c_rg, mut c_grep) =
+        (0usize, 0, 0, 0, 0);
+    let (mut p_idx, mut p_simd_file, mut p_seq, mut p_walk) =
+        (0usize, 0usize, 0usize, 0usize);
     let mut agents = [0usize; 7];
     let mut extra_agents: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut by_day: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
@@ -457,25 +729,45 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
         let base_us = estimate_baseline_wall_us(r);
         let saved_us = base_us.saturating_sub(r.wall_us);
         total_base_us = total_base_us.saturating_add(base_us);
-        if r.epoch_ms >= cut_24h { cnt_24h += 1; saved_24h_us = saved_24h_us.saturating_add(saved_us); }
-        if r.epoch_ms >= cut_7d { cnt_7d += 1; saved_7d_us = saved_7d_us.saturating_add(saved_us); }
+        if r.epoch_ms >= cut_24h {
+            cnt_24h += 1;
+            saved_24h_us = saved_24h_us.saturating_add(saved_us);
+        }
+        if r.epoch_ms >= cut_7d {
+            cnt_7d += 1;
+            saved_7d_us = saved_7d_us.saturating_add(saved_us);
+        }
         if r.invoked_as.contains("grep") {
             c_grep += 1;
-        } else if r.invoked_as == "rg" || r.invoked_as == "rg.exe" || r.invoked_as.starts_with("rg-") {
+        } else if r.invoked_as == "rg"
+            || r.invoked_as == "rg.exe"
+            || r.invoked_as.starts_with("rg-")
+        {
             c_rg += 1;
         } else {
             c_zrg += 1;
         }
         let ag_prefix = r.project.split_once(":ws-").map_or("", |(a, _)| a);
-        if let Some(ag_idx) = AGENT_KEYS[..6].iter().position(|&k| k == ag_prefix) {
+        if let Some(ag_idx) =
+            AGENT_KEYS[..6].iter().position(|&k| k == ag_prefix)
+        {
             agents[ag_idx] += 1;
-        } else if let Some(&(known, _, _)) = crate::proc_shared::CALLER_AGENTS.iter().find(|&&(k, _, _)| k == ag_prefix) {
+        } else if let Some(&(known, _, _)) = crate::proc_shared::CALLER_AGENTS
+            .iter()
+            .find(|&&(k, _, _)| k == ag_prefix)
+        {
             *extra_agents.entry(known).or_insert(0) += 1;
         } else {
-            agents[match r.project.as_str() { ".claude" => 0, ".cursor" => 1, _ => 6 }] += 1;
+            agents[match r.project.as_str() {
+                ".claude" => 0,
+                ".cursor" => 1,
+                _ => 6,
+            }] += 1;
         }
         match r.engine.as_str() {
-            "indexed_fused" | "indexed_selective" | "files_indexed" => p_idx += 1,
+            "indexed_fused" | "indexed_selective" | "files_indexed" => {
+                p_idx += 1
+            }
             "parallel_file" => p_simd_file += 1,
             "single_or_seq" => p_seq += 1,
             _ => p_walk += 1,
@@ -489,13 +781,20 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
     }
 
     let (p50_ms, p90_ms, mean_ms) = (s.p50_ms, s.p90_ms, s.mean_ms);
-    let (med_rss_mib, max_rss_mib, total_wall_us) = (s.med_rss_mib, s.max_rss_mib, s.total_wall_us);
+    let (med_rss_mib, max_rss_mib, total_wall_us) =
+        (s.med_rss_mib, s.max_rss_mib, s.total_wall_us);
     let total_saved_us = total_base_us.saturating_sub(total_wall_us);
-    let eff_speedup = if total_wall_us > 0 { (total_base_us as f64) / (total_wall_us as f64) } else { 1.0 };
+    let eff_speedup = if total_wall_us > 0 {
+        (total_base_us as f64) / (total_wall_us as f64)
+    } else {
+        1.0
+    };
     let start_day = today_day.saturating_sub(13);
 
     if as_json {
-        let daily: Vec<serde_json::Value> = if rows.is_empty() { Vec::new() } else {
+        let daily: Vec<serde_json::Value> = if rows.is_empty() {
+            Vec::new()
+        } else {
             (start_day..=today_day).map(|day| {
                 let (cnt, sav_us) = by_day.get(&day).copied().unwrap_or((0, 0));
                 serde_json::json!({ "date": epoch_days_to_ymd(day), "searches": cnt, "estimated_saved_ms": round2((sav_us as f64) / 1000.0) })
@@ -503,7 +802,8 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
         };
         let mut agents_json = serde_json::Map::new();
         for (i, &k) in AGENT_KEYS.iter().enumerate() {
-            agents_json.insert(k.to_owned(), serde_json::Value::from(agents[i]));
+            agents_json
+                .insert(k.to_owned(), serde_json::Value::from(agents[i]));
         }
         for (k, v) in &extra_agents {
             agents_json.insert((*k).to_owned(), serde_json::Value::from(*v));
@@ -521,18 +821,39 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
         })).unwrap_or_default();
     }
 
-    let status_note = if enabled { "recording locally" } else { "recording paused" };
-    let green = |s: &str| if tty { format!("\x1b[1;32m{s}\x1b[0m") } else { s.to_owned() };
-    let hero = format!("{}  (status: {status_note})", green("ZenGrep (zrg) Gain Scorecard"));
-    let mut agent_parts: Vec<String> = AGENT_KEYS[..6].iter().enumerate().filter(|&(i, _)| agents[i] > 0)
-        .map(|(i, &k)| format!("{k}={}", agents[i])).collect();
+    let status_note =
+        if enabled { "recording locally" } else { "recording paused" };
+    let green = |s: &str| {
+        if tty { format!("\x1b[1;32m{s}\x1b[0m") } else { s.to_owned() }
+    };
+    let hero = format!(
+        "{}  (status: {status_note})",
+        green("ZenGrep (zrg) Gain Scorecard")
+    );
+    let mut agent_parts: Vec<String> = AGENT_KEYS[..6]
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| agents[i] > 0)
+        .map(|(i, &k)| format!("{k}={}", agents[i]))
+        .collect();
     agent_parts.extend(extra_agents.iter().map(|(&k, &v)| format!("{k}={v}")));
     if agents[6] > 0 {
         agent_parts.push(format!("terminal/other={}", agents[6]));
     }
-    let agents_line = if agent_parts.is_empty() { "n/a".to_owned() } else { agent_parts.join(", ") };
-    let rss_badge = if max_rss_mib > 0.0 { format!("  |  Peak RAM: {max_rss_mib:.1} MiB") } else { String::new() };
-    let hero_line = green(&format!("Searches: {}  |  Median: {p50_ms:.2} ms (p90 {p90_ms:.2} ms){rss_badge}", rows.len()));
+    let agents_line = if agent_parts.is_empty() {
+        "n/a".to_owned()
+    } else {
+        agent_parts.join(", ")
+    };
+    let rss_badge = if max_rss_mib > 0.0 {
+        format!("  |  Peak RAM: {max_rss_mib:.1} MiB")
+    } else {
+        String::new()
+    };
+    let hero_line = green(&format!(
+        "Searches: {}  |  Median: {p50_ms:.2} ms (p90 {p90_ms:.2} ms){rss_badge}",
+        rows.len()
+    ));
 
     let mut out = format!(
         "{hero}\n========================================================\n{hero_line}\n\
@@ -542,8 +863,18 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
     let max_cnt = by_day.values().map(|v| v.0).max().unwrap_or(1).max(1);
     for day in start_day..=today_day {
         let (cnt, _) = by_day.get(&day).copied().unwrap_or((0, 0));
-        let bar = if cnt == 0 { ".".to_owned() } else { "#".repeat(((cnt * 24 + max_cnt - 1) / max_cnt).clamp(1, 24)) };
-        let _ = writeln!(&mut out, "  {} | {:<24} {:>6} searches", epoch_days_to_ymd(day), bar, cnt);
+        let bar = if cnt == 0 {
+            ".".to_owned()
+        } else {
+            "#".repeat(((cnt * 24 + max_cnt - 1) / max_cnt).clamp(1, 24))
+        };
+        let _ = writeln!(
+            &mut out,
+            "  {} | {:<24} {:>6} searches",
+            epoch_days_to_ymd(day),
+            bar,
+            cnt
+        );
     }
     let _ = write!(
         &mut out,
@@ -552,14 +883,19 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
          Fast paths hit:    repo index={p_idx}, large-file SIMD={p_simd_file}, stdin/file={p_seq}, dir walk={p_walk}\n"
     );
     if max_rss_mib > 0.0 {
-        let _ = writeln!(&mut out, "Memory footprint:  median {med_rss_mib:.1} MiB RSS, peak {max_rss_mib:.1} MiB RSS (mean {mean_ms:.2} ms)");
+        let _ = writeln!(
+            &mut out,
+            "Memory footprint:  median {med_rss_mib:.1} MiB RSS, peak {max_rss_mib:.1} MiB RSS (mean {mean_ms:.2} ms)"
+        );
     }
     let _ = write!(
         &mut out,
         "Est. wait saved*:  ~{} all-time (~{} 7d, ~{} 24h)\n\
          *Upper-bound estimate (6x repo index, 4x file index, 12x >=4MiB log scan).\n\
          Privacy: local TSV only; zero patterns, file paths, or repo names stored.\n",
-        format_duration_us(total_saved_us), format_duration_us(saved_7d_us), format_duration_us(saved_24h_us),
+        format_duration_us(total_saved_us),
+        format_duration_us(saved_7d_us),
+        format_duration_us(saved_24h_us),
     );
     out
 }

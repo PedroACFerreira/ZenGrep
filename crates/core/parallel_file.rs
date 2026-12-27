@@ -22,7 +22,9 @@ use std::{
 use {
     grep::{
         matcher::Matcher,
-        searcher::{Searcher, Sink, SinkMatch, scan_nul_and_count_lf},
+        searcher::{
+            Searcher, Sink, SinkFinish, SinkMatch, scan_nul_and_count_lf,
+        },
     },
     termcolor::WriteColor,
 };
@@ -40,6 +42,84 @@ const OVERLAP: usize = 32 * 1024;
 const BINARY_HEADER_CHECK: usize = 64 * 1024;
 const MAX_WORKER_BATCH_CHUNKS: usize = 8;
 const MAX_BUFFERED_MATCH_BYTES: usize = 4 * 1024 * 1024;
+const MAX_BIN_OVERFLOW_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BinMode {
+    None,
+    Quit,
+    Convert,
+}
+
+enum ScanOutcome {
+    FallbackSeq,
+    ZeroMatch,
+    Replay {
+        outcomes: Vec<ChunkOutcome>,
+        need_line_numbers: bool,
+        precounted: Option<u64>,
+        binary_nul_offset: Option<u64>,
+        file_len: u64,
+    },
+}
+
+#[inline]
+fn replace_nul_with_lf(buf: &mut [u8]) {
+    let Some(first) = memchr::memchr(0, buf) else {
+        return;
+    };
+    for b in &mut buf[first..] {
+        *b = if *b == 0 { b'\n' } else { *b };
+    }
+}
+
+struct FoundAnySink {
+    found: bool,
+}
+
+impl Sink for FoundAnySink {
+    type Error = io::Error;
+
+    #[inline]
+    fn matched(
+        &mut self,
+        _searcher: &Searcher,
+        _mat: &SinkMatch<'_>,
+    ) -> Result<bool, io::Error> {
+        self.found = true;
+        Ok(false)
+    }
+}
+
+struct BinaryNoticeSink<'a, S> {
+    inner: &'a mut S,
+    nul_offset: u64,
+}
+
+impl<S: Sink> Sink for BinaryNoticeSink<'_, S> {
+    type Error = S::Error;
+
+    fn begin(&mut self, searcher: &Searcher) -> Result<bool, Self::Error> {
+        Ok(self.inner.begin(searcher)?
+            && self.inner.binary_data(searcher, self.nul_offset)?)
+    }
+
+    fn matched(
+        &mut self,
+        searcher: &Searcher,
+        mat: &SinkMatch<'_>,
+    ) -> Result<bool, Self::Error> {
+        self.inner.matched(searcher, mat)
+    }
+
+    fn finish(
+        &mut self,
+        searcher: &Searcher,
+        finish: &SinkFinish,
+    ) -> Result<(), Self::Error> {
+        self.inner.finish(searcher, finish)
+    }
+}
 
 #[derive(Default)]
 struct ChunkOutcome {
@@ -66,6 +146,7 @@ struct ChunkCollectorSink<'a> {
     check_gnu_utf8_only_match: bool,
     hit_binary_in_match: &'a AtomicBool,
     stop_after_first: bool,
+    stop_any_chunk: bool,
     chunk_idx: usize,
     max_chunk0_bytes: usize,
     first_match_chunk: &'a AtomicUsize,
@@ -76,7 +157,11 @@ impl Sink for ChunkCollectorSink<'_> {
     type Error = io::Error;
 
     #[inline]
-    fn matched(&mut self, _searcher: &Searcher, mat: &SinkMatch<'_>) -> Result<bool, io::Error> {
+    fn matched(
+        &mut self,
+        _searcher: &Searcher,
+        mat: &SinkMatch<'_>,
+    ) -> Result<bool, io::Error> {
         if self.count_lines_only {
             *self.match_count += 1;
             return Ok(true);
@@ -89,12 +174,15 @@ impl Sink for ChunkCollectorSink<'_> {
             self.hit_binary_in_match.store(true, Ordering::Relaxed);
             return Ok(false);
         }
-        if self.chunk_idx == 0 && self.arena.len().saturating_add(b.len()) > self.max_chunk0_bytes {
+        if self.chunk_idx == 0
+            && self.arena.len().saturating_add(b.len()) > self.max_chunk0_bytes
+        {
             self.hit_binary_in_match.store(true, Ordering::Relaxed);
             return Ok(false);
         }
         let added = b.len() + 24;
-        if self.buffered_bytes.fetch_add(added, Ordering::Relaxed) + added > MAX_BUFFERED_MATCH_BYTES
+        if self.buffered_bytes.fetch_add(added, Ordering::Relaxed) + added
+            > MAX_BUFFERED_MATCH_BYTES
             || self.arena.len().saturating_add(b.len()) > u32::MAX as usize
         {
             self.hit_binary_in_match.store(true, Ordering::Relaxed);
@@ -103,9 +191,19 @@ impl Sink for ChunkCollectorSink<'_> {
         let start = self.arena.len() as u32;
         self.arena.extend_from_slice(b);
         let end = self.arena.len() as u32;
-        self.spans.push((mat.absolute_byte_offset(), mat.line_number().unwrap_or(0), start, end));
+        self.spans.push((
+            mat.absolute_byte_offset(),
+            mat.line_number().unwrap_or(0),
+            start,
+            end,
+        ));
+        if self.stop_any_chunk {
+            self.first_match_chunk.store(0, Ordering::Relaxed);
+            return Ok(false);
+        }
         if self.stop_after_first {
-            self.first_match_chunk.fetch_min(self.chunk_idx, Ordering::Relaxed);
+            self.first_match_chunk
+                .fetch_min(self.chunk_idx, Ordering::Relaxed);
             return Ok(false);
         }
         Ok(true)
@@ -134,13 +232,15 @@ pub(crate) fn search_haystack<W: WriteColor>(
     worker: &mut SearchWorker<W>,
     mut sampled_bytes: Option<&mut u64>,
 ) -> io::Result<SearchResult> {
-    if !worker.uses_plain_file_search(haystack.path()) || !haystack.is_probably_regular_file() {
+    if !worker.uses_plain_file_search(haystack.path())
+        || !haystack.is_probably_regular_file()
+    {
         return worker.search(haystack);
     }
     let file = worker.open_path_file(haystack.path())?;
-    let reg_len = haystack
-        .known_len()
-        .or_else(|| file.metadata().ok().filter(|m| m.is_file()).map(|m| m.len()));
+    let reg_len = haystack.known_len().or_else(|| {
+        file.metadata().ok().filter(|m| m.is_file()).map(|m| m.len())
+    });
     if let (Some(acc), Some(len)) = (sampled_bytes.as_deref_mut(), reg_len) {
         *acc = acc.saturating_add(len);
     }
@@ -151,19 +251,41 @@ pub(crate) fn search_haystack<W: WriteColor>(
         && args.intra_file_threads() > 1
         && !is_pseudo_fs(haystack.path())
     {
+        let bin_mode = if args.binary_is_none() {
+            BinMode::None
+        } else if !haystack.is_explicit() && args.implicit_quits_on_nul() {
+            BinMode::Quit
+        } else {
+            BinMode::Convert
+        };
         let threads = args.intra_file_threads();
         let scanned = dispatch_matcher!(worker.matcher(), |m| {
-            scan_parallel_with_matcher(args, mode, &file, file_len, threads, m)?
+            scan_parallel_with_matcher(
+                args, mode, bin_mode, &file, file_len, threads, m,
+            )?
         });
-        if let Some((outcomes, need_line_numbers, precounted, file_len)) = scanned {
-            return replay_into_worker(
-                worker,
-                haystack.path(),
-                &outcomes,
+        match scanned {
+            ScanOutcome::FallbackSeq => {}
+            ScanOutcome::ZeroMatch => {
+                return Ok(SearchResult::new(false, None));
+            }
+            ScanOutcome::Replay {
+                outcomes,
                 need_line_numbers,
                 precounted,
+                binary_nul_offset,
                 file_len,
-            );
+            } => {
+                return replay_into_worker(
+                    worker,
+                    haystack.path(),
+                    &outcomes,
+                    need_line_numbers,
+                    precounted,
+                    binary_nul_offset,
+                    file_len,
+                );
+            }
         }
     }
     worker.search_open_haystack_file(haystack, &file, known_len)
@@ -189,16 +311,20 @@ struct SliceCtx<'a> {
     chunk_size: usize,
     file: &'a File,
     file_len: u64,
+    bin_mode: BinMode,
     need_line_numbers: bool,
     count_lines_only: bool,
     check_binary_nul: bool,
+    convert_nul_to_lf: bool,
     check_gnu_utf8: bool,
     check_gnu_utf8_only_match: bool,
     need_bin_even_on_zero: bool,
     stop_after_first: bool,
+    stop_any_chunk: bool,
     max_chunk0_bytes: usize,
     outcomes: &'a DisjointOutcomes,
     first_match_chunk: &'a AtomicUsize,
+    earliest_nul_chunk: &'a AtomicUsize,
     io_abort: &'a AtomicBool,
     fallback_to_seq: &'a AtomicBool,
     buffered_bytes: &'a AtomicUsize,
@@ -220,6 +346,7 @@ impl SliceCtx<'_> {
         self.io_abort.load(Ordering::Relaxed)
             || self.fallback_to_seq.load(Ordering::Relaxed)
             || c > self.first_match_chunk.load(Ordering::Relaxed)
+            || c > self.earliest_nul_chunk.load(Ordering::Relaxed)
     }
 
     fn process_chunk<M: Matcher>(
@@ -243,8 +370,13 @@ impl SliceCtx<'_> {
                     .file_len
                     .saturating_sub(nominal_start)
                     .min((self.chunk_size + OVERLAP) as u64)
-                    .min(slot_buf.len() as u64) as usize;
-                match crate::trigram_index::read_at_full(self.file, &mut slot_buf[..max_to_read], nominal_start) {
+                    .min(slot_buf.len() as u64)
+                    as usize;
+                match crate::trigram_index::read_at_full(
+                    self.file,
+                    &mut slot_buf[..max_to_read],
+                    nominal_start,
+                ) {
                     Ok(n) if n > 0 => n,
                     Ok(_) => return 0,
                     Err(e) => {
@@ -254,6 +386,9 @@ impl SliceCtx<'_> {
                 }
             }
         };
+        if self.convert_nul_to_lf {
+            replace_nul_with_lf(&mut slot_buf[..n]);
+        }
 
         let rel_start = if c == 0 {
             0usize
@@ -267,7 +402,9 @@ impl SliceCtx<'_> {
         let mut ov = OverflowResetGuard { buf: overflow_buf, used: false };
         let rel_end = if c + 1 == self.num_chunks || n <= self.chunk_size {
             n
-        } else if let Some(j) = memchr::memchr(b'\n', &slot_buf[self.chunk_size..n]) {
+        } else if let Some(j) =
+            memchr::memchr(b'\n', &slot_buf[self.chunk_size..n])
+        {
             self.chunk_size + j + 1
         } else {
             ov.used = true;
@@ -276,21 +413,37 @@ impl SliceCtx<'_> {
             let mut cur_len = n;
             let mut found_end = None;
             while (nominal_start + cur_len as u64) < self.file_len {
+                if self.convert_nul_to_lf && cur_len >= MAX_BIN_OVERFLOW_BYTES
+                {
+                    self.fallback_to_seq.store(true, Ordering::Relaxed);
+                    return 0;
+                }
                 let step = self
                     .file_len
                     .saturating_sub(nominal_start + cur_len as u64)
                     .min(256 * 1024) as usize;
                 ov.buf.resize(cur_len + step, 0);
                 let off = nominal_start + cur_len as u64;
-                match crate::trigram_index::read_at_full(self.file, &mut ov.buf[cur_len..cur_len + step], off) {
+                match crate::trigram_index::read_at_full(
+                    self.file,
+                    &mut ov.buf[cur_len..cur_len + step],
+                    off,
+                ) {
                     Ok(0) => {
                         ov.buf.truncate(cur_len);
                         break;
                     }
                     Ok(read_more) => {
                         ov.buf.truncate(cur_len + read_more);
-                        if let Some(k) = memchr::memchr(b'\n', &ov.buf[cur_len..cur_len + read_more])
-                        {
+                        if self.convert_nul_to_lf {
+                            replace_nul_with_lf(
+                                &mut ov.buf[cur_len..cur_len + read_more],
+                            );
+                        }
+                        if let Some(k) = memchr::memchr(
+                            b'\n',
+                            &ov.buf[cur_len..cur_len + read_more],
+                        ) {
                             found_end = Some(cur_len + k + 1);
                             break;
                         }
@@ -309,7 +462,11 @@ impl SliceCtx<'_> {
             return 0;
         }
 
-        let slice = if ov.used { &ov.buf[rel_start..rel_end] } else { &slot_buf[rel_start..rel_end] };
+        let slice = if ov.used {
+            &ov.buf[rel_start..rel_end]
+        } else {
+            &slot_buf[rel_start..rel_end]
+        };
         let slice_len = slice.len();
         let mut local_arena = Vec::new();
         let mut local_spans = Vec::new();
@@ -324,6 +481,7 @@ impl SliceCtx<'_> {
             check_gnu_utf8_only_match: self.check_gnu_utf8_only_match,
             hit_binary_in_match: self.fallback_to_seq,
             stop_after_first: self.stop_after_first,
+            stop_any_chunk: self.stop_any_chunk,
             chunk_idx: c,
             max_chunk0_bytes: self.max_chunk0_bytes,
             first_match_chunk: self.first_match_chunk,
@@ -331,9 +489,13 @@ impl SliceCtx<'_> {
         };
         let chunk_abs_start = nominal_start + rel_start as u64;
         let init_line = self.need_line_numbers.then_some(0);
-        if let Err(e) =
-            local_searcher.search_slice_with_offsets(matcher, slice, sink, chunk_abs_start, init_line)
-        {
+        if let Err(e) = local_searcher.search_slice_with_offsets(
+            matcher,
+            slice,
+            sink,
+            chunk_abs_start,
+            init_line,
+        ) {
             self.record_io_err(e);
             return slice_len;
         }
@@ -343,7 +505,8 @@ impl SliceCtx<'_> {
         if self.check_binary_nul
             && let Some(&(first_abs, _, _, _)) = local_spans.first()
         {
-            let pre = (first_abs.saturating_sub(chunk_abs_start) as usize).min(slice_len);
+            let pre = (first_abs.saturating_sub(chunk_abs_start) as usize)
+                .min(slice_len);
             if memchr::memchr(0, &slice[..pre]).is_some() {
                 self.fallback_to_seq.store(true, Ordering::Relaxed);
                 return slice_len;
@@ -351,9 +514,41 @@ impl SliceCtx<'_> {
         }
 
         let has_any_local = local_match_count > 0 || !local_spans.is_empty();
-        let check_nul_now = self.check_binary_nul && !(self.stop_after_first && has_any_local);
+        let check_nul_now =
+            self.check_binary_nul && !(self.stop_after_first && has_any_local);
         let count_lf_now = self.need_line_numbers && (c + 1) < self.num_chunks;
-        let (has_nul, newline_count) = scan_nul_and_count_lf(slice, check_nul_now, count_lf_now);
+        let (has_nul, newline_count) =
+            scan_nul_and_count_lf(slice, check_nul_now, count_lf_now);
+        if has_nul && self.bin_mode == BinMode::Quit {
+            self.earliest_nul_chunk.fetch_min(c, Ordering::Relaxed);
+        }
+        if has_nul
+            && self.bin_mode == BinMode::Convert
+            && !has_any_local
+            && !self.need_bin_even_on_zero
+        {
+            let mut_slice = if ov.used {
+                &mut ov.buf[rel_start..rel_end]
+            } else {
+                &mut slot_buf[rel_start..rel_end]
+            };
+            replace_nul_with_lf(mut_slice);
+            let mut probe = FoundAnySink { found: false };
+            if local_searcher
+                .search_slice_with_offsets(
+                    matcher,
+                    mut_slice,
+                    &mut probe,
+                    chunk_abs_start,
+                    None,
+                )
+                .is_err()
+                || probe.found
+            {
+                self.fallback_to_seq.store(true, Ordering::Relaxed);
+                return slice_len;
+            }
+        }
         drop(ov);
 
         if has_nul && (self.need_bin_even_on_zero || has_any_local) {
@@ -378,57 +573,130 @@ impl SliceCtx<'_> {
 fn scan_parallel_with_matcher<M>(
     args: &HiArgs,
     mode: SearchMode,
+    bin_mode: BinMode,
     file: &File,
     file_len: u64,
     max_workers: usize,
     base_matcher: &M,
-) -> io::Result<Option<(Vec<ChunkOutcome>, bool, Option<u64>, u64)>>
+) -> io::Result<ScanOutcome>
 where
     M: Matcher + Clone + Send + Sync,
 {
-    let chunk_size = if file_len <= 2 * (1 << 30) { SMALL_CHUNK_SIZE } else { LARGE_CHUNK_SIZE };
-    let Ok(num_chunks) = usize::try_from(file_len.div_ceil(chunk_size as u64)) else {
-        return Ok(None);
+    let chunk_size = if file_len <= 2 * (1 << 30) {
+        SMALL_CHUNK_SIZE
+    } else {
+        LARGE_CHUNK_SIZE
     };
-    #[cfg(target_os = "linux")]
-    unsafe {
-        use std::os::fd::AsRawFd;
-        let _ = libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL);
-    }
+    let Ok(num_chunks) = usize::try_from(file_len.div_ceil(chunk_size as u64))
+    else {
+        return Ok(ScanOutcome::FallbackSeq);
+    };
     crate::telemetry::record_engine_path(crate::telemetry::PATH_PARALLEL_FILE);
 
-    let need_line_numbers = args.line_number_needed();
-    let count_lines_only = matches!(mode, SearchMode::Count) && args.stats().is_none();
-    let check_binary_nul = !args.binary_is_none();
-    let need_bin_even_on_zero = check_binary_nul
+    let count_lines_only =
+        matches!(mode, SearchMode::Count) && args.stats().is_none();
+    let check_binary_nul_init = bin_mode != BinMode::None;
+    let need_bin_even_on_zero = check_binary_nul_init
         && (args.stats().is_some()
             || args.include_zero()
-            || matches!(mode, SearchMode::FilesWithoutMatch | SearchMode::JSON));
+            || matches!(
+                mode,
+                SearchMode::FilesWithoutMatch | SearchMode::JSON
+            ));
 
+    // Probe only the first 64 KiB first so implicit binary files quit before
+    // allocating chunk tables, requesting readahead, or reading chunk 0's tail.
+    let head_cap = file_len.min(BINARY_HEADER_CHECK as u64) as usize;
     let base_cap = chunk_size + OVERLAP;
     let c0_cap = file_len.min(base_cap as u64) as usize;
-    let mut main_buf = vec![0u8; c0_cap];
+    let mut main_buf =
+        vec![0u8; if check_binary_nul_init { head_cap } else { c0_cap }];
     let mut main_overflow = Vec::new();
 
-    // Read chunk 0 once: validates BOM/NUL header and feeds chunk 0 without a second pread(0).
-    let c0_n = crate::trigram_index::read_at_full(file, &mut main_buf[..c0_cap], 0)?;
-    let head = &main_buf[..c0_n.min(BINARY_HEADER_CHECK)];
+    let first_n = crate::trigram_index::read_at_full(file, &mut main_buf, 0)?;
+    let head = &main_buf[..first_n.min(BINARY_HEADER_CHECK)];
     if head.starts_with(b"\xEF\xBB\xBF")
         || head.starts_with(b"\xFF\xFE")
         || head.starts_with(b"\xFE\xFF")
-        || (check_binary_nul && memchr::memchr(0, head).is_some())
     {
-        return Ok(None);
+        return Ok(ScanOutcome::FallbackSeq);
     }
 
-    let stop_after_first = args.quit_after_match()
-        || (args.stats().is_none()
-            && matches!(mode, SearchMode::FilesWithMatches | SearchMode::FilesWithoutMatch));
-    let max_chunk0_bytes = if count_lines_only || stop_after_first || num_chunks <= 2 {
-        usize::MAX
+    let check_gnu_utf8 = crate::search::is_gnu_utf8_check();
+    let check_gnu_utf8_only_match =
+        crate::search::is_gnu_utf8_only_match_check();
+    let mut convert_nul_to_lf = false;
+    let mut binary_nul_offset: Option<u64> = None;
+    if check_binary_nul_init && let Some(nul_pos) = memchr::memchr(0, head) {
+        let line_in_bom_probe =
+            memchr::memchr(b'\n', &head[..nul_pos.min(3)]).is_some();
+        if bin_mode == BinMode::Quit {
+            return Ok(if !line_in_bom_probe && !need_bin_even_on_zero {
+                ScanOutcome::ZeroMatch
+            } else {
+                ScanOutcome::FallbackSeq
+            });
+        }
+        let can_parallel_bin_convert = !line_in_bom_probe
+            && !need_bin_even_on_zero
+            && !check_gnu_utf8
+            && !check_gnu_utf8_only_match
+            && (args.quit_after_match()
+                || matches!(
+                    mode,
+                    SearchMode::Standard
+                        | SearchMode::FilesWithMatches
+                        | SearchMode::Count
+                ));
+        if !can_parallel_bin_convert {
+            return Ok(ScanOutcome::FallbackSeq);
+        }
+        convert_nul_to_lf = true;
+        binary_nul_offset = Some(nul_pos as u64);
+    }
+
+    let c0_n = if main_buf.len() < c0_cap && first_n == head_cap {
+        main_buf.resize(c0_cap, 0);
+        first_n
+            + crate::trigram_index::read_at_full(
+                file,
+                &mut main_buf[first_n..c0_cap],
+                first_n as u64,
+            )?
     } else {
-        (MAX_BUFFERED_MATCH_BYTES / num_chunks).clamp(4 * 1024, 64 * 1024)
+        first_n
     };
+
+    #[cfg(target_os = "linux")]
+    unsafe {
+        use std::os::fd::AsRawFd;
+        let _ = libc::posix_fadvise(
+            file.as_raw_fd(),
+            0,
+            0,
+            libc::POSIX_FADV_SEQUENTIAL,
+        );
+    }
+
+    let check_binary_nul = check_binary_nul_init && !convert_nul_to_lf;
+    let stop_any_chunk = convert_nul_to_lf && !count_lines_only;
+    let stop_after_first = stop_any_chunk
+        || args.quit_after_match()
+        || (args.stats().is_none()
+            && matches!(
+                mode,
+                SearchMode::FilesWithMatches | SearchMode::FilesWithoutMatch
+            ));
+    let need_line_numbers = !convert_nul_to_lf
+        && args.line_number_needed()
+        && !args.quit_after_match()
+        && matches!(mode, SearchMode::Standard | SearchMode::JSON);
+    let max_chunk0_bytes =
+        if count_lines_only || stop_after_first || num_chunks <= 2 {
+            usize::MAX
+        } else {
+            (MAX_BUFFERED_MATCH_BYTES / num_chunks).clamp(4 * 1024, 64 * 1024)
+        };
 
     let mut base_worker_searcher = grep::searcher::SearcherBuilder::new();
     base_worker_searcher
@@ -446,6 +714,7 @@ where
             .into_boxed_slice(),
     );
     let first_match_chunk = AtomicUsize::new(usize::MAX);
+    let earliest_nul_chunk = AtomicUsize::new(usize::MAX);
     let io_abort = AtomicBool::new(false);
     let fallback_to_seq = AtomicBool::new(false);
     let buffered_bytes = AtomicUsize::new(0);
@@ -456,16 +725,20 @@ where
         chunk_size,
         file,
         file_len,
+        bin_mode,
         need_line_numbers,
         count_lines_only,
         check_binary_nul,
-        check_gnu_utf8: crate::search::is_gnu_utf8_check(),
-        check_gnu_utf8_only_match: crate::search::is_gnu_utf8_only_match_check(),
+        convert_nul_to_lf,
+        check_gnu_utf8,
+        check_gnu_utf8_only_match,
         need_bin_even_on_zero,
         stop_after_first,
+        stop_any_chunk,
         max_chunk0_bytes,
         outcomes: &outcomes,
         first_match_chunk: &first_match_chunk,
+        earliest_nul_chunk: &earliest_nul_chunk,
         io_abort: &io_abort,
         fallback_to_seq: &fallback_to_seq,
         buffered_bytes: &buffered_bytes,
@@ -492,7 +765,10 @@ where
     }
     let probe_secs = t_probe.elapsed().as_secs_f64();
 
-    if probe_chunks < num_chunks && !ctx.should_skip(probe_chunks) && first_io_err.lock().unwrap().is_none() {
+    if probe_chunks < num_chunks
+        && !ctx.should_skip(probe_chunks)
+        && first_io_err.lock().unwrap().is_none()
+    {
         const DDR5_BUDGET_BPS: f64 = 56_000_000_000.0;
         let core_bps = (probed_bytes.max(1) as f64) / probe_secs.max(1e-9);
         let cap_w = match (file_len >= 64 << 20, core_bps >= 4_500_000_000.0) {
@@ -503,34 +779,45 @@ where
         };
         let min_w = cap_w.min(if file_len >= 32 << 20 { 4 } else { 3 });
         let rem_chunks = num_chunks - probe_chunks;
-        let batch_chunks = (rem_chunks / (cap_w.max(1) * 2)).clamp(1, MAX_WORKER_BATCH_CHUNKS);
+        let batch_chunks = (rem_chunks / (cap_w.max(1) * 2))
+            .clamp(1, MAX_WORKER_BATCH_CHUNKS);
         let rem_batches = rem_chunks.div_ceil(batch_chunks);
         let dyn_workers = ((DDR5_BUDGET_BPS / core_bps).ceil() as usize)
             .clamp(min_w, cap_w.max(min_w))
             .min(rem_batches.max(1));
 
         let next_chunk = AtomicUsize::new(probe_chunks);
-        let run_worker = |slot: &mut [u8], mut ov: Vec<u8>, mut srch: Searcher, m: &M| {
-            loop {
-                let base_c = next_chunk.fetch_add(batch_chunks, Ordering::Relaxed);
-                if base_c >= num_chunks || ctx.should_skip(base_c) {
-                    break;
-                }
-                for c in base_c..(base_c + batch_chunks).min(num_chunks) {
-                    if ctx.should_skip(c) {
+        let run_worker =
+            |slot: &mut [u8], mut ov: Vec<u8>, mut srch: Searcher, m: &M| {
+                loop {
+                    let base_c =
+                        next_chunk.fetch_add(batch_chunks, Ordering::Relaxed);
+                    if base_c >= num_chunks || ctx.should_skip(base_c) {
                         break;
                     }
-                    let _ = ctx.process_chunk(c, None, slot, &mut ov, m, &mut srch);
+                    for c in base_c..(base_c + batch_chunks).min(num_chunks) {
+                        if ctx.should_skip(c) {
+                            break;
+                        }
+                        let _ = ctx.process_chunk(
+                            c, None, slot, &mut ov, m, &mut srch,
+                        );
+                    }
                 }
-            }
-        };
+            };
 
         if dyn_workers <= 1 {
-            run_worker(&mut main_buf, main_overflow, main_searcher, base_matcher);
+            run_worker(
+                &mut main_buf,
+                main_overflow,
+                main_searcher,
+                base_matcher,
+            );
         } else {
             std::thread::scope(|scope| {
                 for _ in 1..dyn_workers {
-                    let (srch, m) = (template_searcher.clone(), base_matcher.clone());
+                    let (srch, m) =
+                        (template_searcher.clone(), base_matcher.clone());
                     let _ = std::thread::Builder::new()
                         .stack_size(128 * 1024)
                         .spawn_scoped(scope, move || {
@@ -538,26 +825,47 @@ where
                             run_worker(&mut slot, Vec::new(), srch, &m);
                         });
                 }
-                run_worker(&mut main_buf, main_overflow, main_searcher, base_matcher);
+                run_worker(
+                    &mut main_buf,
+                    main_overflow,
+                    main_searcher,
+                    base_matcher,
+                );
             });
         }
     }
     drop(main_buf);
 
     if fallback_to_seq.load(Ordering::Relaxed) {
-        return Ok(None);
+        return Ok(ScanOutcome::FallbackSeq);
     }
     if let Some(err) = first_io_err.into_inner().unwrap() {
         return Err(err);
     }
 
-    let mut vec_outcomes: Vec<ChunkOutcome> =
-        outcomes.0.into_vec().into_iter().map(std::cell::UnsafeCell::into_inner).collect();
+    let mut vec_outcomes: Vec<ChunkOutcome> = outcomes
+        .0
+        .into_vec()
+        .into_iter()
+        .map(std::cell::UnsafeCell::into_inner)
+        .collect();
+    if bin_mode == BinMode::Quit {
+        let nul_c = earliest_nul_chunk.load(Ordering::Relaxed);
+        if nul_c < vec_outcomes.len() {
+            vec_outcomes.truncate(nul_c + 1);
+        }
+    }
     let (mut base_line, mut total_count, mut saw_any_nul, mut has_any_spans) =
         (1u64, 0u64, false, false);
     for (idx, out) in vec_outcomes.iter_mut().enumerate() {
         if stop_after_first && out.has_nul && !has_any_spans {
-            return Ok(None);
+            return Ok(
+                if bin_mode == BinMode::Quit && !need_bin_even_on_zero {
+                    ScanOutcome::ZeroMatch
+                } else {
+                    ScanOutcome::FallbackSeq
+                },
+            );
         }
         saw_any_nul |= out.has_nul;
         total_count += out.match_count;
@@ -572,10 +880,24 @@ where
             }
         }
     }
-    if !stop_after_first && saw_any_nul && (total_count > 0 || has_any_spans || need_bin_even_on_zero) {
-        return Ok(None);
+    if stop_any_chunk && !has_any_spans {
+        return Ok(ScanOutcome::ZeroMatch);
     }
-    Ok(Some((vec_outcomes, need_line_numbers, count_lines_only.then_some(total_count), file_len)))
+    if !stop_after_first && saw_any_nul {
+        if total_count > 0 || has_any_spans || need_bin_even_on_zero {
+            return Ok(ScanOutcome::FallbackSeq);
+        }
+        if bin_mode == BinMode::Quit {
+            return Ok(ScanOutcome::ZeroMatch);
+        }
+    }
+    Ok(ScanOutcome::Replay {
+        outcomes: vec_outcomes,
+        need_line_numbers,
+        precounted: count_lines_only.then_some(total_count),
+        binary_nul_offset,
+        file_len,
+    })
 }
 
 fn replay_into_worker<W: WriteColor>(
@@ -584,11 +906,17 @@ fn replay_into_worker<W: WriteColor>(
     outcomes: &[ChunkOutcome],
     need_line_numbers: bool,
     precounted: Option<u64>,
+    binary_nul_offset: Option<u64>,
     total_bytes: u64,
 ) -> io::Result<SearchResult> {
-    let (matcher_enum, searcher, printer) = worker.matcher_searcher_and_printer_mut();
+    let (matcher_enum, searcher, printer) =
+        worker.matcher_searcher_and_printer_mut();
     let prev_bin = searcher.binary_detection().clone();
-    searcher.set_binary_detection(grep::searcher::BinaryDetection::none());
+    searcher.set_binary_detection(if binary_nul_offset.is_some() {
+        grep::searcher::BinaryDetection::convert(0)
+    } else {
+        grep::searcher::BinaryDetection::none()
+    });
     let res = dispatch_matcher!(matcher_enum, |m| {
         replay_with_concrete_matcher(
             m,
@@ -598,6 +926,7 @@ fn replay_into_worker<W: WriteColor>(
             outcomes,
             need_line_numbers,
             precounted,
+            binary_nul_offset,
             total_bytes,
         )
     });
@@ -613,6 +942,7 @@ fn replay_with_concrete_matcher<M: Matcher, W: WriteColor>(
     outcomes: &[ChunkOutcome],
     need_line_numbers: bool,
     precounted: Option<u64>,
+    binary_nul_offset: Option<u64>,
     total_bytes: u64,
 ) -> io::Result<SearchResult> {
     let iter = || {
@@ -620,12 +950,39 @@ fn replay_with_concrete_matcher<M: Matcher, W: WriteColor>(
             let base = out.base_line;
             let arena = out.arena.as_slice();
             out.spans.iter().map(move |&(abs_off, line_in_chunk, s, e)| {
-                (&arena[s as usize..e as usize], abs_off, need_line_numbers.then_some(base + line_in_chunk))
+                (
+                    &arena[s as usize..e as usize],
+                    abs_off,
+                    need_line_numbers.then_some(base + line_in_chunk),
+                )
             })
         })
     };
     match *printer {
         Printer::Standard(ref mut p) => {
+            if let Some(nul_offset) = binary_nul_offset {
+                let has_match = outcomes.iter().any(|o| !o.spans.is_empty());
+                if !has_match {
+                    return Ok(SearchResult::new(false, None));
+                }
+                if crate::messages::is_gnu_grep_compat() {
+                    let _ = io::Write::flush(p.get_mut());
+                    crate::messages::eprint_gnu_binary_match(path);
+                    return Ok(SearchResult::new(true, None));
+                }
+                let mut sink = p.sink_with_path(matcher, path);
+                let mut wrapped =
+                    BinaryNoticeSink { inner: &mut sink, nul_offset };
+                searcher.replay_matched_iter(
+                    iter(),
+                    total_bytes,
+                    &mut wrapped,
+                )?;
+                return Ok(SearchResult::new(
+                    sink.has_match(),
+                    sink.stats().cloned(),
+                ));
+            }
             let mut sink = p.sink_with_path(matcher, path);
             searcher.replay_matched_iter(iter(), total_bytes, &mut sink)?;
             Ok(SearchResult::new(sink.has_match(), sink.stats().cloned()))
@@ -633,9 +990,15 @@ fn replay_with_concrete_matcher<M: Matcher, W: WriteColor>(
         Printer::Summary(ref mut p) => {
             let mut sink = p.sink_with_path(matcher, path);
             if let Some(cnt) = precounted {
-                searcher.finish_sink_only(total_bytes, &mut sink, |s| s.add_precounted_matches(cnt))?;
+                searcher.finish_sink_only(total_bytes, &mut sink, |s| {
+                    s.add_precounted_matches(cnt)
+                })?;
             } else {
-                searcher.replay_matched_iter(iter(), total_bytes, &mut sink)?;
+                searcher.replay_matched_iter(
+                    iter(),
+                    total_bytes,
+                    &mut sink,
+                )?;
             }
             Ok(SearchResult::new(sink.has_match(), sink.stats().cloned()))
         }

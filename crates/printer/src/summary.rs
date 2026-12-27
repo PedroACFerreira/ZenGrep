@@ -628,7 +628,9 @@ impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> {
                                         sep_buf = [t];
                                         &sep_buf
                                     }
-                                    None => &self.summary.config.separator_field,
+                                    None => {
+                                        &self.summary.config.separator_field
+                                    }
                                 };
                             (true, p.as_display_bytes(), sep)
                         }
@@ -684,8 +686,9 @@ impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> {
             {
                 let mut wtr = self.summary.wtr.borrow_mut();
                 if !wtr.supports_color() && !wtr.supports_hyperlinks() {
-                    return wtr
-                        .write_all(self.path.as_ref().unwrap().as_display_bytes());
+                    return wtr.write_all(
+                        self.path.as_ref().unwrap().as_display_bytes(),
+                    );
                 }
             }
             let status = self.start_hyperlink()?;

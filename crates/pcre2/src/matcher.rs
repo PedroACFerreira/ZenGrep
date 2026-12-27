@@ -178,16 +178,13 @@ impl RegexMatcherBuilder {
                 || hoisted_verbs.contains("(*UCP)"));
         let gnu_no_bol = if gnu_utf8_compat && !self.whole_line {
             inject_notbol_on_caret(&singlepat).map(|pat| {
-                Arc::new(GnuNoBol {
-                    builder,
-                    pat,
-                    regex: OnceLock::new(),
-                })
+                Arc::new(GnuNoBol { builder, pat, regex: OnceLock::new() })
             })
         } else {
             None
         };
-        let line_terminator = self.effective_line_terminator(patterns, gnu_compat);
+        let line_terminator =
+            self.effective_line_terminator(patterns, gnu_compat);
         Ok(RegexMatcher {
             regex,
             names,
@@ -651,7 +648,8 @@ impl Matcher for RegexMatcher {
     where
         F: FnMut(Match) -> Result<bool, E>,
     {
-        let use_gnu_invalid = self.gnu_utf8_compat && is_invalid_utf8(haystack);
+        let use_gnu_invalid =
+            self.gnu_utf8_compat && is_invalid_utf8(haystack);
         let (mut last_end, mut last_match) = (at, None);
         while last_end <= haystack.len() {
             let opt_m = if use_gnu_invalid {
@@ -803,8 +801,16 @@ fn pcre2_pattern_is_single_line_safe(pat: &str) -> bool {
                 };
                 let ok = matches!(
                     esc,
-                    b'd' | b'w' | b'h' | b'b' | b'B' | b't' | b'a' | b'e'
-                        | b'f' | b' ' | b'1'..=b'9'
+                    b'd' | b'w'
+                        | b'h'
+                        | b'b'
+                        | b'B'
+                        | b't'
+                        | b'a'
+                        | b'e'
+                        | b'f'
+                        | b' '
+                        | b'1'..=b'9'
                 ) || esc.is_ascii_punctuation();
                 if !ok {
                     return false;
@@ -823,7 +829,11 @@ fn pcre2_pattern_is_single_line_safe(pat: &str) -> bool {
                 while i < b.len() {
                     match b[i] {
                         b'\n' | b'\r' => return false,
-                        b'[' if matches!(b.get(i + 1), Some(b':' | b'.' | b'=')) => {
+                        b'[' if matches!(
+                            b.get(i + 1),
+                            Some(b':' | b'.' | b'=')
+                        ) =>
+                        {
                             return false;
                         }
                         b'\\' => {
@@ -832,8 +842,14 @@ fn pcre2_pattern_is_single_line_safe(pat: &str) -> bool {
                             };
                             let ok = matches!(
                                 esc,
-                                b'd' | b'w' | b'h' | b'b' | b't' | b'a'
-                                    | b'e' | b'f' | b' '
+                                b'd' | b'w'
+                                    | b'h'
+                                    | b'b'
+                                    | b't'
+                                    | b'a'
+                                    | b'e'
+                                    | b'f'
+                                    | b' '
                             ) || esc.is_ascii_punctuation();
                             if !ok {
                                 return false;
@@ -944,24 +960,53 @@ mod tests {
             Some(r"(?:(?<!\A)^)foo|[^^]|\^|\Q^bar\E|(?#^)|(?^i:(?:(?<!\A)^)baz)".to_string())
         );
 
-        assert_eq!(RegexMatcher::new(r"foo\d+").unwrap().line_terminator(), None);
         assert_eq!(
-            RegexMatcher::new_line_matcher(r"^foo_\d+$").unwrap().line_terminator(),
+            RegexMatcher::new(r"foo\d+").unwrap().line_terminator(),
+            None
+        );
+        assert_eq!(
+            RegexMatcher::new_line_matcher(r"^foo_\d+$")
+                .unwrap()
+                .line_terminator(),
             Some(LineTerminator::byte(b'\n')),
         );
-        for unsafe_pat in [r"foo\s+bar", r"[^a]+", r"\Afoo", r".*o(?!.*\s)", "a\nb"] {
-            assert_eq!(RegexMatcher::new_line_matcher(unsafe_pat).unwrap().line_terminator(), None);
+        for unsafe_pat in
+            [r"foo\s+bar", r"[^a]+", r"\Afoo", r".*o(?!.*\s)", "a\nb"]
+        {
+            assert_eq!(
+                RegexMatcher::new_line_matcher(unsafe_pat)
+                    .unwrap()
+                    .line_terminator(),
+                None
+            );
         }
         assert_eq!(
-            RegexMatcherBuilder::new().multi_line(true).dotall(true).line_terminator(Some(b'\n')).build(r"foo.+bar").unwrap().line_terminator(),
+            RegexMatcherBuilder::new()
+                .multi_line(true)
+                .dotall(true)
+                .line_terminator(Some(b'\n'))
+                .build(r"foo.+bar")
+                .unwrap()
+                .line_terminator(),
             None,
         );
         assert_eq!(
-            RegexMatcherBuilder::new().multi_line(true).crlf(true).line_terminator(Some(b'\n')).build(r"foo$").unwrap().line_terminator(),
+            RegexMatcherBuilder::new()
+                .multi_line(true)
+                .crlf(true)
+                .line_terminator(Some(b'\n'))
+                .build(r"foo$")
+                .unwrap()
+                .line_terminator(),
             None,
         );
         assert_eq!(
-            RegexMatcherBuilder::new().fixed_strings(true).line_terminator(Some(b'\n')).build("literal needle").unwrap().line_terminator(),
+            RegexMatcherBuilder::new()
+                .fixed_strings(true)
+                .line_terminator(Some(b'\n'))
+                .build("literal needle")
+                .unwrap()
+                .line_terminator(),
             Some(LineTerminator::byte(b'\n')),
         );
     }

@@ -97,7 +97,9 @@ unsafe fn find_raw_avx512(
                 return Some(cur.add(BYTES + m1.trailing_zeros() as usize));
             }
             if m2 != 0 {
-                return Some(cur.add(2 * BYTES + m2.trailing_zeros() as usize));
+                return Some(
+                    cur.add(2 * BYTES + m2.trailing_zeros() as usize),
+                );
             }
             return Some(cur.add(3 * BYTES + m3.trailing_zeros() as usize));
         }
@@ -354,7 +356,8 @@ impl One {
         let (mut cur, mut count) = (start, 0usize);
 
         while end.distance(cur) >= LOOP_BYTES {
-            let m0 = _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(cur.cast()), v1);
+            let m0 =
+                _mm512_cmpeq_epi8_mask(_mm512_loadu_si512(cur.cast()), v1);
             let m1 = _mm512_cmpeq_epi8_mask(
                 _mm512_loadu_si512(cur.add(BYTES).cast()),
                 v1,

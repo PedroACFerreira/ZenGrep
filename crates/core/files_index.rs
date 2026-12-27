@@ -4,7 +4,10 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     io,
-    os::{fd::AsRawFd, unix::ffi::OsStrExt},
+    os::{
+        fd::AsRawFd,
+        unix::{ffi::OsStrExt, fs::FileExt},
+    },
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -16,14 +19,17 @@ use std::{
 use crate::flags::{SortModeKind, cmp_ts_only, extract_sort_timestamp};
 
 use super::{
-    DiskDirRec, DiskFileRec, FILE_FLAG_SYMLINK, FxHashMap,
-    HDR_FLAG_NO_MULTI_HARDLINK, HiArgs, IndexMode, IndexTarget, LoadedIndex, OwnedDirFd,
-    CachedRepoState, QueryScope, build_index_for_root, for_each_dot_git_supplement,
-    dir_has_untracked_ignore_or_nested_git, dir_rel_cptr, dir_stat_is_rx, fstatat_dir,
-    promote_to_enclosing_git_root, rel_within_sub, resolve_and_gate_root_scope,
-    resolve_index_for_target_cached, should_trigger_async_refresh,
-    spawn_background_index_build,
-    zidx_scope::{ScopedTargetIndex, dir_allowed_by_globs, is_rel_or_descendant, truncate_path},
+    CachedRepoState, DiskDirRec, DiskFileRec, FILE_FLAG_SYMLINK, FxHashMap,
+    HiArgs, IndexMode, IndexTarget, LoadedIndex, OwnedDirFd, QueryScope,
+    build_index_for_root, dir_has_untracked_ignore_or_nested_git,
+    dir_rel_cptr, dir_stat_is_rx, for_each_dot_git_supplement, fstatat_dir,
+    promote_to_enclosing_git_root, rel_within_sub,
+    resolve_and_gate_root_scope, resolve_index_for_target_cached,
+    should_trigger_async_refresh, spawn_background_index_build,
+    zidx_scope::{
+        ScopedTargetIndex, dir_allowed_by_globs, is_rel_or_descendant,
+        truncate_path,
+    },
     zidx_vfs::{ParentDirFd, open_indexed_dir_guard, run_scoped_workers},
 };
 
@@ -43,7 +49,9 @@ impl BufferedPathEmitter {
         use termcolor::WriteColor as _;
         let bufwtr = args.buffer_writer();
         let mut printer = args.path_printer_builder().build(bufwtr.buffer());
-        let raw_terminator = args.raw_path_terminator().filter(|_| !printer.get_mut().supports_color());
+        let raw_terminator = args
+            .raw_path_terminator()
+            .filter(|_| !printer.get_mut().supports_color());
         Self {
             bufwtr,
             printer,
@@ -68,7 +76,9 @@ impl BufferedPathEmitter {
 
     #[inline]
     fn flush_if_needed(&mut self) -> anyhow::Result<bool> {
-        if !self.can_batch || self.printer.get_mut().as_slice().len() >= 64 * 1024 {
+        if !self.can_batch
+            || self.printer.get_mut().as_slice().len() >= 64 * 1024
+        {
             if let Err(err) = self.bufwtr.print(self.printer.get_mut()) {
                 return self.handle_err(err);
             }
@@ -85,41 +95,26 @@ impl BufferedPathEmitter {
             return Ok(false);
         }
         if let Some(term) = self.raw_terminator {
-            let buf = self.printer.get_mut();
-            let _ = io::Write::write_all(buf, path.as_os_str().as_bytes());
-            let _ = io::Write::write_all(buf, &[term]);
-        } else if let Err(err) = self.printer.write(path) {
+            return self.emit_raw(&[path.as_os_str().as_bytes(), &[term]]);
+        }
+        if let Err(err) = self.printer.write(path) {
             return self.handle_err(err);
         }
         self.flush_if_needed()
     }
 
+    /// Writes `parts` verbatim as one more path, or as a run of finished lines.
     #[inline]
-    fn emit_raw_dir_and_name(&mut self, dir_base: &[u8], name: &[u8], term: u8) -> anyhow::Result<bool> {
+    fn emit_raw(&mut self, parts: &[&[u8]]) -> anyhow::Result<bool> {
         self.matched = true;
         if self.quit_after_match {
             self.done_early = true;
             return Ok(false);
         }
         let buf = self.printer.get_mut();
-        if !dir_base.is_empty() {
-            let _ = io::Write::write_all(buf, dir_base);
-            if !dir_base.ends_with(b"/") {
-                let _ = io::Write::write_all(buf, b"/");
-            }
+        for part in parts {
+            let _ = io::Write::write_all(buf, part);
         }
-        let _ = io::Write::write_all(buf, name);
-        let _ = io::Write::write_all(buf, &[term]);
-        self.flush_if_needed()
-    }
-
-    #[inline]
-    fn emit_raw_chunk(&mut self, chunk: &[u8]) -> anyhow::Result<bool> {
-        if chunk.is_empty() {
-            return Ok(true);
-        }
-        self.matched = true;
-        let _ = io::Write::write_all(self.printer.get_mut(), chunk);
         self.flush_if_needed()
     }
 
@@ -151,11 +146,17 @@ fn build_compact_readdir_map(abs_dir: &Path) -> FxHashMap<(u64, u32), u32> {
     let mut m: FxHashMap<(u64, u32), u32> = FxHashMap::default();
     let Ok(dir_file) = File::open(abs_dir) else { return m };
     let mut idx = 0usize;
-    let _ = super::zidx_vfs::for_each_dir_entry_fd(dir_file.as_raw_fd(), |cname, _| {
-        m.insert(compact_name_key(cname.to_bytes()), idx.min((u32::MAX - 4) as usize) as u32);
-        idx += 1;
-        std::ops::ControlFlow::Continue::<()>(())
-    });
+    let _ = super::zidx_vfs::for_each_dir_entry_fd(
+        dir_file.as_raw_fd(),
+        |cname, _| {
+            m.insert(
+                compact_name_key(cname.to_bytes()),
+                idx.min((u32::MAX - 4) as usize) as u32,
+            );
+            idx += 1;
+            std::ops::ControlFlow::Continue::<()>(())
+        },
+    );
     m
 }
 
@@ -214,7 +215,8 @@ fn break_timestamp_ties_by_readdir<E, K: Eq>(
     if !entries.windows(2).any(|w| ts_of(&w[0]) == ts_of(&w[1])) {
         return;
     }
-    let mut cache: HashMap<PathBuf, FxHashMap<(u64, u32), u32>> = HashMap::new();
+    let mut cache: HashMap<PathBuf, FxHashMap<(u64, u32), u32>> =
+        HashMap::new();
     let mut i = 0usize;
     while i < entries.len() {
         let mut j = i + 1;
@@ -225,23 +227,39 @@ fn break_timestamp_ties_by_readdir<E, K: Eq>(
             entries[i..j].sort_by_cached_key(|ent| {
                 let mut p = PathBuf::new();
                 fill_path(ent, &mut p);
-                (step_of(ent), compute_readdir_rank_key(&p, cwd, &mut cache), p)
+                (
+                    step_of(ent),
+                    compute_readdir_rank_key(&p, cwd, &mut cache),
+                    p,
+                )
             });
         }
         i = j;
     }
 }
 
-fn read_path_timestamp(p: &Path, cwd: &Path, kind: SortModeKind) -> Option<SystemTime> {
-    let res = if p.is_absolute() { fs::metadata(p) } else { fs::metadata(cwd.join(p)) };
+fn read_path_timestamp(
+    p: &Path,
+    cwd: &Path,
+    kind: SortModeKind,
+) -> Option<SystemTime> {
+    let res = if p.is_absolute() {
+        fs::metadata(p)
+    } else {
+        fs::metadata(cwd.join(p))
+    };
     res.and_then(|m| extract_sort_timestamp(&m, kind)).ok()
 }
 
 #[inline]
 fn libc_sort_ts(st: &libc::stat, kind: SortModeKind) -> (i64, i32) {
     match kind {
-        SortModeKind::LastModified => (i64::from(st.st_mtime), st.st_mtime_nsec as i32),
-        SortModeKind::LastAccessed => (i64::from(st.st_atime), st.st_atime_nsec as i32),
+        SortModeKind::LastModified => {
+            (i64::from(st.st_mtime), st.st_mtime_nsec as i32)
+        }
+        SortModeKind::LastAccessed => {
+            (i64::from(st.st_atime), st.st_atime_nsec as i32)
+        }
         SortModeKind::Created | SortModeKind::Path => unreachable!(),
     }
 }
@@ -255,8 +273,13 @@ fn stat_path_sec_nsec(
     kind: SortModeKind,
 ) -> Option<(i64, i32)> {
     let bytes = p.as_os_str().as_bytes();
-    if bytes == b"." || bytes == b".." || (cwd_fd < 0 && !bytes.starts_with(b"/")) {
-        let d = read_path_timestamp(p, cwd, kind)?.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    if bytes == b"."
+        || bytes == b".."
+        || (cwd_fd < 0 && !bytes.starts_with(b"/"))
+    {
+        let d = read_path_timestamp(p, cwd, kind)?
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()?;
         return Some((d.as_secs() as i64, d.subsec_nanos() as i32));
     }
     cache.fstatat(p).map(|st| libc_sort_ts(&st, kind))
@@ -271,7 +294,8 @@ fn sort_paths_with_stamper<T: Ord + Copy + Send>(
     stamp_chunk: impl Fn(&[PathBuf]) -> Vec<Option<T>> + Sync,
 ) {
     let times: Vec<Option<T>> = if out_paths.len() >= 128 && n_workers > 1 {
-        let chunks: Vec<&[PathBuf]> = out_paths.chunks(out_paths.len().div_ceil(n_workers)).collect();
+        let chunks: Vec<&[PathBuf]> =
+            out_paths.chunks(out_paths.len().div_ceil(n_workers)).collect();
         let slots: Vec<Mutex<Vec<Option<T>>>> =
             (0..chunks.len()).map(|_| Mutex::new(Vec::new())).collect();
         let next_c = AtomicUsize::new(0);
@@ -288,12 +312,13 @@ fn sort_paths_with_stamper<T: Ord + Copy + Send>(
     } else {
         stamp_chunk(out_paths)
     };
-    let mut stamped: Vec<(PathBuf, Option<T>, u16)> = std::mem::take(out_paths)
-        .into_iter()
-        .zip(times)
-        .enumerate()
-        .map(|(i, (p, ts))| (p, ts, step_ids.get(i).copied().unwrap_or(0)))
-        .collect();
+    let mut stamped: Vec<(PathBuf, Option<T>, u16)> =
+        std::mem::take(out_paths)
+            .into_iter()
+            .zip(times)
+            .enumerate()
+            .map(|(i, (p, ts))| (p, ts, step_ids.get(i).copied().unwrap_or(0)))
+            .collect();
 
     stamped.sort_by(|(_, t1, _), (_, t2, _)| cmp_ts_only(t1, t2, reverse));
     break_timestamp_ties_by_readdir(
@@ -328,22 +353,42 @@ fn sort_path_vec_by_mode(
         }
         return;
     }
-    if matches!(kind, SortModeKind::LastModified | SortModeKind::LastAccessed) {
+    if matches!(kind, SortModeKind::LastModified | SortModeKind::LastAccessed)
+    {
         let cwd_file = File::open(cwd).ok();
         let cwd_fd = cwd_file.as_ref().map_or(-1, |f| f.as_raw_fd());
-        sort_paths_with_stamper(out_paths, step_ids, cwd, reverse, n_workers, |chunk| {
-            let mut cache = ParentDirFd::new(cwd_fd);
-            chunk.iter().map(|p| stat_path_sec_nsec(&mut cache, p, cwd, cwd_fd, kind)).collect()
-        });
+        sort_paths_with_stamper(
+            out_paths,
+            step_ids,
+            cwd,
+            reverse,
+            n_workers,
+            |chunk| {
+                let mut cache = ParentDirFd::new(cwd_fd);
+                chunk
+                    .iter()
+                    .map(|p| {
+                        stat_path_sec_nsec(&mut cache, p, cwd, cwd_fd, kind)
+                    })
+                    .collect()
+            },
+        );
         return;
     }
-    sort_paths_with_stamper(out_paths, step_ids, cwd, reverse, n_workers, |chunk| {
-        chunk.iter().map(|p| read_path_timestamp(p, cwd, kind)).collect()
-    });
+    sort_paths_with_stamper(
+        out_paths,
+        step_ids,
+        cwd,
+        reverse,
+        n_workers,
+        |chunk| {
+            chunk.iter().map(|p| read_path_timestamp(p, cwd, kind)).collect()
+        },
+    );
 }
 
-/// Bulk-loads the file table and name pool in one checksummed read each, so every later
-/// per-directory lookup is served from memory.
+/// Checksum-verifies the whole file table and name pool up front, so later per-directory lookups
+/// cannot fail halfway through the output.
 fn verify_files_meta_spans(idx: &LoadedIndex) -> bool {
     idx.try_files().is_some() && idx.try_pool().is_some()
 }
@@ -405,10 +450,16 @@ fn cmp_ext_ranks(p1: &[u32], r1: u32, p2: &[u32], r2: u32) -> Ordering {
 
 #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.hot.zrg_search"))]
 #[inline(never)]
-pub(crate) fn try_files_indexed(args: &HiArgs) -> anyhow::Result<Option<bool>> {
-    let Some(targets) = args.eligible_files_index_targets() else { return Ok(None) };
+pub(crate) fn try_files_indexed(
+    args: &HiArgs,
+) -> anyhow::Result<Option<bool>> {
+    let Some(targets) = args.eligible_files_index_targets() else {
+        return Ok(None);
+    };
     if super::zidx_codec::global_excludes_follow_cwd(args.cwd(), targets) {
-        crate::telemetry::record_index_miss(crate::telemetry::MISS_IGNORE_FILE);
+        crate::telemetry::record_index_miss(
+            crate::telemetry::MISS_IGNORE_FILE,
+        );
         return Ok(None);
     }
     let direct_sort_ok = match args.sort_mode() {
@@ -424,40 +475,41 @@ pub(crate) fn try_files_indexed(args: &HiArgs) -> anyhow::Result<Option<bool>> {
         && !args.quit_after_match()
     {
         let mut emitter = BufferedPathEmitter::new(args);
-        if emitter.can_batch && let Some(term) = emitter.raw_terminator {
-            let mut replies = Vec::with_capacity(targets.len());
-            let mut all_ok = true;
-            for t in targets {
-                let IndexTarget::Dir { user_root, canon_root } = t else { unreachable!() };
-                match super::watch_daemon::try_direct_watcher_files(args, user_root, canon_root, term) {
-                    Some(r) => replies.push(r),
-                    None => {
-                        all_ok = false;
-                        break;
-                    }
-                }
-            }
-            if all_ok {
-                let mut any_nonempty = false;
-                for reply in &replies {
-                    let payload = &reply[9..];
-                    if !payload.is_empty() {
-                        any_nonempty = true;
-                    }
-                    for chunk in payload.chunks(64 * 1024) {
-                        if !emitter.emit_raw_chunk(chunk)? {
-                            break;
+        if emitter.can_batch
+            && let Some(term) = emitter.raw_terminator
+        {
+            // Every target's complete listing is in hand before the first byte is printed.
+            let listings: Option<Vec<(File, u64)>> = targets
+                .iter()
+                .map(|t| {
+                    let IndexTarget::Dir { user_root, canon_root } = t else {
+                        unreachable!()
+                    };
+                    super::watch_daemon::try_direct_watcher_files(
+                        args, user_root, canon_root, term,
+                    )
+                })
+                .collect();
+            if let Some(listings) = listings {
+                let mut chunk = vec![0u8; 64 * 1024];
+                'print: for (listing, len) in &listings {
+                    let mut at = 0u64;
+                    while at < *len {
+                        let n = (len - at).min(chunk.len() as u64) as usize;
+                        listing.read_exact_at(&mut chunk[..n], at)?;
+                        if !emitter.emit_raw(&[&chunk[..n]])? {
+                            break 'print;
                         }
-                    }
-                    if emitter.done_early {
-                        break;
+                        at += n as u64;
                     }
                 }
                 if !emitter.done_early {
                     emitter.finish()?;
                 }
-                crate::telemetry::record_engine_path(crate::telemetry::PATH_FILES_INDEXED);
-                return Ok(Some(any_nonempty));
+                crate::telemetry::record_engine_path(
+                    crate::telemetry::PATH_FILES_INDEXED,
+                );
+                return Ok(Some(emitter.matched));
             }
         }
     }
@@ -470,11 +522,17 @@ pub(crate) fn try_files_indexed(args: &HiArgs) -> anyhow::Result<Option<bool>> {
         match target {
             IndexTarget::ExplicitFile { user_path } => {
                 has_explicit_files = true;
-                verified_steps.push(VerifiedFilesStep::ExplicitFile(user_path.clone()));
+                verified_steps
+                    .push(VerifiedFilesStep::ExplicitFile(user_path.clone()));
             }
             IndexTarget::Dir { user_root, canon_root } => {
-                let Some(vroot) =
-                    verify_files_root_plan(args, user_root, canon_root, &mut cached_idx, &mut cached_repo)?
+                let Some(vroot) = verify_files_root_plan(
+                    args,
+                    user_root,
+                    canon_root,
+                    &mut cached_idx,
+                    &mut cached_repo,
+                )?
                 else {
                     return Ok(None);
                 };
@@ -483,7 +541,8 @@ pub(crate) fn try_files_indexed(args: &HiArgs) -> anyhow::Result<Option<bool>> {
         }
     }
 
-    let has_whitelist_globs = !args.globs().is_empty() && args.globs().num_whitelists() > 0;
+    let has_whitelist_globs =
+        !args.globs().is_empty() && args.globs().num_whitelists() > 0;
     let no_wl_skipped = !has_whitelist_globs
         || verified_steps.iter().all(|st| {
             matches!(st, VerifiedFilesStep::Dir(vr) if !vr.query_scope(args).has_any_whitelisted_skipped_file())
@@ -503,7 +562,7 @@ pub(crate) fn try_files_indexed(args: &HiArgs) -> anyhow::Result<Option<bool>> {
                             VerifiedFilesStep::Dir(vr)
                                 if vr.changed_dir_indices.is_empty()
                                     && !vr.scoped.supplement_dot_git
-                                    && verify_files_root_merkle_and_depth(vr)
+                                    && verify_files_meta_spans(&vr.scoped.idx)
                         )
                     })
                 {
@@ -512,22 +571,33 @@ pub(crate) fn try_files_indexed(args: &HiArgs) -> anyhow::Result<Option<bool>> {
                     });
                 }
             } else if verified_steps.len() == 1
-                && matches!(args.sort_mode(), Some((SortModeKind::LastModified | SortModeKind::LastAccessed, _)))
+                && matches!(
+                    args.sort_mode(),
+                    Some((
+                        SortModeKind::LastModified
+                            | SortModeKind::LastAccessed,
+                        _
+                    ))
+                )
                 && let VerifiedFilesStep::Dir(ref vr) = verified_steps[0]
                 && vr.changed_dir_indices.is_empty()
                 && !vr.scoped.supplement_dot_git
             {
                 let (kind, reverse) = args.sort_mode().unwrap();
-                if let Some(m) = execute_compact_time_sort_root(args, vr, kind, reverse)? {
-                    crate::telemetry::record_engine_path(crate::telemetry::PATH_FILES_INDEXED);
+                if let Some(m) =
+                    execute_compact_time_sort_root(args, vr, kind, reverse)?
+                {
+                    crate::telemetry::record_engine_path(
+                        crate::telemetry::PATH_FILES_INDEXED,
+                    );
                     return Ok(Some(m));
                 }
             }
         }
     }
 
-    let per_root_asc_sort =
-        verified_steps.len() > 1 && matches!(args.sort_mode(), Some((SortModeKind::Path, false)));
+    let per_root_asc_sort = verified_steps.len() > 1
+        && matches!(args.sort_mode(), Some((SortModeKind::Path, false)));
     let (mut all_out_paths, mut step_ids) = (Vec::new(), Vec::new());
     for (step_idx, st) in verified_steps.into_iter().enumerate() {
         let sid = step_idx as u16;
@@ -538,7 +608,14 @@ pub(crate) fn try_files_indexed(args: &HiArgs) -> anyhow::Result<Option<bool>> {
             }
             VerifiedFilesStep::Dir(vr) => {
                 let start_idx = all_out_paths.len();
-                if execute_verified_files_root(args, vr, false, &mut all_out_paths)?.is_none() {
+                if execute_verified_files_root(
+                    args,
+                    vr,
+                    false,
+                    &mut all_out_paths,
+                )?
+                .is_none()
+                {
                     return Ok(None);
                 }
                 step_ids.resize(all_out_paths.len(), sid);
@@ -551,11 +628,16 @@ pub(crate) fn try_files_indexed(args: &HiArgs) -> anyhow::Result<Option<bool>> {
 
     let mut emitter = BufferedPathEmitter::new(args);
     if !all_out_paths.is_empty() {
-        if !per_root_asc_sort
-            && let Some((kind, reverse)) = args.sort_mode()
-        {
+        if !per_root_asc_sort && let Some((kind, reverse)) = args.sort_mode() {
             let n_workers = 16.min(args.intra_file_threads().max(1)).max(1);
-            sort_path_vec_by_mode(&mut all_out_paths, &step_ids, args.cwd(), kind, reverse, n_workers);
+            sort_path_vec_by_mode(
+                &mut all_out_paths,
+                &step_ids,
+                args.cwd(),
+                kind,
+                reverse,
+                n_workers,
+            );
         }
         for disp in &all_out_paths {
             if !emitter.emit(disp)? {
@@ -583,7 +665,12 @@ fn verify_files_root_plan(
     cached_repo: &mut Option<CachedRepoState>,
 ) -> anyhow::Result<Option<VerifiedFilesRoot>> {
     if args.index_mode() == IndexMode::Force
-        && resolve_index_for_target_cached(canon_root, args.hidden(), cached_idx).is_none()
+        && resolve_index_for_target_cached(
+            canon_root,
+            args.hidden(),
+            cached_idx,
+        )
+        .is_none()
     {
         let build_target = promote_to_enclosing_git_root(canon_root);
         build_index_for_root(&build_target, args.intra_file_threads())?;
@@ -591,13 +678,19 @@ fn verify_files_root_plan(
         *cached_repo = None;
     }
 
-    let Some(scoped) = resolve_and_gate_root_scope(args, user_root, canon_root, cached_idx) else {
+    let Some(scoped) =
+        resolve_and_gate_root_scope(args, user_root, canon_root, cached_idx)
+    else {
         return Ok(None);
     };
     let qsc = scoped.query_scope(args, user_root);
 
-    let Some(repo_state) = CachedRepoState::get_or_verify(cached_repo, &scoped.idx, &scoped.idx_root, || Some((Vec::new(), false)))
-    else {
+    let Some(repo_state) = CachedRepoState::get_or_verify(
+        cached_repo,
+        &scoped.idx,
+        &scoped.idx_root,
+        || Some((Vec::new(), false)),
+    ) else {
         return Ok(None);
     };
     let root_fd = repo_state.root_dir_file.as_raw_fd();
@@ -605,19 +698,25 @@ fn verify_files_root_plan(
     let known_ig_rels = &repo_state.known_ig_rels;
 
     const MAX_LIVE_DELTA_DIRS: usize = 128;
-    let skip_hidden_dirs =
-        !args.hidden() && (args.globs().is_empty() || args.globs().num_whitelists() == 0);
+    let skip_hidden_dirs = !args.hidden()
+        && (args.globs().is_empty() || args.globs().num_whitelists() == 0);
 
     let mut changed_dir_indices = HashSet::new();
     let (mut saw_deleted_entry, mut scoped_dir_count) = (false, 0usize);
-    let (mut watcher_clean, mut watcher_dirty, mut should_spawn_watcher) = (false, None, false);
+    let (mut watcher_clean, mut watcher_dirty, mut should_spawn_watcher) =
+        (false, None, false);
     if args.watch_enabled()
         && !args.follow()
-        && (scoped.idx.hdr.flags & HDR_FLAG_NO_MULTI_HARDLINK) != 0
+        && scoped.idx.verify_multi_hardlink_files()
     {
-        match super::watch_daemon::query_repo_status(&scoped.idx_root, &scoped.idx) {
+        match super::watch_daemon::query_repo_status(
+            &scoped.idx_root,
+            &scoped.idx,
+        ) {
             super::watch_daemon::WatchStatus::Clean => watcher_clean = true,
-            super::watch_daemon::WatchStatus::DirtyDirs(dirty) if dirty.len() <= MAX_LIVE_DELTA_DIRS => {
+            super::watch_daemon::WatchStatus::DirtyDirs(dirty)
+                if dirty.len() <= MAX_LIVE_DELTA_DIRS =>
+            {
                 watcher_dirty = Some(dirty);
             }
             super::watch_daemon::WatchStatus::DirtyDirs(_) => {}
@@ -626,15 +725,19 @@ fn verify_files_root_plan(
             }
         }
     }
-    if !watcher_clean && !qsc.verify_ancestors_and_symlinks(known_ig_rels, skip_hidden_dirs) {
+    if !watcher_clean
+        && !qsc.verify_ancestors_and_symlinks(known_ig_rels, skip_hidden_dirs)
+    {
         return Ok(None);
     }
 
     let dirs = scoped.idx.dirs();
     let need_full_stat = !watcher_clean && watcher_dirty.is_none();
-    let mut scoped_dis = Vec::with_capacity(if need_full_stat { dirs.len() } else { 0 });
+    let mut scoped_dis =
+        Vec::with_capacity(if need_full_stat { dirs.len() } else { 0 });
     for (di, drec) in dirs.iter().enumerate() {
-        let Ok(local_opt) = qsc.scoped_dir_local_rel(drec, skip_hidden_dirs) else {
+        let Ok(local_opt) = qsc.scoped_dir_local_rel(drec, skip_hidden_dirs)
+        else {
             return Ok(None);
         };
         if local_opt.is_some() {
@@ -665,7 +768,8 @@ fn verify_files_root_plan(
             return Err(());
         }
         if !drec.matches_libc_dir(&st) {
-            let dfd = open_indexed_dir_guard(&scoped.idx, root_fd, drec).ok_or(())?;
+            let dfd =
+                open_indexed_dir_guard(&scoped.idx, root_fd, drec).ok_or(())?;
             if dir_has_untracked_ignore_or_nested_git(
                 &scoped.idx,
                 &scoped.idx_root,
@@ -683,7 +787,11 @@ fn verify_files_root_plan(
     if let Some(dirty) = watcher_dirty {
         for di in dirty {
             let Some(drec) = dirs.get(di as usize) else { return Ok(None) };
-            let Ok(local_opt) = qsc.scoped_dir_local_rel(drec, skip_hidden_dirs) else { return Ok(None) };
+            let Ok(local_opt) =
+                qsc.scoped_dir_local_rel(drec, skip_hidden_dirs)
+            else {
+                return Ok(None);
+            };
             if local_opt.is_some() {
                 scoped_dis.push(di);
             }
@@ -692,7 +800,8 @@ fn verify_files_root_plan(
     if scoped_dis.len() >= 256 {
         let max_t = args.intra_file_threads().max(args.threads()).max(1);
         let n_workers = (scoped_dis.len() / 256).clamp(2, 8).min(max_t);
-        let (abort, next_i, n_changed) = (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0));
+        let (abort, next_i, n_changed) =
+            (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0));
         let found: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
         run_scoped_workers(n_workers, 64 * 1024, || {
             let mut local = Vec::new();
@@ -701,10 +810,13 @@ fn verify_files_root_plan(
                 if base >= scoped_dis.len() {
                     break;
                 }
-                for &di in &scoped_dis[base..(base + 16).min(scoped_dis.len())] {
+                for &di in &scoped_dis[base..(base + 16).min(scoped_dis.len())]
+                {
                     match stat_one_dir(di) {
                         Ok(Some(hit)) => {
-                            if n_changed.fetch_add(1, AtomicOrdering::Relaxed) >= MAX_LIVE_DELTA_DIRS {
+                            if n_changed.fetch_add(1, AtomicOrdering::Relaxed)
+                                >= MAX_LIVE_DELTA_DIRS
+                            {
                                 abort.store(true, AtomicOrdering::Relaxed);
                                 break;
                             }
@@ -745,7 +857,9 @@ fn verify_files_root_plan(
         }
     }
 
-    if args.max_depth().is_some() && (!changed_dir_indices.is_empty() || saw_deleted_entry) {
+    if args.max_depth().is_some()
+        && (!changed_dir_indices.is_empty() || saw_deleted_entry)
+    {
         return Ok(bail_stale_files_zidx(&scoped.idx_root));
     }
 
@@ -770,7 +884,12 @@ fn execute_verified_files_root(
     allow_stream_direct: bool,
     out_paths: &mut Vec<PathBuf>,
 ) -> anyhow::Result<Option<bool>> {
-    let Some(all_files) = vr.scoped.idx.try_files().filter(|_| vr.scoped.idx.try_pool().is_some()) else {
+    let Some(all_files) = vr
+        .scoped
+        .idx
+        .try_files()
+        .filter(|_| vr.scoped.idx.try_pool().is_some())
+    else {
         return Ok(None);
     };
     let mut saw_deleted_entry = vr.saw_deleted_entry;
@@ -780,31 +899,46 @@ fn execute_verified_files_root(
     let dirs = idx.dirs();
     let num_files = idx.num_files();
     let max_fs = args.max_filesize();
-    let globs_and_types_empty = args.effective_globs_empty() && args.types().is_empty();
+    let globs_and_types_empty =
+        args.effective_globs_empty() && args.types().is_empty();
     let exact_suffix_fast = args.exact_watcher_wildcard_suffixes().is_some();
-    let has_whitelist_globs = !args.globs().is_empty() && args.globs().num_whitelists() > 0;
-    let has_wl_skipped = has_whitelist_globs && qsc.has_any_whitelisted_skipped_file();
+    let has_whitelist_globs =
+        !args.globs().is_empty() && args.globs().num_whitelists() > 0;
+    let has_wl_skipped =
+        has_whitelist_globs && qsc.has_any_whitelisted_skipped_file();
     let skip_hidden_dirs = !args.hidden() && !has_whitelist_globs;
 
     // Pre-resolve `changed_dir_indices` before streaming unchanged files to stdout so
     // any `-L` symlink fallback (`Ok(None)`) happens before emitting a single byte.
-    let (mut pre_delta_paths, mut walked_emitted) = (Vec::new(), HashSet::new());
+    let (mut pre_delta_paths, mut walked_emitted) =
+        (Vec::new(), HashSet::new());
     if !vr.changed_dir_indices.is_empty() {
-        let mut sorted_changed: Vec<u32> = vr.changed_dir_indices.iter().copied().collect();
+        let mut sorted_changed: Vec<u32> =
+            vr.changed_dir_indices.iter().copied().collect();
         sorted_changed.sort_unstable();
-        let Some(delta) = qsc.resolve_dirty_dirs_delta(root_fd, &sorted_changed, true, |local_rel, from_walk| {
-            let disp = qsc.display_path(local_rel);
-            if from_walk && has_wl_skipped {
-                walked_emitted.insert(disp.clone());
-            }
-            pre_delta_paths.push(disp);
-            true
-        }) else {
+        let Some(delta) = qsc.resolve_dirty_dirs_delta(
+            root_fd,
+            &sorted_changed,
+            true,
+            |local_rel, from_walk| {
+                let disp = qsc.display_path(local_rel);
+                if from_walk && has_wl_skipped {
+                    walked_emitted.insert(disp.clone());
+                }
+                pre_delta_paths.push(disp);
+                true
+            },
+        ) else {
             return Ok(None);
         };
         if vr.saw_deleted_entry
             || delta.saw_new_subdir
-            || should_trigger_async_refresh(&vr.scoped.idx_root, num_files, delta.delta_files, vr.changed_dir_indices.len())
+            || should_trigger_async_refresh(
+                &vr.scoped.idx_root,
+                num_files,
+                delta.delta_files,
+                vr.changed_dir_indices.len(),
+            )
         {
             spawn_background_index_build(&vr.scoped.idx_root);
         }
@@ -817,9 +951,8 @@ fn execute_verified_files_root(
         && !args.quit_after_match()
         && vr.scoped_dir_count >= 64
         && num_files >= 8_192;
-    let collect_vec = !allow_stream_direct
-        || args.sort_mode().is_some()
-        || max_fs.is_some();
+    let collect_vec =
+        !allow_stream_direct || args.sort_mode().is_some() || max_fs.is_some();
     if collect_vec && out_paths.capacity() == 0 {
         out_paths.reserve(num_files.min(65_536));
     }
@@ -830,12 +963,14 @@ fn execute_verified_files_root(
 
     if use_parallel_slices {
         let dir_ok = |di: usize, drec: &DiskDirRec| {
-            (vr.changed_dir_indices.is_empty() || !vr.changed_dir_indices.contains(&(di as u32)))
-                && matches!(qsc.scoped_dir_local_rel(drec, skip_hidden_dirs), Ok(Some(_)))
+            (vr.changed_dir_indices.is_empty()
+                || !vr.changed_dir_indices.contains(&(di as u32)))
+                && matches!(
+                    qsc.scoped_dir_local_rel(drec, skip_hidden_dirs),
+                    Ok(Some(_))
+                )
         };
-        if !collect_vec
-            && let Some(term) = emitter.raw_terminator
-        {
+        if !collect_vec && let Some(term) = emitter.raw_terminator {
             let byte_chunks = qsc.eval_parallel_glob_slice_chunks(
                 8_192,
                 true,
@@ -859,8 +994,10 @@ fn execute_verified_files_root(
                 },
             );
             for ch in &byte_chunks {
-                if !emitter.emit_raw_chunk(ch)? {
-                    crate::telemetry::record_engine_path(crate::telemetry::PATH_FILES_INDEXED);
+                if !ch.is_empty() && !emitter.emit_raw(&[ch])? {
+                    crate::telemetry::record_engine_path(
+                        crate::telemetry::PATH_FILES_INDEXED,
+                    );
                     return Ok(Some(true));
                 }
             }
@@ -871,7 +1008,9 @@ fn execute_verified_files_root(
                 true,
                 true,
                 dir_ok,
-                |_fid, _, _, disp, out: &mut Vec<PathBuf>| out.push(disp.to_path_buf()),
+                |_fid, _, _, disp, out: &mut Vec<PathBuf>| {
+                    out.push(disp.to_path_buf())
+                },
             );
             if collect_vec {
                 for ch in path_chunks {
@@ -881,7 +1020,9 @@ fn execute_verified_files_root(
                 for ch in &path_chunks {
                     for p in ch {
                         if !emitter.emit(p)? {
-                            crate::telemetry::record_engine_path(crate::telemetry::PATH_FILES_INDEXED);
+                            crate::telemetry::record_engine_path(
+                                crate::telemetry::PATH_FILES_INDEXED,
+                            );
                             return Ok(Some(true));
                         }
                     }
@@ -893,20 +1034,30 @@ fn execute_verified_files_root(
         let check_types = !args.types().is_empty() && !exact_suffix_fast;
         let mut dir_base = PathBuf::with_capacity(192);
         for (di, drec) in dirs.iter().enumerate() {
-            if !vr.changed_dir_indices.is_empty() && vr.changed_dir_indices.contains(&(di as u32)) {
+            if !vr.changed_dir_indices.is_empty()
+                && vr.changed_dir_indices.contains(&(di as u32))
+            {
                 continue;
             }
-            let Ok(Some(local_dir_rel)) = qsc.scoped_dir_local_rel(drec, skip_hidden_dirs) else {
+            let Ok(Some(local_dir_rel)) =
+                qsc.scoped_dir_local_rel(drec, skip_hidden_dirs)
+            else {
                 continue;
             };
             if check_globs
-                && !dir_allowed_by_globs(args.globs(), &vr.user_root, qsc.has_implicit, local_dir_rel)
+                && !dir_allowed_by_globs(
+                    args.globs(),
+                    &vr.user_root,
+                    qsc.has_implicit,
+                    local_dir_rel,
+                )
             {
                 continue;
             }
 
             let dir_fd_guard = if max_fs.is_some() && drec.num_files > 0 {
-                let Some(g) = open_indexed_dir_guard(idx, root_fd, drec) else {
+                let Some(g) = open_indexed_dir_guard(idx, root_fd, drec)
+                else {
                     return Ok(None);
                 };
                 g
@@ -917,21 +1068,38 @@ fn execute_verified_files_root(
             qsc.push_dir_base(local_dir_rel, &mut dir_base);
             let base_len = dir_base.as_os_str().len();
             let start = drec.first_file as usize;
-            let Some(dir_recs) = all_files.get(start..start + drec.num_files as usize) else {
+            let Some(dir_recs) =
+                all_files.get(start..start + drec.num_files as usize)
+            else {
                 return Ok(None);
             };
             for (off_i, frec) in dir_recs.iter().enumerate() {
-                let Some(name_str) = qsc.rec_visible_name(start + off_i, frec, None, &[], req_suffixes) else {
+                let Some(name_str) =
+                    qsc.rec_visible_name(start + off_i, frec, req_suffixes)
+                else {
                     continue;
                 };
                 if let Some(limit) = max_fs {
-                    let Some(name_cptr) = idx.rec_safe_basename_cstr(frec, None, &[]) else {
+                    let Some(name_cptr) = idx.rec_basename_cstr(frec) else {
                         continue;
                     };
-                    let stat_flags =
-                        if (frec.flags & FILE_FLAG_SYMLINK) != 0 { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-                    if unsafe { libc::fstatat(dir_fd_guard.raw(), name_cptr, fst.as_mut_ptr(), stat_flags) } != 0 {
-                        if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                    let stat_flags = if (frec.flags & FILE_FLAG_SYMLINK) != 0 {
+                        0
+                    } else {
+                        libc::AT_SYMLINK_NOFOLLOW
+                    };
+                    if unsafe {
+                        libc::fstatat(
+                            dir_fd_guard.raw(),
+                            name_cptr,
+                            fst.as_mut_ptr(),
+                            stat_flags,
+                        )
+                    } != 0
+                    {
+                        if io::Error::last_os_error().raw_os_error()
+                            == Some(libc::ENOENT)
+                        {
                             saw_deleted_entry = true;
                             continue;
                         }
@@ -950,18 +1118,32 @@ fn execute_verified_files_root(
                 }
 
                 if !check_globs {
-                    if check_types && args.types().matched(Path::new(name_str), false).is_ignore() {
+                    if check_types
+                        && args
+                            .types()
+                            .matched(Path::new(name_str), false)
+                            .is_ignore()
+                    {
                         continue;
                     }
-                    if !collect_vec
-                        && let Some(term) = emitter.raw_terminator
+                    if !collect_vec && let Some(term) = emitter.raw_terminator
                     {
-                        if !emitter.emit_raw_dir_and_name(
-                            dir_base.as_os_str().as_bytes(),
+                        let dir = dir_base.as_os_str().as_bytes();
+                        let sep: &[u8] =
+                            if dir.is_empty() || dir.ends_with(b"/") {
+                                b""
+                            } else {
+                                b"/"
+                            };
+                        if !emitter.emit_raw(&[
+                            dir,
+                            sep,
                             name_str.as_bytes(),
-                            term,
-                        )? {
-                            crate::telemetry::record_engine_path(crate::telemetry::PATH_FILES_INDEXED);
+                            &[term],
+                        ])? {
+                            crate::telemetry::record_engine_path(
+                                crate::telemetry::PATH_FILES_INDEXED,
+                            );
                             return Ok(Some(true));
                         }
                         continue;
@@ -984,7 +1166,9 @@ fn execute_verified_files_root(
                 if collect_vec {
                     out_paths.push(dir_base.clone());
                 } else if !emitter.emit(&dir_base)? {
-                    crate::telemetry::record_engine_path(crate::telemetry::PATH_FILES_INDEXED);
+                    crate::telemetry::record_engine_path(
+                        crate::telemetry::PATH_FILES_INDEXED,
+                    );
                     return Ok(Some(true));
                 }
                 truncate_path(&mut dir_base, base_len);
@@ -1007,7 +1191,10 @@ fn execute_verified_files_root(
     if has_wl_skipped {
         let mut wl_err: Option<anyhow::Error> = None;
         qsc.collect_whitelisted_skipped_files(|_sf, disp| {
-            if !keep_going || (!walked_emitted.is_empty() && walked_emitted.contains(disp)) {
+            if !keep_going
+                || (!walked_emitted.is_empty()
+                    && walked_emitted.contains(disp))
+            {
                 return;
             }
             match emit_late(disp) {
@@ -1029,10 +1216,18 @@ fn execute_verified_files_root(
         keep_going = emit_late(dp)?;
     }
     if keep_going && vr.scoped.supplement_dot_git {
-        keep_going = for_each_dot_git_supplement(args, &vr.scoped.idx_root, &vr.user_root, qsc.has_implicit, &mut emit_late)?;
+        keep_going = for_each_dot_git_supplement(
+            args,
+            &vr.scoped.idx_root,
+            &vr.user_root,
+            qsc.has_implicit,
+            &mut emit_late,
+        )?;
     }
     if !keep_going {
-        crate::telemetry::record_engine_path(crate::telemetry::PATH_FILES_INDEXED);
+        crate::telemetry::record_engine_path(
+            crate::telemetry::PATH_FILES_INDEXED,
+        );
         return Ok(Some(true));
     }
 
@@ -1042,23 +1237,21 @@ fn execute_verified_files_root(
     Ok(Some(emitter.matched))
 }
 
-fn verify_files_root_merkle_and_depth(vr: &VerifiedFilesRoot) -> bool {
-    verify_files_meta_spans(&vr.scoped.idx)
-        && vr.scoped.idx.dirs().iter().all(|drec| {
-            vr.scoped.idx
-                .str_at(drec.rel_off, drec.rel_len())
-                .is_some_and(|dr| dr.bytes().filter(|&b| b == b'/').count() <= 96)
-        })
-}
-
 /// Preorder path-segment comparator: orders segments ascending (or descending when `reverse`),
 /// while always placing an ancestor directory immediately before its descendants.
 #[inline]
 pub(super) fn cmp_dir_preorder(a: &str, b: &str, reverse: bool) -> Ordering {
     let (ab, bb) = (a.as_bytes(), b.as_bytes());
-    let i = ab.iter().zip(bb).position(|(x, y)| x != y).unwrap_or(ab.len().min(bb.len()));
+    let i = ab
+        .iter()
+        .zip(bb)
+        .position(|(x, y)| x != y)
+        .unwrap_or(ab.len().min(bb.len()));
     // A segment boundary (`/` or end of string) sorts before any byte inside a segment.
-    let seg_byte = |s: &[u8]| s.get(i).map_or(0u16, |&c| if c == b'/' { 0 } else { u16::from(c) + 1 });
+    let seg_byte = |s: &[u8]| {
+        s.get(i)
+            .map_or(0u16, |&c| if c == b'/' { 0 } else { u16::from(c) + 1 })
+    };
     match (ab.get(i), bb.get(i)) {
         (None, None) => Ordering::Equal,
         (None, Some(&c)) if c == b'/' || ab.is_empty() => Ordering::Less,
@@ -1068,133 +1261,79 @@ pub(super) fn cmp_dir_preorder(a: &str, b: &str, reverse: bool) -> Ordering {
     }
 }
 
-struct SortedPathCursorCtx<'a> {
-    qsc: QueryScope<'a>,
-    dirs: &'a [DiskDirRec],
-    all_files: &'a [DiskFileRec],
-    flat: &'a [(&'a str, u32)],
-    check_globs: bool,
-    check_types: bool,
-    req_suffixes: Option<&'a [Vec<u8>]>,
+/// Visits files in `--sort path` order. `dirs` pairs every folder in scope with the caller's handle
+/// for it, `names_in` adds a folder's visible file names in any order (`None` gives up), and `emit`
+/// gets `(folder, name)` until it returns `false`.
+pub(super) fn visit_files_by_path<'a, D: Copy>(
+    dirs: &mut [(&'a str, D)],
     reverse: bool,
-    emitter: BufferedPathEmitter,
-    /// Per-depth basename slice buffers reused across sibling directories.
-    depth_bufs: Vec<Vec<&'a str>>,
-    disp_buf: PathBuf,
-}
-
-impl<'a> SortedPathCursorCtx<'a> {
-    #[inline]
-    fn emit_one(&mut self, base_len: usize, name_str: &str) -> anyhow::Result<()> {
-        self.disp_buf.push(name_str);
-        let _ = self.emitter.emit(&self.disp_buf)?;
-        truncate_path(&mut self.disp_buf, base_len);
-        Ok(())
+    mut names_in: impl FnMut(&'a str, D, &mut Vec<&'a str>) -> Option<()>,
+    mut emit: impl FnMut(&'a str, &'a str) -> bool,
+) -> Option<()> {
+    /// A folder on the current path. Its unvisited names are stored last-first, so they pop in order.
+    struct Open<'a> {
+        dir: &'a str,
+        names: Vec<&'a str>,
     }
-
-    fn emit_subtree(&mut self, prefix: &str, start: usize, end: usize, depth: usize) -> anyhow::Result<bool> {
-        if self.depth_bufs.len() <= depth {
-            self.depth_bufs.resize_with(depth + 1, Default::default);
-        }
-        let mut names = std::mem::take(&mut self.depth_bufs[depth]);
-        names.clear();
-        let res = self.emit_subtree_with(prefix, start, end, depth, &mut names);
-        self.depth_bufs[depth] = names;
-        res
+    if reverse
+        || !dirs.is_sorted_by(|a, b| {
+            cmp_dir_preorder(a.0, b.0, false) != Ordering::Greater
+        })
+    {
+        dirs.sort_unstable_by(|a, b| cmp_dir_preorder(a.0, b.0, reverse));
     }
-
-    fn emit_subtree_with(
-        &mut self,
-        prefix: &str,
-        start: usize,
-        end: usize,
-        depth: usize,
-        local_names: &mut Vec<&'a str>,
-    ) -> anyhow::Result<bool> {
-        let mut cursor = start;
-        self.qsc.push_dir_base(prefix, &mut self.disp_buf);
-        let base_len = self.disp_buf.as_os_str().len();
-
-        if cursor < end && self.flat[cursor].0 == prefix {
-            let drec = &self.dirs[self.flat[cursor].1 as usize];
-            cursor += 1;
-            if drec.num_files > 0 {
-                let f_start = drec.first_file as usize;
-                let Some(dir_files) = self.all_files.get(f_start..f_start + drec.num_files as usize) else {
-                    return Ok(false);
-                };
-                local_names.reserve(dir_files.len());
-                for (off_i, frec) in dir_files.iter().enumerate() {
-                    let Some(name_str) =
-                        self.qsc.rec_visible_name(f_start + off_i, frec, None, &[], self.req_suffixes)
-                    else {
-                        continue;
-                    };
-                    if self.qsc.file_passes_prechecked_dir(
-                        name_str,
-                        self.check_globs,
-                        self.check_types,
-                        base_len,
-                        &mut self.disp_buf,
-                    ) {
-                        local_names.push(name_str);
-                    }
-                }
-            }
-        }
-
-        if local_names.len() > 1 {
-            let asc_sorted = local_names.windows(2).all(|w| OsStr::new(w[0]) <= OsStr::new(w[1]));
-            if self.reverse && asc_sorted {
-                local_names.reverse();
-            } else if self.reverse || !asc_sorted {
-                let rev = self.reverse;
-                local_names.sort_unstable_by(|&a, &b| {
-                    if rev { OsStr::new(b).cmp(OsStr::new(a)) } else { OsStr::new(a).cmp(OsStr::new(b)) }
-                });
-            }
-        }
-
-        let mut fi = 0usize;
-        let base_off = if prefix.is_empty() { 0 } else { prefix.len() + 1 };
-        while cursor < end && !self.emitter.done_early {
-            let first_rel = self.flat[cursor].0;
-            let rem = &first_rel[base_off..];
-            let seg_len = rem.find('/').unwrap_or(rem.len());
-            let cname = &rem[..seg_len];
-            let child_prefix = &first_rel[..base_off + seg_len];
-            let sub_end = cursor
-                + 1
-                + self.flat[cursor + 1..end].partition_point(|&(r, _)| is_rel_or_descendant(r, child_prefix));
-
-            while fi < local_names.len() && !self.emitter.done_early {
-                let fname = local_names[fi];
-                let file_first = if self.reverse {
-                    OsStr::new(fname) > OsStr::new(cname)
-                } else {
-                    OsStr::new(fname) <= OsStr::new(cname)
-                };
-                if !file_first {
-                    break;
-                }
-                self.emit_one(base_len, fname)?;
-                fi += 1;
-            }
-            if self.emitter.done_early {
+    // With `until`, stops at the first name that belongs after the subfolder called that.
+    let mut drain = |open: &mut Open<'a>, until: Option<&str>| {
+        while let Some(&name) = open.names.last() {
+            if until.is_some_and(|sub| {
+                if reverse { name <= sub } else { name > sub }
+            }) {
                 break;
             }
-            if !self.emit_subtree(child_prefix, cursor, sub_end, depth + 1)? {
-                return Ok(false);
+            open.names.pop();
+            if !emit(open.dir, name) {
+                return false;
             }
-            self.qsc.push_dir_base(prefix, &mut self.disp_buf);
-            cursor = sub_end;
         }
-        while fi < local_names.len() && !self.emitter.done_early {
-            self.emit_one(base_len, local_names[fi])?;
-            fi += 1;
+        true
+    };
+    let mut path: Vec<Open<'a>> = Vec::new();
+    let mut spare: Vec<Vec<&'a str>> = Vec::new();
+    for &(dir, handle) in dirs.iter() {
+        while let Some(mut open) = path.pop_if(|open| {
+            !open.dir.is_empty() && !is_rel_or_descendant(dir, open.dir)
+        }) {
+            if !drain(&mut open, None) {
+                return Some(());
+            }
+            spare.push(open.names);
         }
-        Ok(true)
+        if let Some(parent) = path.last_mut() {
+            let below = if parent.dir.is_empty() {
+                dir
+            } else {
+                &dir[parent.dir.len() + 1..]
+            };
+            if !drain(parent, below.split('/').next()) {
+                return Some(());
+            }
+        }
+        let mut names = spare.pop().unwrap_or_default();
+        names_in(dir, handle, &mut names)?;
+        if !names.is_sorted() {
+            names.sort_unstable();
+        }
+        if !reverse {
+            names.reverse();
+        }
+        path.push(Open { dir, names });
     }
+    while let Some(mut open) = path.pop() {
+        if !drain(&mut open, None) {
+            break;
+        }
+    }
+    Some(())
 }
 
 fn try_stream_sorted_path_root(
@@ -1203,52 +1342,82 @@ fn try_stream_sorted_path_root(
     reverse: bool,
 ) -> anyhow::Result<Option<bool>> {
     let qsc = vr.query_scope(args);
-    let Some(all_files) = qsc.idx.try_files().filter(|_| qsc.idx.try_pool().is_some()) else {
+    let Some(all_files) =
+        qsc.idx.try_files().filter(|_| qsc.idx.try_pool().is_some())
+    else {
         return Ok(None);
     };
-    let dirs = qsc.idx.dirs();
-    let check_globs = !args.effective_globs_empty();
+    let (check_globs, check_types) =
+        (!args.effective_globs_empty(), !args.types().is_empty());
     let skip_hidden_dirs = !args.hidden() && !qsc.has_whitelist_globs();
+    let req_suffixes = args.required_basename_suffixes();
 
-    let mut flat: Vec<(&str, u32)> = Vec::with_capacity(vr.scoped_dir_count);
-    for (di, drec) in dirs.iter().enumerate() {
-        let Ok(Some(local_dir_rel)) = qsc.scoped_dir_local_rel(drec, skip_hidden_dirs) else {
-            continue;
-        };
-        if check_globs
-            && !dir_allowed_by_globs(args.globs(), &vr.user_root, qsc.has_implicit, local_dir_rel)
+    let mut scoped: Vec<(&str, &DiskDirRec)> =
+        Vec::with_capacity(vr.scoped_dir_count);
+    for drec in qsc.idx.dirs() {
+        if let Ok(Some(local_dir_rel)) =
+            qsc.scoped_dir_local_rel(drec, skip_hidden_dirs)
+            && (!check_globs
+                || dir_allowed_by_globs(
+                    args.globs(),
+                    &vr.user_root,
+                    qsc.has_implicit,
+                    local_dir_rel,
+                ))
         {
-            continue;
-        }
-        flat.push((local_dir_rel, di as u32));
-    }
-    if flat.len() > 1 {
-        let already_ordered = !reverse
-            && flat.windows(2).all(|w| cmp_dir_preorder(w[0].0, w[1].0, false) != Ordering::Greater);
-        if !already_ordered {
-            flat.sort_unstable_by(|a, b| cmp_dir_preorder(a.0, b.0, reverse));
+            scoped.push((local_dir_rel, drec));
         }
     }
 
-    let mut ctx = SortedPathCursorCtx {
-        qsc,
-        dirs,
-        all_files,
-        flat: &flat,
-        check_globs,
-        check_types: !args.types().is_empty(),
-        req_suffixes: args.required_basename_suffixes(),
+    let mut emitter = BufferedPathEmitter::new(args);
+    let (mut check_buf, mut disp_buf) =
+        (PathBuf::with_capacity(192), PathBuf::with_capacity(192));
+    let (mut disp_dir, mut base_len) = (None, 0usize);
+    let mut last_emit = Ok(true);
+    let visited = visit_files_by_path(
+        &mut scoped,
         reverse,
-        emitter: BufferedPathEmitter::new(args),
-        depth_bufs: Vec::new(),
-        disp_buf: PathBuf::with_capacity(192),
-    };
-    if !ctx.emit_subtree("", 0, flat.len(), 0)? {
-        ctx.emitter.flush_best_effort();
+        |local_dir_rel, drec, names| {
+            qsc.push_dir_base(local_dir_rel, &mut check_buf);
+            let check_len = check_buf.as_os_str().len();
+            let first = drec.first_file as usize;
+            for (off_i, frec) in all_files
+                .get(first..first + drec.num_files as usize)?
+                .iter()
+                .enumerate()
+            {
+                if let Some(name) =
+                    qsc.rec_visible_name(first + off_i, frec, req_suffixes)
+                    && qsc.file_passes_prechecked_dir(
+                        name,
+                        check_globs,
+                        check_types,
+                        check_len,
+                        &mut check_buf,
+                    )
+                {
+                    names.push(name);
+                }
+            }
+            Some(())
+        },
+        |dir, name| {
+            if disp_dir != Some(dir) {
+                qsc.push_dir_base(dir, &mut disp_buf);
+                (disp_dir, base_len) = (Some(dir), disp_buf.as_os_str().len());
+            }
+            disp_buf.push(name);
+            last_emit = emitter.emit(&disp_buf);
+            truncate_path(&mut disp_buf, base_len);
+            matches!(last_emit, Ok(true))
+        },
+    );
+    last_emit?;
+    if visited.is_none() {
         return Ok(None);
     }
-    ctx.emitter.finish()?;
-    Ok(Some(ctx.emitter.matched))
+    emitter.finish()?;
+    Ok(Some(emitter.matched))
 }
 
 #[derive(Clone, Copy)]
@@ -1261,6 +1430,24 @@ pub(super) struct CompactStampedFile {
 }
 
 impl CompactStampedFile {
+    /// `frec` of folder number `dir_idx`, dated `ts` or else by its indexed modification time.
+    #[inline]
+    pub(super) fn new(
+        dir_idx: u32,
+        frec: &DiskFileRec,
+        ts: Option<(i64, i32)>,
+    ) -> Self {
+        let (sec, nsec) =
+            ts.unwrap_or((frec.mtime_sec, frec.mtime_nsec as i32));
+        Self {
+            sec,
+            nsec,
+            dir_idx,
+            name_off: frec.name_off,
+            name_len: frec.name_len,
+        }
+    }
+
     #[inline]
     pub(super) fn ts_opt(&self) -> Option<(i64, i32)> {
         (self.nsec >= 0).then_some((self.sec, self.nsec))
@@ -1273,11 +1460,19 @@ fn build_compact_readdir_map_at(
     drec: &DiskDirRec,
 ) -> FxHashMap<(u64, u32), u32> {
     let mut m: FxHashMap<(u64, u32), u32> =
-        FxHashMap::with_capacity_and_hasher((drec.num_files as usize) + 8, Default::default());
-    let Some(dfd) = open_indexed_dir_guard(idx, root_fd, drec) else { return m };
+        FxHashMap::with_capacity_and_hasher(
+            (drec.num_files as usize) + 8,
+            Default::default(),
+        );
+    let Some(dfd) = open_indexed_dir_guard(idx, root_fd, drec) else {
+        return m;
+    };
     let mut pos = 0usize;
     let _ = super::zidx_vfs::for_each_dir_entry_fd(dfd.raw(), |cname, _| {
-        m.insert(compact_name_key(cname.to_bytes()), pos.min((u32::MAX - 4) as usize) as u32);
+        m.insert(
+            compact_name_key(cname.to_bytes()),
+            pos.min((u32::MAX - 4) as usize) as u32,
+        );
         pos += 1;
         std::ops::ControlFlow::Continue::<()>(())
     });
@@ -1297,9 +1492,9 @@ pub(super) fn break_compact_ties_bounded(
         return true;
     }
     let root_rel = sub_prefix.unwrap_or("");
-    let Ok(root_di) =
-        dirs.binary_search_by(|d| idx.str_at(d.rel_off, d.rel_len()).unwrap_or("").cmp(root_rel))
-    else {
+    let Ok(root_di) = dirs.binary_search_by(|d| {
+        idx.str_at(d.rel_off, d.rel_len()).unwrap_or("").cmp(root_rel)
+    }) else {
         return false;
     };
     let mut need_dir = vec![false; dirs.len()];
@@ -1321,11 +1516,13 @@ pub(super) fn break_compact_ties_bounded(
         if !need_dir[di] {
             continue;
         }
-        let Some(dr) = idx.str_at(dirs[di].rel_off, dirs[di].rel_len()) else { return false };
+        let Some(dr) = idx.str_at(dirs[di].rel_off, dirs[di].rel_len()) else {
+            return false;
+        };
         let p_rel = dr.rsplit_once('/').map_or("", |(p, _)| p);
-        let Ok(p_di) = dirs[..di]
-            .binary_search_by(|d| idx.str_at(d.rel_off, d.rel_len()).unwrap_or("").cmp(p_rel))
-        else {
+        let Ok(p_di) = dirs[..di].binary_search_by(|d| {
+            idx.str_at(d.rel_off, d.rel_len()).unwrap_or("").cmp(p_rel)
+        }) else {
             return false;
         };
         parent_of[di] = p_di as u32;
@@ -1343,13 +1540,14 @@ pub(super) fn break_compact_ties_bounded(
     if needed_dis.len() > max_needed_dirs {
         return false;
     }
-    let mut maps: Vec<FxHashMap<(u64, u32), u32>> = (0..needed_dis.len())
-        .map(|_| FxHashMap::default())
-        .collect();
-    let nthreads = max_threads.min(16).min(needed_dis.len().div_ceil(16).max(1));
+    let mut maps: Vec<FxHashMap<(u64, u32), u32>> =
+        (0..needed_dis.len()).map(|_| FxHashMap::default()).collect();
+    let nthreads =
+        max_threads.min(16).min(needed_dis.len().div_ceil(16).max(1));
     if nthreads <= 1 {
         for (slot, &di) in needed_dis.iter().enumerate() {
-            maps[slot] = build_compact_readdir_map_at(idx, root_fd, &dirs[di as usize]);
+            maps[slot] =
+                build_compact_readdir_map_at(idx, root_fd, &dirs[di as usize]);
         }
     } else {
         let chunk_sz = needed_dis.len().div_ceil(nthreads).max(1);
@@ -1358,8 +1556,14 @@ pub(super) fn break_compact_ties_bounded(
                 needed_dis.chunks(chunk_sz).zip(maps.chunks_mut(chunk_sz))
             {
                 s.spawn(move || {
-                    for (&di, out_m) in dis_chunk.iter().zip(maps_chunk.iter_mut()) {
-                        *out_m = build_compact_readdir_map_at(idx, root_fd, &dirs[di as usize]);
+                    for (&di, out_m) in
+                        dis_chunk.iter().zip(maps_chunk.iter_mut())
+                    {
+                        *out_m = build_compact_readdir_map_at(
+                            idx,
+                            root_fd,
+                            &dirs[di as usize],
+                        );
                     }
                 });
             }
@@ -1373,7 +1577,10 @@ pub(super) fn break_compact_ties_bounded(
             dir_prefixes.push(Vec::new());
         } else {
             let p_slot = di_to_slot[parent_of[di] as usize] as usize;
-            let Some(dr) = idx.str_at(dirs[di].rel_off, dirs[di].rel_len()) else { return false };
+            let Some(dr) = idx.str_at(dirs[di].rel_off, dirs[di].rel_len())
+            else {
+                return false;
+            };
             let base = dr.rsplit_once('/').map_or(dr, |(_, b)| b);
             let r = maps[p_slot]
                 .get(&compact_name_key(base.as_bytes()))
@@ -1398,7 +1605,9 @@ pub(super) fn break_compact_ties_bounded(
             scratch.reserve(j - i);
             for &ent in &stamped[i..j] {
                 let slot = di_to_slot[ent.dir_idx as usize] as usize;
-                let Some(nm) = idx.str_at(ent.name_off, ent.name_len) else { return false };
+                let Some(nm) = idx.str_at(ent.name_off, ent.name_len) else {
+                    return false;
+                };
                 let r = maps[slot]
                     .get(&compact_name_key(nm.as_bytes()))
                     .copied()
@@ -1408,15 +1617,22 @@ pub(super) fn break_compact_ties_bounded(
             scratch.sort_unstable_by(|&(ra, ea), &(rb, eb)| {
                 let sa = di_to_slot[ea.dir_idx as usize] as usize;
                 let sb = di_to_slot[eb.dir_idx as usize] as usize;
-                cmp_ext_ranks(&dir_prefixes[sa], ra, &dir_prefixes[sb], rb).then_with(|| {
-                    ea.dir_idx.cmp(&eb.dir_idx).then_with(|| {
-                        let na = idx.str_at(ea.name_off, ea.name_len).unwrap_or("");
-                        let nb = idx.str_at(eb.name_off, eb.name_len).unwrap_or("");
-                        na.as_bytes().cmp(nb.as_bytes())
+                cmp_ext_ranks(&dir_prefixes[sa], ra, &dir_prefixes[sb], rb)
+                    .then_with(|| {
+                        ea.dir_idx.cmp(&eb.dir_idx).then_with(|| {
+                            let na = idx
+                                .str_at(ea.name_off, ea.name_len)
+                                .unwrap_or("");
+                            let nb = idx
+                                .str_at(eb.name_off, eb.name_len)
+                                .unwrap_or("");
+                            na.as_bytes().cmp(nb.as_bytes())
+                        })
                     })
-                })
             });
-            for (dst, &(_, ent)) in stamped[i..j].iter_mut().zip(scratch.iter()) {
+            for (dst, &(_, ent)) in
+                stamped[i..j].iter_mut().zip(scratch.iter())
+            {
                 *dst = ent;
             }
         }
@@ -1425,13 +1641,54 @@ pub(super) fn break_compact_ties_bounded(
     true
 }
 
+/// Visits `stamped` in time order as `(folder below sub_prefix, name)` until `emit` returns `false`.
+/// `None` when settling the order of equal times takes reading more than `max_tie_dirs` folders.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn visit_files_by_time(
+    idx: &LoadedIndex,
+    root_fd: libc::c_int,
+    sub_prefix: Option<&str>,
+    max_threads: usize,
+    max_tie_dirs: usize,
+    reverse: bool,
+    mut stamped: Vec<CompactStampedFile>,
+    mut emit: impl FnMut(&str, &str) -> bool,
+) -> Option<()> {
+    let dirs = idx.dirs();
+    stamped.sort_unstable_by(|a, b| {
+        cmp_ts_only(&a.ts_opt(), &b.ts_opt(), reverse)
+    });
+    if !break_compact_ties_bounded(
+        max_threads,
+        max_tie_dirs,
+        idx,
+        dirs,
+        root_fd,
+        sub_prefix,
+        &mut stamped,
+    ) {
+        return None;
+    }
+    for ent in &stamped {
+        let drec = &dirs[ent.dir_idx as usize];
+        let dir = rel_within_sub(
+            idx.str_at(drec.rel_off, drec.rel_len())?,
+            sub_prefix,
+        )?;
+        if !emit(dir, idx.str_at(ent.name_off, ent.name_len)?) {
+            break;
+        }
+    }
+    Some(())
+}
+
 fn execute_compact_time_sort_root(
     args: &HiArgs,
     vr: &VerifiedFilesRoot,
     kind: SortModeKind,
     reverse: bool,
 ) -> anyhow::Result<Option<bool>> {
-    if !verify_files_root_merkle_and_depth(vr) {
+    if !verify_files_meta_spans(&vr.scoped.idx) {
         return Ok(None);
     }
     let qsc = vr.query_scope(args);
@@ -1445,22 +1702,39 @@ fn execute_compact_time_sort_root(
     let check_types = !args.types().is_empty();
     let skip_hidden_dirs = !args.hidden() && !qsc.has_whitelist_globs();
     let req_suffixes = args.required_basename_suffixes();
-    let trust_indexed_mtime =
-        vr.watcher_clean && matches!(kind, SortModeKind::LastModified) && !args.follow();
+    let trust_indexed_mtime = vr.watcher_clean
+        && matches!(kind, SortModeKind::LastModified)
+        && !args.follow();
 
-    let init_cap = if check_globs || check_types { 1_024 } else { idx.num_files().min(65_536) };
-    let stamp_dirs = |range: std::ops::Range<usize>, stamped: &mut Vec<CompactStampedFile>| -> bool {
-        let mut disp_buf = PathBuf::with_capacity(if check_globs { 192 } else { 0 });
+    let init_cap = if check_globs || check_types {
+        1_024
+    } else {
+        idx.num_files().min(65_536)
+    };
+    let stamp_dirs = |range: std::ops::Range<usize>,
+                      stamped: &mut Vec<CompactStampedFile>|
+     -> bool {
+        let mut disp_buf =
+            PathBuf::with_capacity(if check_globs { 192 } else { 0 });
         let mut fst = std::mem::MaybeUninit::<libc::stat>::uninit();
-        for (di, drec) in dirs.iter().enumerate().take(range.end).skip(range.start) {
+        for (di, drec) in
+            dirs.iter().enumerate().take(range.end).skip(range.start)
+        {
             if drec.num_files == 0 {
                 continue;
             }
-            let Ok(Some(local_dir_rel)) = qsc.scoped_dir_local_rel(drec, skip_hidden_dirs) else {
+            let Ok(Some(local_dir_rel)) =
+                qsc.scoped_dir_local_rel(drec, skip_hidden_dirs)
+            else {
                 continue;
             };
             if check_globs
-                && !dir_allowed_by_globs(args.globs(), &vr.user_root, qsc.has_implicit, local_dir_rel)
+                && !dir_allowed_by_globs(
+                    args.globs(),
+                    &vr.user_root,
+                    qsc.has_implicit,
+                    local_dir_rel,
+                )
             {
                 continue;
             }
@@ -1472,44 +1746,60 @@ fn execute_compact_time_sort_root(
             let dir_fd_guard = if trust_indexed_mtime {
                 OwnedDirFd::empty()
             } else {
-                let Some(g) = open_indexed_dir_guard(idx, root_fd, drec) else {
+                let Some(g) = open_indexed_dir_guard(idx, root_fd, drec)
+                else {
                     return false;
                 };
                 g
             };
 
             let start = drec.first_file as usize;
-            let Some(dir_recs) = all_files.get(start..start + drec.num_files as usize) else {
+            let Some(dir_recs) =
+                all_files.get(start..start + drec.num_files as usize)
+            else {
                 return false;
             };
             for (off_i, frec) in dir_recs.iter().enumerate() {
                 let Some(name_str) =
-                    qsc.rec_visible_name(start + off_i, frec, None, &[], req_suffixes)
+                    qsc.rec_visible_name(start + off_i, frec, req_suffixes)
                 else {
                     continue;
                 };
-                if !qsc.file_passes_prechecked_dir(name_str, check_globs, check_types, base_len, &mut disp_buf) {
+                if !qsc.file_passes_prechecked_dir(
+                    name_str,
+                    check_globs,
+                    check_types,
+                    base_len,
+                    &mut disp_buf,
+                ) {
                     continue;
                 }
-                let (sec, nsec) = if trust_indexed_mtime {
-                    (frec.mtime_sec, frec.mtime_nsec as i32)
+                let ts = if trust_indexed_mtime {
+                    None
                 } else {
-                    let Some(name_cptr) = idx.rec_safe_basename_cstr(frec, None, &[]) else {
+                    let Some(name_cptr) = idx.rec_basename_cstr(frec) else {
                         continue;
                     };
-                    if unsafe { libc::fstatat(dir_fd_guard.raw(), name_cptr, fst.as_mut_ptr(), 0) } != 0 {
-                        (0, -1)
-                    } else {
-                        libc_sort_ts(unsafe { fst.assume_init_ref() }, kind)
-                    }
+                    Some(
+                        if unsafe {
+                            libc::fstatat(
+                                dir_fd_guard.raw(),
+                                name_cptr,
+                                fst.as_mut_ptr(),
+                                0,
+                            )
+                        } != 0
+                        {
+                            (0, -1)
+                        } else {
+                            libc_sort_ts(
+                                unsafe { fst.assume_init_ref() },
+                                kind,
+                            )
+                        },
+                    )
                 };
-                stamped.push(CompactStampedFile {
-                    sec,
-                    nsec,
-                    dir_idx: di as u32,
-                    name_off: frec.name_off,
-                    name_len: frec.name_len,
-                });
+                stamped.push(CompactStampedFile::new(di as u32, frec, ts));
             }
         }
         true
@@ -1529,11 +1819,15 @@ fn execute_compact_time_sort_root(
         run_scoped_workers(n_workers, 256 * 1024, || {
             let mut local = Vec::new();
             while !failed.load(AtomicOrdering::Relaxed) {
-                let start = next.fetch_add(DIRS_PER_BATCH, AtomicOrdering::Relaxed);
+                let start =
+                    next.fetch_add(DIRS_PER_BATCH, AtomicOrdering::Relaxed);
                 if start >= dirs.len() {
                     break;
                 }
-                if !stamp_dirs(start..(start + DIRS_PER_BATCH).min(dirs.len()), &mut local) {
+                if !stamp_dirs(
+                    start..(start + DIRS_PER_BATCH).min(dirs.len()),
+                    &mut local,
+                ) {
                     failed.store(true, AtomicOrdering::Relaxed);
                 }
             }
@@ -1544,250 +1838,51 @@ fn execute_compact_time_sort_root(
         }
     }
 
-    stamped.sort_unstable_by(|a, b| cmp_ts_only(&a.ts_opt(), &b.ts_opt(), reverse));
-    if !break_compact_ties_bounded(
-        args.threads().min(16),
-        usize::MAX,
+    let mut emitter = BufferedPathEmitter::new(args);
+    let raw_pref: Option<(u8, String)> =
+        emitter.raw_terminator.and_then(|term| {
+            if qsc.has_implicit || qsc.user_root.as_os_str().is_empty() {
+                return Some((term, String::new()));
+            }
+            let s = qsc.user_root.to_str()?;
+            Some((
+                term,
+                if s.ends_with('/') { s.to_owned() } else { format!("{s}/") },
+            ))
+        });
+    let mut disp_buf = PathBuf::with_capacity(192);
+    let mut last_emit = Ok(true);
+    let max_threads = args.threads().min(16);
+    let visited = visit_files_by_time(
         idx,
-        dirs,
         root_fd,
         qsc.sub_prefix,
-        &mut stamped,
-    ) {
+        max_threads,
+        usize::MAX,
+        reverse,
+        stamped,
+        |dir, name| {
+            last_emit = if let Some((term, pref)) = &raw_pref {
+                let sep: &[u8] = if dir.is_empty() { b"" } else { b"/" };
+                emitter.emit_raw(&[
+                    pref.as_bytes(),
+                    dir.as_bytes(),
+                    sep,
+                    name.as_bytes(),
+                    &[*term],
+                ])
+            } else {
+                qsc.push_dir_base(dir, &mut disp_buf);
+                disp_buf.push(name);
+                emitter.emit(&disp_buf)
+            };
+            matches!(last_emit, Ok(true))
+        },
+    );
+    last_emit?;
+    if visited.is_none() {
         return Ok(None);
-    }
-
-    let mut emitter = BufferedPathEmitter::new(args);
-    let raw_pref: Option<String> = emitter.raw_terminator.and_then(|_| {
-        if qsc.has_implicit || qsc.user_root.as_os_str().is_empty() {
-            Some(String::new())
-        } else {
-            let s = qsc.user_root.to_str()?;
-            Some(if s.ends_with('/') { s.to_owned() } else { format!("{s}/") })
-        }
-    });
-    if let (Some(term), Some(pref)) = (emitter.raw_terminator, raw_pref.as_deref()) {
-        let pref_b = pref.as_bytes();
-        for &ent in &stamped {
-            let drec = &dirs[ent.dir_idx as usize];
-            let Some(ldr) = idx
-                .str_at(drec.rel_off, drec.rel_len())
-                .and_then(|dr| rel_within_sub(dr, qsc.sub_prefix))
-            else {
-                continue;
-            };
-            let Some(nm) = idx.str_at(ent.name_off, ent.name_len) else { continue };
-            emitter.matched = true;
-            if emitter.quit_after_match {
-                emitter.done_early = true;
-                break;
-            }
-            let buf = emitter.printer.get_mut();
-            if !pref_b.is_empty() {
-                let _ = io::Write::write_all(buf, pref_b);
-            }
-            if !ldr.is_empty() {
-                let _ = io::Write::write_all(buf, ldr.as_bytes());
-                let _ = io::Write::write_all(buf, b"/");
-            }
-            let _ = io::Write::write_all(buf, nm.as_bytes());
-            let _ = io::Write::write_all(buf, &[term]);
-            if !emitter.flush_if_needed()? {
-                break;
-            }
-        }
-    } else {
-        let mut disp_buf = PathBuf::with_capacity(192);
-        for &ent in &stamped {
-            let drec = &dirs[ent.dir_idx as usize];
-            let Some(ldr) = idx
-                .str_at(drec.rel_off, drec.rel_len())
-                .and_then(|dr| rel_within_sub(dr, qsc.sub_prefix))
-            else {
-                continue;
-            };
-            let Some(nm) = idx.str_at(ent.name_off, ent.name_len) else { continue };
-            qsc.push_dir_base(ldr, &mut disp_buf);
-            disp_buf.push(nm);
-            if !emitter.emit(&disp_buf)? {
-                break;
-            }
-        }
     }
     emitter.finish()?;
     Ok(Some(emitter.matched))
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[inline]
-fn push_compact_line(
-    resp: &mut Vec<u8>,
-    disp_bytes: &[u8],
-    dir_bytes: &[u8],
-    nb: &[u8],
-    term: u8,
-    max_out_bytes: usize,
-) -> bool {
-    let add_len = disp_bytes.len() + dir_bytes.len() + usize::from(!dir_bytes.is_empty()) + nb.len() + 1;
-    if resp.len() + add_len > max_out_bytes {
-        return false;
-    }
-    resp.extend_from_slice(disp_bytes);
-    if !dir_bytes.is_empty() {
-        resp.extend_from_slice(dir_bytes);
-        resp.push(b'/');
-    }
-    resp.extend_from_slice(nb);
-    resp.push(term);
-    true
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
-pub(super) fn stream_compact_modified_filtered(
-    canon_root: &Path,
-    idx: &LoadedIndex,
-    files: &[DiskFileRec],
-    excl_flags: u32,
-    allow_hid_in_pref: bool,
-    type_dotfiles: bool,
-    sub_opt: Option<&str>,
-    max_depth: Option<usize>,
-    unfiltered: bool,
-    dir_passes: impl Fn(&str) -> bool,
-    file_passes: impl Fn(&[u8]) -> bool,
-    sort_rev: bool,
-    disp_bytes: &[u8],
-    term: u8,
-    max_out_bytes: usize,
-    resp: &mut Vec<u8>,
-) -> bool {
-    let dirs = idx.dirs();
-    let mut stamped = Vec::with_capacity(if unfiltered { files.len().min(16_384) } else { 512 });
-    for (di, drec) in dirs.iter().enumerate() {
-        if drec.num_files == 0 {
-            continue;
-        }
-        let (d_rel, local_dir_rel) = match super::zidx_scope::indexed_dir_in_scope(
-            idx, drec, !allow_hid_in_pref, false, sub_opt, max_depth,
-        ) {
-            Ok(Some(v)) => v,
-            Ok(None) => continue,
-            Err(()) => return false,
-        };
-        if !dir_passes(local_dir_rel) {
-            continue;
-        }
-        let d_dot = !allow_hid_in_pref && type_dotfiles && super::zidx_scope::rel_has_dot_component(d_rel);
-        let f0 = drec.first_file as usize;
-        for frec in &files[f0..f0 + (drec.num_files as usize)] {
-            if (frec.flags & excl_flags) != 0 {
-                continue;
-            }
-            if d_dot && (frec.flags & super::FILE_FLAG_HIDDEN_DEFAULT) != 0 {
-                return false;
-            }
-            let Some(name) = idx.str_at(frec.name_off, frec.name_len) else { return false };
-            if !super::zidx_vfs::is_valid_basename(name) {
-                return false;
-            }
-            if !file_passes(name.as_bytes()) {
-                continue;
-            }
-            if stamped.len() >= 16_384 {
-                return false;
-            }
-            stamped.push(CompactStampedFile {
-                sec: frec.mtime_sec,
-                nsec: frec.mtime_nsec as i32,
-                dir_idx: di as u32,
-                name_off: frec.name_off,
-                name_len: frec.name_len,
-            });
-        }
-    }
-    stamped.sort_unstable_by(|a, b| cmp_ts_only(&a.ts_opt(), &b.ts_opt(), sort_rev));
-    if stamped.windows(2).any(|w| w[0].ts_opt() == w[1].ts_opt()) {
-        let Ok(root_file) = File::open(canon_root) else { return false };
-        if !break_compact_ties_bounded(1, 256, idx, dirs, root_file.as_raw_fd(), sub_opt, &mut stamped) {
-            return false;
-        }
-    }
-    let mut cached_dir: Option<(u32, &[u8])> = None;
-    for ent in &stamped {
-        let dir_bytes = match cached_dir {
-            Some((prev_di, prev_b)) if prev_di == ent.dir_idx => prev_b,
-            _ => {
-                let drec = &dirs[ent.dir_idx as usize];
-                let Some(ldr) = idx
-                    .str_at(drec.rel_off, drec.rel_len())
-                    .and_then(|dr| rel_within_sub(dr, sub_opt))
-                else {
-                    return false;
-                };
-                cached_dir = Some((ent.dir_idx, ldr.as_bytes()));
-                ldr.as_bytes()
-            }
-        };
-        let Some(nm) = idx.str_at(ent.name_off, ent.name_len) else { return false };
-        if !push_compact_line(resp, disp_bytes, dir_bytes, nm.as_bytes(), term, max_out_bytes) {
-            return false;
-        }
-    }
-    true
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-pub(super) fn merge_sorted_rel_streams(
-    raw_nul_idx: &[u8],
-    mut extras: Vec<String>,
-    sort_rev: bool,
-    disp_bytes: &[u8],
-    term: u8,
-    max_out_bytes: usize,
-    resp: &mut Vec<u8>,
-) -> bool {
-    let cmp_rel = |a: &str, b: &str| {
-        if sort_rev { Path::new(b).cmp(Path::new(a)) } else { Path::new(a).cmp(Path::new(b)) }
-    };
-    extras.sort_unstable_by(|a, b| cmp_rel(a, b));
-    extras.dedup();
-    let mut idx_it = raw_nul_idx.split(|&b| b == 0).filter(|s| !s.is_empty()).peekable();
-    let mut ext_it = extras.iter().map(String::as_str).peekable();
-    while idx_it.peek().is_some() || ext_it.peek().is_some() {
-        let next_s = match (idx_it.peek(), ext_it.peek()) {
-            (Some(&ib), Some(&es)) => {
-                let Ok(is) = std::str::from_utf8(ib) else { return false };
-                match cmp_rel(is, es) {
-                    std::cmp::Ordering::Less => {
-                        idx_it.next();
-                        is
-                    }
-                    std::cmp::Ordering::Equal => {
-                        idx_it.next();
-                        ext_it.next();
-                        is
-                    }
-                    std::cmp::Ordering::Greater => {
-                        ext_it.next();
-                        es
-                    }
-                }
-            }
-            (Some(&ib), None) => {
-                idx_it.next();
-                let Ok(is) = std::str::from_utf8(ib) else { return false };
-                is
-            }
-            (None, Some(&es)) => {
-                ext_it.next();
-                es
-            }
-            (None, None) => break,
-        };
-        if !push_compact_line(resp, disp_bytes, b"", next_s.as_bytes(), term, max_out_bytes) {
-            return false;
-        }
-    }
-    true
 }

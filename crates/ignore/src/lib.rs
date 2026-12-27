@@ -49,9 +49,7 @@ See the documentation for `WalkBuilder` for many other options.
 use std::path::{Path, PathBuf};
 
 #[doc(hidden)]
-pub use crate::dir::{
-    resolve_verified_git_dirs,
-};
+pub use crate::dir::resolve_verified_git_dirs;
 pub use crate::walk::{
     DirEntry, ParallelVisitor, ParallelVisitorBuilder, Walk, WalkBuilder,
     WalkParallel, WalkState,

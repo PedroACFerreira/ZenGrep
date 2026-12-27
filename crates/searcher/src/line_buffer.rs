@@ -573,10 +573,10 @@ impl LineBuffer {
         // is permitted to start at `0`, so we make sure it's at least `1`.
         let len = std::cmp::max(1, self.buf.len());
         let additional = match self.config.buffer_alloc {
-            BufferAllocation::Eager => len * 2,
+            BufferAllocation::Eager => self.buf.len().max(64 * 1024),
             BufferAllocation::Error(limit) => {
                 let used = self.buf.len() - self.config.capacity;
-                let n = std::cmp::min(len * 2, limit - used);
+                let n = std::cmp::min(len, limit - used);
                 if n == 0 {
                     return Err(alloc_error(self.config.capacity + limit));
                 }

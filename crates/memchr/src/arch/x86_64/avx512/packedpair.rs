@@ -16,7 +16,7 @@ use crate::{
         x86_64::{
             avx2::packedpair as avx2,
             avx512::memchr::is_available,
-            memchr::{TIER_AVX512, max_simd_tier},
+            memchr::{max_simd_tier, TIER_AVX512},
         },
     },
     ext::Pointer,
@@ -104,7 +104,8 @@ impl Finder {
         if haystack.len() >= self.min_haystack_len_avx512 + BYTES {
             let max2 = max.sub(BYTES);
             while cur <= max2 {
-                if let Some(off) = self.chunk_hits(cur, end, !0, &mut on_mask) {
+                if let Some(off) = self.chunk_hits(cur, end, !0, &mut on_mask)
+                {
                     return Some(cur.distance(start) + off);
                 }
                 let cur2 = cur.add(BYTES);
@@ -141,12 +142,20 @@ impl Finder {
         mask: u64,
         on_mask: &mut impl FnMut(*const u8, *const u8, u64) -> Option<usize>,
     ) -> Option<usize> {
-        let c1 = _mm512_loadu_si512(cur.add(usize::from(self.pair.index1())).cast());
-        let c2 = _mm512_loadu_si512(cur.add(usize::from(self.pair.index2())).cast());
+        let c1 = _mm512_loadu_si512(
+            cur.add(usize::from(self.pair.index1())).cast(),
+        );
+        let c2 = _mm512_loadu_si512(
+            cur.add(usize::from(self.pair.index2())).cast(),
+        );
         let m = _mm512_cmpeq_epi8_mask(c1, self.v1)
             & _mm512_cmpeq_epi8_mask(c2, self.v2)
             & mask;
-        if m == 0 { None } else { on_mask(cur, end, m) }
+        if m == 0 {
+            None
+        } else {
+            on_mask(cur, end, m)
+        }
     }
 
     #[target_feature(
@@ -191,7 +200,9 @@ impl Finder {
         if haystack.len() < self.min_haystack_len_avx512 {
             return self.avx2.find_prefilter(haystack);
         }
-        self.search_avx512(haystack, |_, _, m| Some(m.trailing_zeros() as usize))
+        self.search_avx512(haystack, |_, _, m| {
+            Some(m.trailing_zeros() as usize)
+        })
     }
 
     #[inline]

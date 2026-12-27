@@ -7,7 +7,10 @@ use std::{
         fd::{AsRawFd, FromRawFd, OwnedFd},
         unix::{
             ffi::OsStrExt,
-            fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+            fs::{
+                DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt,
+                PermissionsExt,
+            },
             process::CommandExt,
         },
     },
@@ -21,18 +24,22 @@ use std::{
 };
 
 use super::{
-    DiskDirRec, DiskFileRec, DiskHeader, DiskIgnoreRec, DiskStrSpan, DiskTriEntry,
-    FILE_FLAG_ALWAYS_SCAN, HDR_FLAG_FOLLOW_READY, HDR_FLAG_HAD_WALK_ERRORS,
-    HDR_FLAG_HAS_NESTED_GIT, HDR_FLAG_HAS_NON_UTF8, HDR_FLAG_IDENTITY_CHUNKS,
-    HDR_FLAG_NO_ALWAYS_SCAN, HDR_FLAG_NO_MULTI_HARDLINK, HEADER_HASHED_PREFIX_BYTES,
-    LoadedIndex, MAGIC, META_CSUM_BLOCK_BYTES, POST_FLAG_BITMAP, REQUIRED_V8_FLAGS,
-    StatStamp, align8_len, compute_header_and_core_checksum, compute_meta_block_csum32,
+    DiskDirRec, DiskFileRec, DiskHeader, DiskIgnoreRec, DiskStrSpan,
+    DiskTriEntry, FILE_FLAG_ALWAYS_SCAN, FILE_FLAG_MULTI_HARDLINK,
+    HDR_FLAG_BOUNDED_HARDLINKS, HDR_FLAG_FOLLOW_READY,
+    HDR_FLAG_HAD_WALK_ERRORS, HDR_FLAG_HAS_NESTED_GIT, HDR_FLAG_HAS_NON_UTF8,
+    HDR_FLAG_IDENTITY_CHUNKS, HDR_FLAG_NO_ALWAYS_SCAN,
+    HDR_FLAG_NO_MULTI_HARDLINK, HDR_SIZE, HEADER_HASHED_PREFIX_BYTES,
+    LoadedIndex, MAGIC, MAX_BOUNDED_HARDLINKS, META_CSUM_BLOCK_BYTES,
+    POST_LEN_ELIDED, REQUIRED_V8_FLAGS, StatStamp, align8_len,
+    compute_header_and_core_checksum, compute_meta_block_csum32,
     compute_posting_csum32, inspect_zidx_header, push_cstr, zidx_codec,
 };
 
 /// True for paths strictly inside the canonical `$TMPDIR` (ignored when it is an umbrella dir).
 pub(super) fn is_under_tmpdir(p: &Path) -> bool {
-    static TMPDIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    static TMPDIR: std::sync::OnceLock<Option<PathBuf>> =
+        std::sync::OnceLock::new();
     TMPDIR
         .get_or_init(|| {
             crate::telemetry::env_non_empty_path("TMPDIR")
@@ -91,17 +98,25 @@ pub(super) struct OwnedDirFd(Option<OwnedFd>);
 
 impl OwnedDirFd {
     #[inline]
-    pub(super) const fn empty() -> Self { Self(None) }
+    pub(super) const fn empty() -> Self {
+        Self(None)
+    }
 
     /// Takes ownership of `fd` (negative means empty).
     #[inline]
-    pub(super) fn from_raw(fd: libc::c_int) -> Self { Self((fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) })) }
+    pub(super) fn from_raw(fd: libc::c_int) -> Self {
+        Self((fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) }))
+    }
 
     #[inline]
-    pub(super) fn raw(&self) -> libc::c_int { self.0.as_ref().map_or(-1, AsRawFd::as_raw_fd) }
+    pub(super) fn raw(&self) -> libc::c_int {
+        self.0.as_ref().map_or(-1, AsRawFd::as_raw_fd)
+    }
 
     #[inline]
-    pub(super) fn replace(&mut self, new_fd: libc::c_int) { *self = Self::from_raw(new_fd); }
+    pub(super) fn replace(&mut self, new_fd: libc::c_int) {
+        *self = Self::from_raw(new_fd);
+    }
 }
 
 /// Per-worker single-slot `openat(O_DIRECTORY)` cache across contiguous directory slices.
@@ -185,28 +200,43 @@ impl ParentDirFd {
     }
 
     #[inline]
-    fn resolve_base(&mut self, path: &Path, require_slash: bool) -> Option<(libc::c_int, *const libc::c_char)> {
+    fn resolve_base(
+        &mut self,
+        path: &Path,
+        require_slash: bool,
+    ) -> Option<(libc::c_int, *const libc::c_char)> {
         let bytes = path.as_os_str().as_bytes();
         if bytes.is_empty() || memchr::memchr(0, bytes).is_some() {
             return None;
         }
         let (dfd, base) = match memchr::memrchr(b'/', bytes) {
             None => {
-                if require_slash || bytes == b"." || bytes == b".." || self.base_fd == -1 {
+                if require_slash
+                    || bytes == b"."
+                    || bytes == b".."
+                    || self.base_fd == -1
+                {
                     return None;
                 }
                 (self.base_fd, bytes)
             }
             Some(slash) => {
-                let parent = if slash == 0 { &b"/"[..] } else { &bytes[..slash] };
+                let parent =
+                    if slash == 0 { &b"/"[..] } else { &bytes[..slash] };
                 let base = &bytes[slash + 1..];
                 if base.is_empty() || base == b"." || base == b".." {
                     return None;
                 }
-                if self.dir_fd.raw() < 0 || self.parent_bytes.as_slice() != parent {
+                if self.dir_fd.raw() < 0
+                    || self.parent_bytes.as_slice() != parent
+                {
                     self.dir_fd.replace(-1);
                     self.parent_bytes.clear();
-                    let root = if parent[0] == b'/' { libc::AT_FDCWD } else { self.base_fd };
+                    let root = if parent[0] == b'/' {
+                        libc::AT_FDCWD
+                    } else {
+                        self.base_fd
+                    };
                     if root == -1 {
                         return None;
                     }
@@ -217,7 +247,9 @@ impl ParentDirFd {
                         libc::openat(
                             root,
                             self.cstr_buf.as_ptr().cast(),
-                            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                            libc::O_RDONLY
+                                | libc::O_DIRECTORY
+                                | libc::O_CLOEXEC,
                         )
                     };
                     if fd < 0 {
@@ -246,7 +278,9 @@ impl ParentDirFd {
     #[inline]
     pub(crate) fn open_child(&mut self, path: &Path) -> Option<File> {
         let (dfd, base_cptr) = self.resolve_base(path, true)?;
-        let ffd = unsafe { libc::openat(dfd, base_cptr, libc::O_RDONLY | libc::O_CLOEXEC) };
+        let ffd = unsafe {
+            libc::openat(dfd, base_cptr, libc::O_RDONLY | libc::O_CLOEXEC)
+        };
         (ffd >= 0).then(|| unsafe { File::from_raw_fd(ffd) })
     }
 }
@@ -257,9 +291,9 @@ fn compute_cache_dir() -> PathBuf {
         ("XDG_CACHE_HOME", "zrg/v2"),
         ("HOME", ".cache/zrg/v2"),
     ] {
-        if let Some(pb) = std::env::var_os(var)
-            .and_then(|v| crate::proc_shared::normalize_safe_non_tmp_abs_path(Path::new(&v)))
-        {
+        if let Some(pb) = std::env::var_os(var).and_then(|v| {
+            crate::proc_shared::normalize_safe_non_tmp_abs_path(Path::new(&v))
+        }) {
             return join_rel(&pb, suffix);
         }
     }
@@ -268,16 +302,21 @@ fn compute_cache_dir() -> PathBuf {
 
 /// Resolve the `.zidx` cache directory (`~/.cache/zrg/v2`), never RAM `tmpfs` and never relative.
 pub(crate) fn cache_dir() -> PathBuf {
-    static CACHED: OnceLock<(Option<std::ffi::OsString>, PathBuf)> = OnceLock::new();
+    static CACHED: OnceLock<(Option<std::ffi::OsString>, PathBuf)> =
+        OnceLock::new();
     let cur_zrg = std::env::var_os("ZRG_CACHE_DIR");
-    let (init_zrg, init_dir) = CACHED.get_or_init(|| (cur_zrg.clone(), compute_cache_dir()));
+    let (init_zrg, init_dir) =
+        CACHED.get_or_init(|| (cur_zrg.clone(), compute_cache_dir()));
     if *init_zrg == cur_zrg { init_dir.clone() } else { compute_cache_dir() }
 }
 
 /// Create `dir` (and any `zrg` parent folder) with `0700` owner-only permissions.
 pub(super) fn ensure_private_cache_dir(dir: &Path) -> io::Result<()> {
-    if let Some(parent) = dir.parent().filter(|p| p.file_name() == Some(OsStr::new("zrg"))) {
-        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
+    if let Some(parent) =
+        dir.parent().filter(|p| p.file_name() == Some(OsStr::new("zrg")))
+    {
+        let _ =
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
         crate::telemetry::lock_down_owned_dir(parent);
     }
     fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
@@ -291,7 +330,10 @@ pub(super) fn ensure_private_cache_dir(dir: &Path) -> io::Result<()> {
 }
 
 /// Open/create a `0600` regular file owned by `geteuid()` without following symlinks.
-pub(super) fn open_private_rw_file(path: &Path, truncate: bool) -> io::Result<File> {
+pub(super) fn open_private_rw_file(
+    path: &Path,
+    truncate: bool,
+) -> io::Result<File> {
     let f = fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -312,14 +354,21 @@ pub(super) fn open_private_rw_file(path: &Path, truncate: bool) -> io::Result<Fi
 
 /// Acquires `flock(LOCK_EX | LOCK_NB)` on `lock_path` and passes an open dup'd descriptor
 /// across `exec` (`ZRG_LOCK_FD`) so there is zero unlock gap or duplicate-spawn race.
-pub(super) fn spawn_holding_flock(lock_path: &Path, internal_flag: &str, canon_root: &Path) {
+pub(super) fn spawn_holding_flock(
+    lock_path: &Path,
+    internal_flag: &str,
+    canon_root: &Path,
+) {
     let Ok(exe) = std::env::current_exe() else { return };
     let _ = ensure_private_cache_dir(&cache_dir());
     let Ok(lf) = open_private_rw_file(lock_path, false) else { return };
-    if unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+    if unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }
+        != 0
+    {
         return;
     }
-    let dup_raw = unsafe { libc::fcntl(lf.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    let dup_raw =
+        unsafe { libc::fcntl(lf.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
     if dup_raw < 0 {
         return;
     }
@@ -338,7 +387,10 @@ pub(super) fn spawn_holding_flock(lock_path: &Path, internal_flag: &str, canon_r
         cmd.pre_exec(move || {
             let _ = libc::setsid();
             let fl = libc::fcntl(dup_raw, libc::F_GETFD);
-            if fl < 0 || libc::fcntl(dup_raw, libc::F_SETFD, fl & !libc::FD_CLOEXEC) < 0 {
+            if fl < 0
+                || libc::fcntl(dup_raw, libc::F_SETFD, fl & !libc::FD_CLOEXEC)
+                    < 0
+            {
                 return Err(io::Error::last_os_error());
             }
             if is_bg_build {
@@ -347,7 +399,12 @@ pub(super) fn spawn_holding_flock(lock_path: &Path, internal_flag: &str, canon_r
                 #[cfg(target_os = "linux")]
                 {
                     let prio: libc::c_int = 0;
-                    let _ = libc::syscall(libc::SYS_sched_setscheduler, 0, libc::SCHED_BATCH, &prio);
+                    let _ = libc::syscall(
+                        libc::SYS_sched_setscheduler,
+                        0,
+                        libc::SCHED_BATCH,
+                        &prio,
+                    );
                 }
             }
             Ok(())
@@ -358,34 +415,41 @@ pub(super) fn spawn_holding_flock(lock_path: &Path, internal_flag: &str, canon_r
 
 /// Adopts an inherited `ZRG_LOCK_FD` after verifying `(st_dev, st_ino)` matches `lock_path`,
 /// falling back to opening + `flock` directly for synchronous or manual invocations.
-pub(super) fn acquire_or_adopt_flock(lock_path: &Path, wait_lock: bool) -> io::Result<Option<File>> {
+pub(super) fn acquire_or_adopt_flock(
+    lock_path: &Path,
+    wait_lock: bool,
+) -> io::Result<Option<File>> {
     static ADOPTED_LOCK_FD: AtomicBool = AtomicBool::new(false);
     let lock_file = open_private_rw_file(lock_path, false)?;
-    let flock_op = if wait_lock { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
-    if !ADOPTED_LOCK_FD.swap(true, Ordering::AcqRel) {
-        if let Some(raw_fd) = std::env::var("ZRG_LOCK_FD")
+    let flock_op =
+        if wait_lock { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
+    if !ADOPTED_LOCK_FD.swap(true, Ordering::AcqRel)
+        && let Some(raw_fd) = std::env::var("ZRG_LOCK_FD")
             .ok()
             .and_then(|s| s.trim().parse::<libc::c_int>().ok())
             .filter(|&fd| fd >= 3 && fd != lock_file.as_raw_fd())
-        {
-            let fl = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
-            if fl >= 0 {
-                let _ = unsafe { libc::fcntl(raw_fd, libc::F_SETFD, fl | libc::FD_CLOEXEC) };
-                let adopted = unsafe { File::from_raw_fd(raw_fd) };
-                if let (Ok(am), Ok(lm)) = (adopted.metadata(), lock_file.metadata())
-                    && (am.dev(), am.ino()) == (lm.dev(), lm.ino())
-                {
-                    drop(lock_file);
-                    return Ok(
-                        (unsafe { libc::flock(adopted.as_raw_fd(), flock_op) } == 0)
-                            .then_some(adopted),
-                    );
-                }
-                drop(adopted);
+    {
+        let fl = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
+        if fl >= 0 {
+            let _ = unsafe {
+                libc::fcntl(raw_fd, libc::F_SETFD, fl | libc::FD_CLOEXEC)
+            };
+            let adopted = unsafe { File::from_raw_fd(raw_fd) };
+            if let (Ok(am), Ok(lm)) =
+                (adopted.metadata(), lock_file.metadata())
+                && (am.dev(), am.ino()) == (lm.dev(), lm.ino())
+            {
+                drop(lock_file);
+                return Ok((unsafe {
+                    libc::flock(adopted.as_raw_fd(), flock_op)
+                } == 0)
+                    .then_some(adopted));
             }
+            drop(adopted);
         }
     }
-    Ok((unsafe { libc::flock(lock_file.as_raw_fd(), flock_op) } == 0).then_some(lock_file))
+    Ok((unsafe { libc::flock(lock_file.as_raw_fd(), flock_op) } == 0)
+        .then_some(lock_file))
 }
 
 #[derive(Clone, Copy)]
@@ -418,17 +482,21 @@ pub(super) fn hash_root(canon_root: &Path) -> HashStem {
     let bytes = canon_root.as_os_str().as_encoded_bytes();
     let mut h2 = 0x84222325cbf29ce4u64;
     for (i, &b) in bytes.iter().enumerate() {
-        h2 ^= (b as u64).wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
+        h2 ^= (b as u64)
+            .wrapping_add((i as u64).wrapping_mul(0x9e3779b97f4a7c15));
         h2 = h2.rotate_left(13).wrapping_mul(0xff51afd7ed558ccd);
     }
-    let h1 = if let Some(sym_salt) = ignore::gitignore::symlink_pwd_cache_salt(canon_root) {
+    let h1 = if let Some(sym_salt) =
+        ignore::gitignore::symlink_pwd_cache_salt(canon_root)
+    {
         let salt_bytes = sym_salt.as_os_str().as_encoded_bytes();
         let mut full = Vec::with_capacity(bytes.len() + 9 + salt_bytes.len());
         full.extend_from_slice(bytes);
         full.extend_from_slice(b"\0sym_pwd\0");
         full.extend_from_slice(salt_bytes);
         for &b in &full[bytes.len()..] {
-            h2 = h2.rotate_left(13).wrapping_mul(0xff51afd7ed558ccd) ^ (b as u64);
+            h2 = h2.rotate_left(13).wrapping_mul(0xff51afd7ed558ccd)
+                ^ (b as u64);
         }
         ignore::gitignore::fnv64_bytes(&full)
     } else {
@@ -443,22 +511,33 @@ pub(super) fn hash_root(canon_root: &Path) -> HashStem {
     HashStem(out)
 }
 
+/// How many digits of `hash_root` a watcher file name keeps; the engine fingerprint follows them.
+const WATCH_ROOT_DIGITS: usize = 24;
+const ENGINE_FP: &str = env!("ZRG_ENGINE_FP");
+/// Everything a watcher leaves in the cache.
+const WATCH_EXTS: [&str; 3] = ["wsock", "wfail", "wlock"];
+
 /// `hash_root` with its last 8 digits replaced by this build's engine fingerprint. It names the
 /// watcher's `.wsock` and `.wlock`, so a new `zrg` neither queries a watcher left running by an
 /// older engine nor waits for its lock; the old one idles out by itself.
 #[cfg(target_os = "linux")]
 pub(super) fn watch_stem(canon_root: &Path) -> HashStem {
-    const ENGINE_FP: &[u8; 8] = env!("ZRG_ENGINE_FP").as_bytes().as_array().unwrap();
     let mut stem = hash_root(canon_root);
-    stem.0[24..].copy_from_slice(ENGINE_FP);
+    stem.0[WATCH_ROOT_DIGITS..].copy_from_slice(ENGINE_FP.as_bytes());
     stem
 }
 
 #[inline]
-pub(super) fn cache_artifact_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+pub(super) fn cache_artifact_path(
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+) -> PathBuf {
     let dir_bytes = dir.as_os_str().as_bytes();
     let need_sep = !dir_bytes.ends_with(b"/");
-    let mut raw = Vec::with_capacity(dir_bytes.len() + usize::from(need_sep) + stem.len() + 1 + ext.len());
+    let mut raw = Vec::with_capacity(
+        dir_bytes.len() + usize::from(need_sep) + stem.len() + 1 + ext.len(),
+    );
     raw.extend_from_slice(dir_bytes);
     if need_sep {
         raw.push(b'/');
@@ -504,7 +583,9 @@ pub(super) fn is_zrg_cache_artifact_name(name: &str) -> bool {
         .into_iter()
         .find_map(|sep| name.split_once(sep))
         .is_some_and(|(stem, pid)| {
-            is_hex32_stem(stem) && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit())
+            is_hex32_stem(stem)
+                && !pid.is_empty()
+                && pid.bytes().all(|b| b.is_ascii_digit())
         })
 }
 
@@ -513,7 +594,8 @@ fn open_verified_owner_regular(path: &Path) -> Option<(File, fs::Metadata)> {
     // Only `record_index_use` may move an index's access time, not `prune_cache` reading its header.
     // `O_NOATIME` needs file ownership, which is checked below anyway.
     #[cfg(target_os = "linux")]
-    const FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOATIME;
+    const FLAGS: libc::c_int =
+        libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOATIME;
     #[cfg(not(target_os = "linux"))]
     const FLAGS: libc::c_int = libc::O_NOFOLLOW | libc::O_NONBLOCK;
     let f = fs::OpenOptions::new()
@@ -540,7 +622,8 @@ fn read_bounded_owner_regular_raw(
         return None;
     }
     let expected = m.len() as usize;
-    let limit = if require_exact_len { (expected as u64) + 1 } else { max_bytes + 1 };
+    let limit =
+        if require_exact_len { (expected as u64) + 1 } else { max_bytes + 1 };
     let mut buf = Vec::with_capacity(expected);
     (&mut f).take(limit).read_to_end(&mut buf).ok()?;
     let len_ok = if require_exact_len {
@@ -567,21 +650,32 @@ pub(super) fn read_bounded_owner_regular_string(
     Some((String::from_utf8(buf).ok()?, m.dev(), m.ino()))
 }
 
-pub(super) fn pread_pod_vec<T: Copy>(file: &File, abs_off: u64, count: usize) -> Option<Vec<T>> {
+pub(super) fn pread_pod_vec<T: Copy>(
+    file: &File,
+    abs_off: u64,
+    count: usize,
+) -> Option<Vec<T>> {
     if count == 0 {
         return Some(Vec::new());
     }
     let byte_len = count.checked_mul(std::mem::size_of::<T>())?;
     let mut out: Vec<T> = Vec::with_capacity(count);
     unsafe {
-        let raw = std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_len);
+        let raw = std::slice::from_raw_parts_mut(
+            out.as_mut_ptr().cast::<u8>(),
+            byte_len,
+        );
         file.read_exact_at(raw, abs_off).ok()?;
         out.set_len(count);
     }
     Some(out)
 }
 
-pub(crate) fn read_at_full(file: &File, dst: &mut [u8], abs_off: u64) -> io::Result<usize> {
+pub(crate) fn read_at_full(
+    file: &File,
+    dst: &mut [u8],
+    abs_off: u64,
+) -> io::Result<usize> {
     let mut filled = 0usize;
     while filled < dst.len() {
         match file.read_at(&mut dst[filled..], abs_off + filled as u64) {
@@ -597,11 +691,17 @@ pub(crate) fn read_at_full(file: &File, dst: &mut [u8], abs_off: u64) -> io::Res
 #[inline]
 unsafe fn errno_ptr() -> *mut libc::c_int {
     #[cfg(target_os = "linux")]
-    unsafe { libc::__errno_location() }
+    unsafe {
+        libc::__errno_location()
+    }
     #[cfg(target_os = "macos")]
-    unsafe { libc::__error() }
+    unsafe {
+        libc::__error()
+    }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    unsafe { libc::__errno() }
+    unsafe {
+        libc::__errno()
+    }
 }
 
 /// WHY: Rejects symlinks in EVERY path component (`openat2(RESOLVE_NO_SYMLINKS)` on Linux;
@@ -641,14 +741,20 @@ pub(super) fn openat_no_symlinks(
         if rc >= 0 {
             return rc as libc::c_int;
         }
-        if !matches!(io::Error::last_os_error().raw_os_error(), Some(libc::ENOSYS | libc::EPERM)) {
+        if !matches!(
+            io::Error::last_os_error().raw_os_error(),
+            Some(libc::ENOSYS | libc::EPERM)
+        ) {
             return -1;
         }
     }
     if !rel_str.contains('/') {
         return unsafe { libc::openat(dfd, rel_cptr, flags_nf) };
     }
-    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let dir_flags = libc::O_RDONLY
+        | libc::O_DIRECTORY
+        | libc::O_NOFOLLOW
+        | libc::O_CLOEXEC;
     let (mut cur_fd, mut owns_cur) = (dfd, false);
     let mut seg_buf = Vec::with_capacity(128);
     let mut parts = rel_str.split('/').peekable();
@@ -668,9 +774,14 @@ pub(super) fn openat_no_symlinks(
         seg_buf.push(0);
         let is_last = parts.peek().is_none();
         let next_fd = unsafe {
-            libc::openat(cur_fd, seg_buf.as_ptr().cast(), if is_last { flags_nf } else { dir_flags })
+            libc::openat(
+                cur_fd,
+                seg_buf.as_ptr().cast(),
+                if is_last { flags_nf } else { dir_flags },
+            )
         };
-        let saved_errno = io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT);
+        let saved_errno =
+            io::Error::last_os_error().raw_os_error().unwrap_or(libc::ENOENT);
         if owns_cur {
             unsafe { libc::close(cur_fd) };
         }
@@ -684,7 +795,11 @@ pub(super) fn openat_no_symlinks(
         cur_fd = next_fd;
         owns_cur = true;
     }
-    if owns_cur { cur_fd } else { unsafe { libc::openat(dfd, c".".as_ptr(), flags_nf) } }
+    if owns_cur {
+        cur_fd
+    } else {
+        unsafe { libc::openat(dfd, c".".as_ptr(), flags_nf) }
+    }
 }
 
 fn openat_no_symlinks_str(
@@ -710,11 +825,14 @@ fn openat_no_symlinks_str(
 }
 
 #[inline]
-pub(super) fn dir_rel_cptr(idx: &LoadedIndex, drec: &DiskDirRec) -> Option<*const libc::c_char> {
+pub(super) fn dir_rel_cptr(
+    idx: &LoadedIndex,
+    drec: &DiskDirRec,
+) -> Option<*const libc::c_char> {
     if drec.rel_len() == 0 {
         Some(c".".as_ptr())
     } else {
-        idx.str_at(drec.rel_off, drec.rel_len()).map(|s| s.as_ptr().cast())
+        idx.pool_span(drec.rel_off, drec.rel_len()).map(|(_, p)| p)
     }
 }
 
@@ -726,13 +844,22 @@ pub(super) fn openat_indexed_dir(
     follow_only: bool,
 ) -> libc::c_int {
     if follow_only {
-        unsafe { libc::openat(root_fd, dir_cptr, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC) }
+        unsafe {
+            libc::openat(
+                root_fd,
+                dir_cptr,
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        }
     } else {
         openat_no_symlinks(
             root_fd,
             dir_cptr,
             drel,
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY
+                | libc::O_DIRECTORY
+                | libc::O_NOFOLLOW
+                | libc::O_CLOEXEC,
         )
     }
 }
@@ -745,7 +872,12 @@ pub(super) fn open_indexed_dir_guard(
 ) -> Option<OwnedDirFd> {
     let drel = idx.str_at(drec.rel_off, drec.rel_len())?;
     let dir_cptr = dir_rel_cptr(idx, drec)?;
-    let fd = OwnedDirFd::from_raw(openat_indexed_dir(root_fd, dir_cptr, drel, drec.is_follow_only()));
+    let fd = OwnedDirFd::from_raw(openat_indexed_dir(
+        root_fd,
+        dir_cptr,
+        drel,
+        drec.is_follow_only(),
+    ));
     fd.0.is_some().then_some(fd)
 }
 
@@ -757,7 +889,8 @@ pub(super) fn fstatat_dir(
 ) -> io::Result<libc::stat> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     let flags = if follow_only { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-    if unsafe { libc::fstatat(root_fd, dir_cptr, st.as_mut_ptr(), flags) } == 0 {
+    if unsafe { libc::fstatat(root_fd, dir_cptr, st.as_mut_ptr(), flags) } == 0
+    {
         Ok(unsafe { st.assume_init() })
     } else {
         Err(io::Error::last_os_error())
@@ -780,7 +913,8 @@ pub(super) fn fstatat_entry(
 ) -> Option<libc::stat> {
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     let flags = if follow_symlink { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-    (unsafe { libc::fstatat(dir_fd, cname.as_ptr(), st.as_mut_ptr(), flags) } == 0)
+    (unsafe { libc::fstatat(dir_fd, cname.as_ptr(), st.as_mut_ptr(), flags) }
+        == 0)
         .then(|| unsafe { st.assume_init() })
 }
 
@@ -788,7 +922,10 @@ pub(super) fn fstatat_entry(
 /// re-resolving path strings (closing TOCTOU symlink windows and per-entry `ReadDir` allocs).
 pub(super) fn for_each_dir_entry_fd<R>(
     dir_fd: libc::c_int,
-    mut on_entry: impl FnMut(&std::ffi::CStr, DirEntryKind) -> std::ops::ControlFlow<R>,
+    mut on_entry: impl FnMut(
+        &std::ffi::CStr,
+        DirEntryKind,
+    ) -> std::ops::ControlFlow<R>,
 ) -> io::Result<Option<R>> {
     struct DirGuard(*mut libc::DIR);
     impl Drop for DirGuard {
@@ -813,9 +950,14 @@ pub(super) fn for_each_dir_entry_fd<R>(
         let ent = unsafe { libc::readdir(dirp) };
         if ent.is_null() {
             let err = unsafe { *errno_ptr() };
-            return if err == 0 { Ok(None) } else { Err(io::Error::from_raw_os_error(err)) };
+            return if err == 0 {
+                Ok(None)
+            } else {
+                Err(io::Error::from_raw_os_error(err))
+            };
         }
-        let cname = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let cname =
+            unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
         if matches!(cname.to_bytes(), b"." | b"..") {
             continue;
         }
@@ -849,12 +991,20 @@ pub(super) fn dir_stat_is_rx(
     st: &libc::stat,
 ) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
-        && ((st.st_uid == unsafe { libc::geteuid() } && (st.st_mode & 0o500) == 0o500)
+        && ((st.st_uid == unsafe { libc::geteuid() }
+            && (st.st_mode & 0o500) == 0o500)
             || unsafe {
-                libc::faccessat(root_fd, dir_cptr, libc::R_OK | libc::X_OK, libc::AT_EACCESS)
+                libc::faccessat(
+                    root_fd,
+                    dir_cptr,
+                    libc::R_OK | libc::X_OK,
+                    libc::AT_EACCESS,
+                )
             } == 0)
 }
 
+/// Linux ignores `O_NONBLOCK` on regular files, so only other systems pay for clearing it.
+#[cfg(not(target_os = "linux"))]
 #[inline]
 fn clear_fresh_rdonly_nonblock(fd: libc::c_int) {
     // `fd` was just opened read-only with `O_NONBLOCK | O_CLOEXEC`; `F_SETFL`
@@ -865,7 +1015,7 @@ fn clear_fresh_rdonly_nonblock(fd: libc::c_int) {
 }
 
 /// WHY: Opens with `O_NONBLOCK` so replaced FIFOs/devices never hang workers, verifies `is_file()`
-/// via `fstat` on the open descriptor, then clears `O_NONBLOCK` before regular reads.
+/// via `fstat` on the open descriptor, then clears `O_NONBLOCK` where regular reads honor it.
 #[inline]
 pub(super) fn openat_regular_file(
     dir_fd: libc::c_int,
@@ -883,12 +1033,16 @@ pub(super) fn openat_regular_file(
     if !meta.is_file() {
         return Ok(None);
     }
+    #[cfg(not(target_os = "linux"))]
     clear_fresh_rdonly_nonblock(file.as_raw_fd());
     Ok(Some((file, meta)))
 }
 
 #[inline]
-pub(super) fn openat_regular_rel_nosym(root_fd: libc::c_int, rel: &str) -> io::Result<(File, u64)> {
+pub(super) fn openat_regular_rel_nosym(
+    root_fd: libc::c_int,
+    rel: &str,
+) -> io::Result<(File, u64)> {
     let fd = openat_no_symlinks_str(
         root_fd,
         rel,
@@ -902,13 +1056,21 @@ pub(super) fn openat_regular_rel_nosym(root_fd: libc::c_int, rel: &str) -> io::R
     if !meta.is_file() {
         return Err(io::Error::from_raw_os_error(libc::EISDIR));
     }
+    #[cfg(not(target_os = "linux"))]
     clear_fresh_rdonly_nonblock(file.as_raw_fd());
     Ok((file, meta.len()))
 }
 
 fn stat_err_probe_tuple(p: &Path) -> [i64; 6] {
     match fs::symlink_metadata(p) {
-        Ok(m) => [1, i64::from(m.mode()), m.ctime(), m.ctime_nsec(), m.mtime(), m.mtime_nsec()],
+        Ok(m) => [
+            1,
+            i64::from(m.mode()),
+            m.ctime(),
+            m.ctime_nsec(),
+            m.mtime(),
+            m.mtime_nsec(),
+        ],
         Err(_) => [0; 6],
     }
 }
@@ -941,16 +1103,20 @@ fn sync_walk_error_stamp_file(
         }
     }
     let tmp_err = tmp_artifact_path(dir, &stem, "err_dirs");
-    if let Ok(mut f) = open_private_rw_file(&tmp_err, true) {
-        if f.write_all(body.as_bytes()).is_ok() && f.flush().is_ok() {
-            let _ = fs::rename(&tmp_err, &err_file);
-            return;
-        }
+    if let Ok(mut f) = open_private_rw_file(&tmp_err, true)
+        && f.write_all(body.as_bytes()).is_ok()
+        && f.flush().is_ok()
+    {
+        let _ = fs::rename(&tmp_err, &err_file);
+        return;
     }
     let _ = fs::remove_file(&tmp_err);
 }
 
-pub(crate) fn should_retry_walk_error_index(canon_root: &Path, idx_file: &File) -> bool {
+pub(crate) fn should_retry_walk_error_index(
+    canon_root: &Path,
+    idx_file: &File,
+) -> bool {
     let age = idx_file
         .metadata()
         .and_then(|m| m.modified())
@@ -959,18 +1125,25 @@ pub(crate) fn should_retry_walk_error_index(canon_root: &Path, idx_file: &File) 
     if age.is_some_and(|a| a < Duration::from_millis(250)) {
         return false;
     }
-    let err_file = cache_artifact_path(&cache_dir(), &hash_root(canon_root), "err_dirs");
-    if let Some((mut f, len)) =
-        open_verified_zidx_file(&err_file).filter(|&(_, l)| l > 0 && l <= 65_536)
+    let err_file =
+        cache_artifact_path(&cache_dir(), &hash_root(canon_root), "err_dirs");
+    if let Some((mut f, len)) = open_verified_zidx_file(&err_file)
+        .filter(|&(_, l)| l > 0 && l <= 65_536)
     {
         let mut txt = String::with_capacity(len as usize);
         if (&mut f).take(65_537).read_to_string(&mut txt).is_ok() {
             let mut checked_any = false;
-            for (stamp_s, path_s) in txt.lines().filter_map(|l| l.split_once('\t')) {
+            for (stamp_s, path_s) in
+                txt.lines().filter_map(|l| l.split_once('\t'))
+            {
                 let mut saved = [0i64; 6];
                 let mut parts = stamp_s.split(':');
                 if saved.iter_mut().all(|slot| {
-                    parts.next().and_then(|x| x.parse().ok()).map(|v| *slot = v).is_some()
+                    parts
+                        .next()
+                        .and_then(|x| x.parse().ok())
+                        .map(|v| *slot = v)
+                        .is_some()
                 }) && parts.next().is_none()
                 {
                     checked_any = true;
@@ -1001,7 +1174,11 @@ impl<'a> SeqPostingsReader<'a> {
         Self { file, base, buf_off: 0, buf_len: 0, buf: vec![0u8; 128 << 10] }
     }
 
-    pub(super) fn read_slice(&mut self, rel_off: u64, len: usize) -> io::Result<&[u8]> {
+    pub(super) fn read_slice(
+        &mut self,
+        rel_off: u64,
+        len: usize,
+    ) -> io::Result<&[u8]> {
         if len == 0 {
             return Ok(&[]);
         }
@@ -1015,9 +1192,16 @@ impl<'a> SeqPostingsReader<'a> {
         if self.buf.len() < cap {
             self.buf.resize(cap, 0);
         }
-        let filled = read_at_full(self.file, &mut self.buf[..cap], self.base + rel_off)?;
+        let filled = read_at_full(
+            self.file,
+            &mut self.buf[..cap],
+            self.base + rel_off,
+        )?;
         if filled < len {
-            return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated zidx postings"));
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated zidx postings",
+            ));
         }
         self.buf_off = rel_off;
         self.buf_len = filled;
@@ -1030,12 +1214,17 @@ pub(super) fn current_vfs_coarse_time() -> Option<(i64, i64)> {
     #[cfg(target_os = "linux")]
     {
         let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
-        if unsafe { libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, ts.as_mut_ptr()) } == 0 {
+        if unsafe {
+            libc::clock_gettime(libc::CLOCK_REALTIME_COARSE, ts.as_mut_ptr())
+        } == 0
+        {
             let ts = unsafe { ts.assume_init() };
             return Some((i64::from(ts.tv_sec), i64::from(ts.tv_nsec)));
         }
     }
-    let dur = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?;
+    let dur = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
     Some((dur.as_secs() as i64, dur.subsec_nanos() as i64))
 }
 
@@ -1046,18 +1235,28 @@ pub(super) fn push_bounded_err_path(mu: &Mutex<Vec<PathBuf>>, p: &Path) {
     }
 }
 
-pub(super) fn visit_ignore_err_paths(err: &ignore::Error, on_path: &mut impl FnMut(&Path)) {
+pub(super) fn visit_ignore_err_paths(
+    err: &ignore::Error,
+    on_path: &mut impl FnMut(&Path),
+) {
     match err {
         ignore::Error::WithPath { path, .. } => on_path(path),
         ignore::Error::Loop { child, .. } => on_path(child),
         ignore::Error::WithLineNumber { err: inner, .. }
-        | ignore::Error::WithDepth { err: inner, .. } => visit_ignore_err_paths(inner, on_path),
-        ignore::Error::Partial(errs) => errs.iter().for_each(|e| visit_ignore_err_paths(e, on_path)),
+        | ignore::Error::WithDepth { err: inner, .. } => {
+            visit_ignore_err_paths(inner, on_path)
+        }
+        ignore::Error::Partial(errs) => {
+            errs.iter().for_each(|e| visit_ignore_err_paths(e, on_path))
+        }
         _ => {}
     }
 }
 
-pub(super) fn record_ignore_err_path(mu: &Mutex<Vec<PathBuf>>, err: &ignore::Error) {
+pub(super) fn record_ignore_err_path(
+    mu: &Mutex<Vec<PathBuf>>,
+    err: &ignore::Error,
+) {
     visit_ignore_err_paths(err, &mut |path| {
         push_bounded_err_path(mu, path);
         if let Some(par) = path.parent() {
@@ -1088,7 +1287,9 @@ fn idle_secs(md: &fs::Metadata) -> u64 {
 /// `noatime`/`relatime` mounts do not, and leaves the mtime that watchers identify it by.
 pub(super) fn record_index_use(idx_file: &File) {
     if idx_file.metadata().is_ok_and(|md| idle_secs(&md) >= 3_600) {
-        let _ = idx_file.set_times(fs::FileTimes::new().set_accessed(std::time::SystemTime::now()));
+        let _ = idx_file.set_times(
+            fs::FileTimes::new().set_accessed(std::time::SystemTime::now()),
+        );
     }
 }
 
@@ -1100,12 +1301,16 @@ fn is_scratch_root(root: &Path) -> bool {
 }
 
 fn is_superseded_zidx_magic(path: &Path) -> bool {
-    let Some((mut f, len)) = open_verified_zidx_file(path) else { return false };
+    let Some((mut f, len)) = open_verified_zidx_file(path) else {
+        return false;
+    };
     if len < 8 {
         return false;
     }
     let mut magic = [0u8; 8];
-    f.read_exact(&mut magic).is_ok() && magic.starts_with(b"ZRGIDX0") && &magic != super::MAGIC
+    f.read_exact(&mut magic).is_ok()
+        && magic.starts_with(b"ZRGIDX")
+        && &magic != super::MAGIC
 }
 
 /// Drops superseded, orphaned, and long-unused indexes plus the leftovers of dead builders and
@@ -1118,22 +1323,30 @@ fn prune_cache(dir: &Path, canon_root: &Path) {
         let lock_path = cache_artifact_path(dir, stem, "lock");
         let _lock_guard = match open_private_rw_file(&lock_path, false) {
             Ok(lf) => {
-                if unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                if unsafe {
+                    libc::flock(lf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+                } != 0
+                {
                     return false;
                 }
                 Some(lf)
             }
             Err(_) => None,
         };
-        for ext in ["zidx", "lock", "wfail", "err_dirs"] {
+        for ext in ["zidx", "lock", "err_dirs"] {
             let _ = fs::remove_file(cache_artifact_path(dir, stem, ext));
         }
         true
     };
     let (mut kept, mut total_bytes) = (Vec::new(), 0u64);
+    let mut watch_stems = HashSet::new();
     for ent in rd.flatten() {
         let fname = ent.file_name();
-        let Some(name) = fname.to_str().filter(|n| is_zrg_cache_artifact_name(n)) else { continue };
+        let Some(name) =
+            fname.to_str().filter(|n| is_zrg_cache_artifact_name(n))
+        else {
+            continue;
+        };
         let Ok(md) = ent.metadata() else { continue };
         let idle = idle_secs(&md);
         if let Some(stem) = name.strip_suffix(".zidx") {
@@ -1143,11 +1356,18 @@ fn prune_cache(dir: &Path, canon_root: &Path) {
             }
             let is_dead = idle > MAX_IDLE_SECS
                 || is_superseded_zidx_magic(&ent.path())
-                || inspect_zidx_header(&ent.path(), false).is_some_and(|sum| {
-                    let root = Path::new(&sum.root);
-                    let is_sub = root != canon_root && root.starts_with(canon_root) && !root.join(".git").exists();
-                    is_sub || (is_scratch_root(root) && (idle > MAX_SCRATCH_IDLE_SECS || !root.exists()))
-                });
+                || inspect_zidx_header(&ent.path(), false).is_some_and(
+                    |sum| {
+                        let root = Path::new(&sum.root);
+                        let is_sub = root != canon_root
+                            && root.starts_with(canon_root)
+                            && !root.join(".git").exists();
+                        is_sub
+                            || (is_scratch_root(root)
+                                && (idle > MAX_SCRATCH_IDLE_SECS
+                                    || !root.exists()))
+                    },
+                );
             if is_dead && remove_index(stem) {
                 total_bytes -= md.len();
             } else if !is_dead {
@@ -1157,23 +1377,43 @@ fn prune_cache(dir: &Path, canon_root: &Path) {
             if idle > DAY_SECS {
                 let _ = fs::remove_file(ent.path());
             }
-        } else if let Some(stem) = name.strip_suffix(".wlock").filter(|_| idle > MAX_IDLE_SECS)
-            && let Ok(lock) = open_private_rw_file(&ent.path(), false)
-            // Holding the lock proves that no watcher is alive behind it.
-            && unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0
+        } else if let Some((stem, ext)) = name.rsplit_once('.')
+            && WATCH_EXTS.contains(&ext)
         {
-            let _ = fs::remove_file(cache_artifact_path(dir, stem, "wsock"));
-            let _ = fs::remove_file(cache_artifact_path(dir, stem, "wfail"));
-            let _ = fs::remove_file(ent.path());
+            watch_stems.insert(stem.to_owned());
         }
     }
     kept.sort_unstable_by(|a, b| b.cmp(a));
-    for (idle, bytes, stem) in kept {
-        if total_bytes <= MAX_CACHE_BYTES || idle <= DAY_SECS {
-            break;
+    kept.retain(|(idle, bytes, stem)| {
+        let evict = total_bytes > MAX_CACHE_BYTES
+            && *idle > DAY_SECS
+            && remove_index(stem);
+        total_bytes -= if evict { *bytes } else { 0 };
+        !evict
+    });
+    // Watcher files of other engine builds, or of roots that no longer have an index.
+    let live_roots: HashSet<&str> = kept
+        .iter()
+        .map(|(_, _, stem)| stem.as_str())
+        .chain([self_hash.as_str()])
+        .map(|stem| &stem[..WATCH_ROOT_DIGITS])
+        .collect();
+    for stem in watch_stems {
+        let (root_digits, engine) = stem.split_at(WATCH_ROOT_DIGITS);
+        if engine == ENGINE_FP && live_roots.contains(root_digits) {
+            continue;
         }
-        if remove_index(&stem) {
-            total_bytes -= bytes;
+        // Holding the lock proves that no watcher is alive behind these files.
+        if let Ok(lock) = open_private_rw_file(
+            &cache_artifact_path(dir, &stem, "wlock"),
+            false,
+        ) && unsafe {
+            libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB)
+        } == 0
+        {
+            for ext in WATCH_EXTS {
+                let _ = fs::remove_file(cache_artifact_path(dir, &stem, ext));
+            }
         }
     }
 }
@@ -1192,8 +1432,11 @@ pub(super) fn finalize_published_index(
     }
     sync_walk_error_stamp_file(dir, canon_root, saw_walk_errors, err_paths);
     #[cfg(target_os = "linux")]
-    let _ = fs::remove_file(cache_artifact_path(dir, &watch_stem(canon_root), "wfail"));
-    let _ = fs::remove_file(cache_artifact_path(dir, &hash_root(canon_root), "wfail"));
+    let _ = fs::remove_file(cache_artifact_path(
+        dir,
+        &watch_stem(canon_root),
+        "wfail",
+    ));
     prune_cache(dir, canon_root);
     Ok(())
 }
@@ -1204,15 +1447,16 @@ pub(super) fn append_aux_pools(
     skipped_dirs: &[String],
     skipped_files: &[String],
 ) -> (Vec<DiskIgnoreRec>, Vec<DiskStrSpan>, Vec<DiskStrSpan>) {
-    let push_spans = |pool: &mut Vec<u8>, items: &[String]| -> Vec<DiskStrSpan> {
-        items
-            .iter()
-            .map(|s| {
-                let (off, len) = push_cstr(pool, s);
-                DiskStrSpan { off, len }
-            })
-            .collect()
-    };
+    let push_spans =
+        |pool: &mut Vec<u8>, items: &[String]| -> Vec<DiskStrSpan> {
+            items
+                .iter()
+                .map(|s| {
+                    let (off, len) = push_cstr(pool, s);
+                    DiskStrSpan { off, len }
+                })
+                .collect()
+        };
     let disk_ig = ignore_files
         .iter()
         .map(|(rel, existed, st)| {
@@ -1265,7 +1509,10 @@ impl<'a> MetaBlockWriter<'a> {
             self.cur_off += take;
             src = &src[take..];
             if self.buf.len() == META_CSUM_BLOCK_BYTES {
-                self.block_csums.push(compute_meta_block_csum32(self.block_idx, &self.buf));
+                self.block_csums.push(compute_meta_block_csum32(
+                    self.block_idx,
+                    &self.buf,
+                ));
                 self.f.write_all(&self.buf)?;
                 self.buf.clear();
                 self.block_idx += 1;
@@ -1285,11 +1532,17 @@ impl<'a> MetaBlockWriter<'a> {
 
     fn push_pod_slice<T: Copy>(&mut self, slice: &[T]) -> io::Result<u32> {
         self.pad8()?;
-        let off = u32::try_from(self.cur_off)
-            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "zidx meta > 4 GiB"))?;
+        let off = u32::try_from(self.cur_off).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "zidx meta > 4 GiB")
+        })?;
         let byte_len = std::mem::size_of_val(slice);
         if byte_len > 0 {
-            let raw = unsafe { std::slice::from_raw_parts(slice.as_ptr().cast::<u8>(), byte_len) };
+            let raw = unsafe {
+                std::slice::from_raw_parts(
+                    slice.as_ptr().cast::<u8>(),
+                    byte_len,
+                )
+            };
             self.write_bytes(raw)?;
         }
         Ok(off)
@@ -1298,7 +1551,8 @@ impl<'a> MetaBlockWriter<'a> {
     fn finish_body(&mut self) -> io::Result<usize> {
         self.pad8()?;
         if !self.buf.is_empty() {
-            self.block_csums.push(compute_meta_block_csum32(self.block_idx, &self.buf));
+            self.block_csums
+                .push(compute_meta_block_csum32(self.block_idx, &self.buf));
             self.f.write_all(&self.buf)?;
             self.buf.clear();
             self.block_idx += 1;
@@ -1313,7 +1567,6 @@ pub(super) struct BuildFlags {
     pub saw_nested_git: bool,
     pub saw_non_utf8: bool,
     pub saw_walk_errors: bool,
-    pub no_multi_hardlink: bool,
     pub ext_ignore_hash: u64,
 }
 
@@ -1365,9 +1618,11 @@ impl BuildMetaCtx<'_> {
             body_len = align8_len(body_len) + slice_bytes;
         }
         body_len = align8_len(body_len);
-        let reserved = align8_len(body_len + body_len.div_ceil(META_CSUM_BLOCK_BYTES) * 4);
+        let reserved = align8_len(
+            body_len + body_len.div_ceil(META_CSUM_BLOCK_BYTES) * 4,
+        );
         let mut f = open_private_rw_file(self.tmp_path, true)?;
-        f.seek(SeekFrom::Start((std::mem::size_of::<DiskHeader>() + reserved) as u64))?;
+        f.seek(SeekFrom::Start((HDR_SIZE + reserved) as u64))?;
         Ok((f, reserved))
     }
 
@@ -1381,7 +1636,8 @@ impl BuildMetaCtx<'_> {
         let (mut f, reserved_meta_len) =
             self.open_postings_file(disk_files, chunk_to_file, max_tris)?;
         let (fbi, entries, csums, bytes) = {
-            let mut pw = PostingsWriter::new(&mut f, chunk_to_file.len(), max_tris);
+            let mut pw =
+                PostingsWriter::new(&mut f, chunk_to_file.len(), max_tris);
             emit_fn(&mut pw)?;
             pw.finish()?
         };
@@ -1390,7 +1646,12 @@ impl BuildMetaCtx<'_> {
             reserved_meta_len,
             disk_files,
             chunk_to_file,
-            PostingsTable { fbi: &fbi, entries: &entries, csums: &csums, bytes },
+            PostingsTable {
+                fbi: &fbi,
+                entries: &entries,
+                csums: &csums,
+                bytes,
+            },
         )
     }
 
@@ -1412,7 +1673,8 @@ impl BuildMetaCtx<'_> {
             };
             if walk_stamp.ino == 0
                 || slot.ino == 0
-                || !cur_meta.is_ok_and(|m| StatStamp::from_meta(&m) == *walk_stamp)
+                || !cur_meta
+                    .is_ok_and(|m| StatStamp::from_meta(&m) == *walk_stamp)
             {
                 slot.mtime_sec = 0;
                 slot.mtime_nsec = 0;
@@ -1422,9 +1684,15 @@ impl BuildMetaCtx<'_> {
             }
         }
 
-        anyhow::ensure!(post.entries.len() == post.csums.len(), "tri_entries / tri_csums mismatch");
-        f.seek(SeekFrom::Start(std::mem::size_of::<DiskHeader>() as u64))?;
-        let mut mw = MetaBlockWriter::new(&mut f, reserved_meta_len.div_ceil(META_CSUM_BLOCK_BYTES) + 1);
+        anyhow::ensure!(
+            post.entries.len() == post.csums.len(),
+            "tri_entries / tri_csums mismatch"
+        );
+        f.seek(SeekFrom::Start(HDR_SIZE as u64))?;
+        let mut mw = MetaBlockWriter::new(
+            &mut f,
+            reserved_meta_len.div_ceil(META_CSUM_BLOCK_BYTES) + 1,
+        );
         let dirs_off = mw.push_pod_slice(self.disk_dirs)?;
         let files_off = mw.push_pod_slice(disk_files)?;
         let ig_off = mw.push_pod_slice(self.disk_ig)?;
@@ -1448,7 +1716,10 @@ impl BuildMetaCtx<'_> {
             f.write_all(block_csums_bytes)?;
         }
         let written_meta = body_len + block_csums_bytes.len();
-        anyhow::ensure!(align8_len(written_meta) <= reserved_meta_len, "zidx meta overflow");
+        anyhow::ensure!(
+            align8_len(written_meta) <= reserved_meta_len,
+            "zidx meta overflow"
+        );
         let mut pad_rem = reserved_meta_len - written_meta;
         let zeros = [0u8; 4096];
         while pad_rem > 0 {
@@ -1457,7 +1728,12 @@ impl BuildMetaCtx<'_> {
             pad_rem -= step;
         }
 
-        let no_always_scan = disk_files.iter().all(|fl| (fl.flags & FILE_FLAG_ALWAYS_SCAN) == 0);
+        let (mut no_always_scan, mut hardlinked) = (true, 0usize);
+        for f in disk_files {
+            no_always_scan &= (f.flags & FILE_FLAG_ALWAYS_SCAN) == 0;
+            hardlinked +=
+                usize::from((f.flags & FILE_FLAG_MULTI_HARDLINK) != 0);
+        }
         let identity_chunks = no_always_scan
             && chunk_to_file.len() == disk_files.len()
             && chunk_to_file
@@ -1495,9 +1771,18 @@ impl BuildMetaCtx<'_> {
                 | if fl.follow_ready { HDR_FLAG_FOLLOW_READY } else { 0 }
                 | if fl.saw_nested_git { HDR_FLAG_HAS_NESTED_GIT } else { 0 }
                 | if fl.saw_non_utf8 { HDR_FLAG_HAS_NON_UTF8 } else { 0 }
-                | if fl.saw_walk_errors { HDR_FLAG_HAD_WALK_ERRORS } else { 0 }
+                | if fl.saw_walk_errors {
+                    HDR_FLAG_HAD_WALK_ERRORS
+                } else {
+                    0
+                }
                 | if no_always_scan { HDR_FLAG_NO_ALWAYS_SCAN } else { 0 }
-                | if fl.no_multi_hardlink { HDR_FLAG_NO_MULTI_HARDLINK } else { 0 }
+                | if hardlinked == 0 { HDR_FLAG_NO_MULTI_HARDLINK } else { 0 }
+                | if hardlinked <= MAX_BOUNDED_HARDLINKS {
+                    HDR_FLAG_BOUNDED_HARDLINKS
+                } else {
+                    0
+                }
                 | if identity_chunks { HDR_FLAG_IDENTITY_CHUNKS } else { 0 },
             _pad: 0,
             ext_ignore_hash: fl.ext_ignore_hash,
@@ -1509,11 +1794,12 @@ impl BuildMetaCtx<'_> {
                 HEADER_HASHED_PREFIX_BYTES,
             )
         };
-        hdr.header_checksum = compute_header_and_core_checksum(hdr_prefix, block_csums_bytes);
+        hdr.header_checksum =
+            compute_header_and_core_checksum(hdr_prefix, block_csums_bytes);
         let hdr_bytes = unsafe {
             std::slice::from_raw_parts(
                 (&hdr as *const DiskHeader).cast::<u8>(),
-                std::mem::size_of::<DiskHeader>(),
+                HDR_SIZE,
             )
         };
         f.seek(SeekFrom::Start(0))?;
@@ -1538,42 +1824,58 @@ pub(super) fn write_identity_incremental(
     let old_tri_csums = old_idx
         .try_tri_csums()
         .ok_or_else(|| anyhow::anyhow!("corrupt old tri_csums"))?;
-    anyhow::ensure!(old_tris.len() == old_tri_csums.len(), "old tri_entries / tri_csums mismatch");
+    anyhow::ensure!(
+        old_tris.len() == old_tri_csums.len(),
+        "old tri_entries / tri_csums mismatch"
+    );
     let (mut f, reserved_meta_len) =
         ctx.open_postings_file(disk_files, chunk_to_file, old_tris.len())?;
 
     {
-        let mut reader = SeqPostingsReader::new(&old_idx.idx_file, old_idx.postings_base);
+        let mut reader =
+            SeqPostingsReader::new(&old_idx.idx_file, old_idx.postings_base);
         let mut post_wtr = BufWriter::with_capacity(128 << 10, &mut f);
         let mut written = 0u64;
-        for (ei, e) in old_tris.iter().enumerate() {
-            let byte_len = (e.post_len & !POST_FLAG_BITMAP) as usize;
-            anyhow::ensure!(e.post_offset as u64 == written, "non-contiguous old posting offset");
-            let raw = reader.read_slice(e.post_offset as u64, byte_len)?;
+        for (e, &csum) in old_tris.iter().zip(old_tri_csums) {
+            if e.is_elided() {
+                anyhow::ensure!(
+                    e.is_valid(old_idx.hdr.num_chunks) && csum == 0,
+                    "corrupt elided old tri entry"
+                );
+                continue;
+            }
             anyhow::ensure!(
-                old_tri_csums[ei] == compute_posting_csum32(e.tri, raw),
+                e.is_valid(old_idx.hdr.num_chunks)
+                    && e.post_offset as u64 == written,
+                "non-contiguous or corrupt old posting entry"
+            );
+            let raw = reader
+                .read_slice(e.post_offset as u64, e.post_len as usize)?;
+            anyhow::ensure!(
+                csum == compute_posting_csum32(e.tri, raw),
                 "old posting checksum mismatch"
             );
-            if byte_len > 0 {
-                post_wtr.write_all(raw)?;
-                written += byte_len as u64;
-            }
+            post_wtr.write_all(raw)?;
+            written += raw.len() as u64;
         }
-        anyhow::ensure!(written == old_idx.hdr.postings_len, "old postings length mismatch");
+        anyhow::ensure!(
+            written == old_idx.hdr.postings_len,
+            "old postings length mismatch"
+        );
         post_wtr.flush()?;
     }
 
-    let fbi_copy: [u32; 257] = old_idx
-        .first_byte_index()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("old first_byte_index len != 257"))?;
+    let fbi: &[u32; 257] = old_idx
+        .meta_slice::<u32>(old_idx.hdr.fbi_off, 0, 257)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| anyhow::anyhow!("corrupt old first_byte_index"))?;
     ctx.commit_index(
         f,
         reserved_meta_len,
         disk_files,
         chunk_to_file,
         PostingsTable {
-            fbi: &fbi_copy,
+            fbi,
             entries: old_tris,
             csums: old_tri_csums,
             bytes: old_idx.hdr.postings_len,
@@ -1584,8 +1886,6 @@ pub(super) fn write_identity_incremental(
 pub(super) struct PostingsWriter<'a> {
     wtr: BufWriter<&'a mut File>,
     pub total_chunks: usize,
-    pub exact_bitmap_words: usize,
-    pub exact_bitmap_bytes: usize,
     first_byte_index: [u32; 257],
     tri_entries: Vec<DiskTriEntry>,
     tri_csums: Vec<u32>,
@@ -1594,13 +1894,14 @@ pub(super) struct PostingsWriter<'a> {
 }
 
 impl<'a> PostingsWriter<'a> {
-    pub(super) fn new(f: &'a mut File, total_chunks: usize, cap: usize) -> Self {
-        let exact_bitmap_words = total_chunks.div_ceil(64);
+    pub(super) fn new(
+        f: &'a mut File,
+        total_chunks: usize,
+        cap: usize,
+    ) -> Self {
         Self {
             wtr: BufWriter::with_capacity(128 << 10, f),
             total_chunks,
-            exact_bitmap_words,
-            exact_bitmap_bytes: exact_bitmap_words * 8,
             first_byte_index: [0u32; 257],
             tri_entries: Vec::with_capacity(cap),
             tri_csums: Vec::with_capacity(cap),
@@ -1609,118 +1910,70 @@ impl<'a> PostingsWriter<'a> {
         }
     }
 
-    #[inline]
-    fn emit_raw(&mut self, tri: u32, doc_freq: u32, flag: u32, payload: &[u8]) -> anyhow::Result<()> {
+    fn push_entry(&mut self, entry: DiskTriEntry, csum: u32) {
         let entry_idx = self.tri_entries.len() as u32;
-        let b0 = ((tri >> 16) & 0xff) as usize;
+        let b0 = ((entry.tri >> 16) & 0xff) as usize;
         while self.cur_b0 <= b0 {
             self.first_byte_index[self.cur_b0] = entry_idx;
             self.cur_b0 += 1;
         }
-        let post_offset = u32::try_from(self.post_bytes_written)
-            .map_err(|_| anyhow::anyhow!("postings exceed 4 GiB"))?;
-        let csum = compute_posting_csum32(tri, payload);
-        if !payload.is_empty() {
-            self.wtr.write_all(payload)?;
-            self.post_bytes_written += payload.len() as u64;
-        }
-        self.tri_entries.push(DiskTriEntry {
-            tri,
-            post_offset,
-            post_len: (payload.len() as u32) | flag,
-            doc_freq,
-        });
+        self.tri_entries.push(entry);
         self.tri_csums.push(csum);
-        Ok(())
     }
 
-    #[inline]
-    pub(super) fn try_emit_stop_or_all(&mut self, tri: u32, doc_freq: u32) -> anyhow::Result<bool> {
-        if self.total_chunks > 0
-            && ((doc_freq as usize) == self.total_chunks
-                || zidx_codec::is_stop_trigram(doc_freq as usize, self.total_chunks))
-        {
-            self.emit_raw(tri, self.total_chunks as u32, 0, &[])?;
-            return Ok(true);
-        }
-        Ok(false)
+    /// Records that `tri` is in too many chunks to filter by. The entry itself must stay: a missing
+    /// one would mean that no chunk contains `tri`.
+    pub(super) fn emit_elided(&mut self, tri: u32, doc_freq: u32) {
+        self.push_entry(
+            DiskTriEntry {
+                tri,
+                post_offset: 0,
+                post_len: POST_LEN_ELIDED,
+                doc_freq,
+            },
+            0,
+        );
     }
 
-    /// Re-emits an old posting whose chunk set is unchanged; `raw` was already checksum-verified.
-    pub(super) fn emit_unchanged(&mut self, e: DiskTriEntry, raw: &[u8]) -> anyhow::Result<()> {
-        self.emit_raw(e.tri, e.doc_freq, e.post_len & POST_FLAG_BITMAP, raw)
-    }
-
-    #[inline]
-    pub(super) fn emit_bitmap(&mut self, tri: u32, doc_freq: u32, bits: &[u64]) -> anyhow::Result<()> {
-        assert_eq!(bits.len(), self.exact_bitmap_words);
-        let raw = unsafe { std::slice::from_raw_parts(bits.as_ptr().cast::<u8>(), self.exact_bitmap_bytes) };
-        self.emit_raw(tri, doc_freq, POST_FLAG_BITMAP, raw)
-    }
-
-    #[inline]
-    pub(super) fn emit_stream(&mut self, tri: u32, doc_freq: u32, bytes: &[u8]) -> anyhow::Result<()> {
-        self.emit_raw(tri, doc_freq, 0, bytes)
-    }
-
-    pub(super) fn emit_finished_stream(
+    /// Writes the encoded posting list `bytes`, or elides it when `tri` is a stop trigram.
+    pub(super) fn emit_stream(
         &mut self,
         tri: u32,
         doc_freq: u32,
-        stream_bytes: &[u8],
-        scratch_bits: &mut Vec<u64>,
+        bytes: &[u8],
     ) -> anyhow::Result<()> {
-        if doc_freq == 0 || self.try_emit_stop_or_all(tri, doc_freq)? {
+        if zidx_codec::is_stop_trigram(doc_freq as usize, self.total_chunks) {
+            self.emit_elided(tri, doc_freq);
             return Ok(());
         }
-        if self.exact_bitmap_bytes > 0 && stream_bytes.len() > self.exact_bitmap_bytes {
-            scratch_bits.clear();
-            scratch_bits.resize(self.exact_bitmap_words, 0);
-            if zidx_codec::decode_nibrle_to_bits(
-                stream_bytes,
-                doc_freq as usize,
-                self.total_chunks,
-                scratch_bits,
-            ) {
-                return self.emit_bitmap(tri, doc_freq, scratch_bits);
-            }
-        }
-        self.emit_stream(tri, doc_freq, stream_bytes)
+        let post_offset = u32::try_from(self.post_bytes_written)
+            .map_err(|_| anyhow::anyhow!("postings exceed 4 GiB"))?;
+        let post_len = u32::try_from(bytes.len())
+            .ok()
+            .filter(|&n| n > 0 && n != POST_LEN_ELIDED)
+            .ok_or_else(|| anyhow::anyhow!("invalid posting length"))?;
+        self.wtr.write_all(bytes)?;
+        self.post_bytes_written += bytes.len() as u64;
+        self.push_entry(
+            DiskTriEntry { tri, post_offset, post_len, doc_freq },
+            compute_posting_csum32(tri, bytes),
+        );
+        Ok(())
     }
 
-    pub(super) fn emit_bits_auto(
-        &mut self,
-        tri: u32,
-        bits: &[u64],
-        enc: &mut zidx_codec::PostingStreamEncoder,
-        enc_buf: &mut Vec<u8>,
-    ) -> anyhow::Result<()> {
-        let doc_freq: u32 = bits.iter().map(|w| w.count_ones()).sum();
-        if doc_freq == 0 || self.try_emit_stop_or_all(tri, doc_freq)? {
-            return Ok(());
-        }
-        enc_buf.clear();
-        enc.reset();
-        for (w_idx, &word) in bits.iter().enumerate() {
-            let (mut m, c_base) = (word, (w_idx * 64) as u32);
-            while m != 0 {
-                enc.push(c_base + m.trailing_zeros(), enc_buf);
-                m &= m - 1;
-            }
-        }
-        enc.finish(enc_buf);
-        if self.exact_bitmap_bytes > 0 && enc_buf.len() > self.exact_bitmap_bytes {
-            return self.emit_bitmap(tri, doc_freq, bits);
-        }
-        self.emit_stream(tri, doc_freq, enc_buf)
-    }
-
-    fn finish(mut self) -> io::Result<([u32; 257], Vec<DiskTriEntry>, Vec<u32>, u64)> {
+    fn finish(
+        mut self,
+    ) -> io::Result<([u32; 257], Vec<DiskTriEntry>, Vec<u32>, u64)> {
         while self.cur_b0 <= 256 {
             self.first_byte_index[self.cur_b0] = self.tri_entries.len() as u32;
             self.cur_b0 += 1;
         }
         self.wtr.flush()?;
-        Ok((self.first_byte_index, self.tri_entries, self.tri_csums, self.post_bytes_written))
+        Ok((
+            self.first_byte_index,
+            self.tri_entries,
+            self.tri_csums,
+            self.post_bytes_written,
+        ))
     }
 }

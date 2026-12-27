@@ -18,7 +18,8 @@ fn byte_rarity_rank(lower_or_exact: u8, is_case_folded: bool) -> u16 {
         b'_' | b':' | b'/' | b'\\' | b'=' | b'+' | b'*' | b'&' | b'|' => 12,
         b'0'..=b'9' => 16,
         b'b' | b'p' | b'y' | b'g' | b'f' | b'w' => 24,
-        b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b'-' | b'.' => 28,
+        b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'<' | b'>' | b'-'
+        | b'.' => 28,
         b'm' | b'u' | b'c' | b'd' => 40,
         b'l' | b'h' | b'r' | b'n' | b's' => 64,
         b'i' | b'o' | b'a' | b't' => 88,
@@ -37,14 +38,19 @@ struct FoldAtom {
 }
 
 #[inline(always)]
-fn for_each_class_elem(cls: &hir::Class, mut f: impl FnMut(&[u8], bool) -> bool) -> bool {
+fn for_each_class_elem(
+    cls: &hir::Class,
+    mut f: impl FnMut(&[u8], bool) -> bool,
+) -> bool {
     match *cls {
         hir::Class::Unicode(ref c) => {
             let mut tmp = [0u8; 4];
             for r in c.iter() {
-                let span_exceeds_8 = (r.end() as u32).saturating_sub(r.start() as u32) > 8;
+                let span_exceeds_8 =
+                    (r.end() as u32).saturating_sub(r.start() as u32) > 8;
                 for ch in r.start()..=r.end() {
-                    if !f(ch.encode_utf8(&mut tmp).as_bytes(), span_exceeds_8) {
+                    if !f(ch.encode_utf8(&mut tmp).as_bytes(), span_exceeds_8)
+                    {
                         return false;
                     }
                 }
@@ -67,14 +73,18 @@ fn for_each_class_elem(cls: &hir::Class, mut f: impl FnMut(&[u8], bool) -> bool)
 impl FoldAtom {
     #[inline(always)]
     fn exact(b: u8) -> Option<Self> {
-        (!matches!(b, b'\n' | b'\r' | 0)).then_some(Self { mask: 0, target: b })
+        (!matches!(b, b'\n' | b'\r' | 0))
+            .then_some(Self { mask: 0, target: b })
     }
 
     #[inline(always)]
     fn from_class(cls: &hir::Class) -> Option<Self> {
         let (mut count, mut first, mut second) = (0u32, 0u8, 0u8);
         let ok = for_each_class_elem(cls, |bytes, _| {
-            if bytes.len() != 1 || bytes[0] > 0x7f || Self::exact(bytes[0]).is_none() {
+            if bytes.len() != 1
+                || bytes[0] > 0x7f
+                || Self::exact(bytes[0]).is_none()
+            {
                 return false;
             }
             match count {
@@ -91,9 +101,11 @@ impl FoldAtom {
         match count {
             1 => Self::exact(first),
             2 => {
-                let (lo, hi) = (first.to_ascii_lowercase(), first.to_ascii_uppercase());
+                let (lo, hi) =
+                    (first.to_ascii_lowercase(), first.to_ascii_uppercase());
                 (lo.is_ascii_lowercase()
-                    && ((first == hi && second == lo) || (first == lo && second == hi)))
+                    && ((first == hi && second == lo)
+                        || (first == lo && second == hi)))
                     .then_some(Self { mask: 0x20, target: lo })
             }
             _ => None,
@@ -109,14 +121,20 @@ fn peel_captures(mut hir: &Hir) -> &Hir {
     hir
 }
 
-fn collect_mandatory_runs(hir: &Hir, cur: &mut Vec<FoldAtom>, best: &mut Vec<FoldAtom>) {
+fn collect_mandatory_runs(
+    hir: &Hir,
+    cur: &mut Vec<FoldAtom>,
+    best: &mut Vec<FoldAtom>,
+) {
     let flush = |cur: &mut Vec<FoldAtom>, best: &mut Vec<FoldAtom>| {
         if score_run(cur) > score_run(best) {
             *best = cur.clone();
         }
         cur.clear();
     };
-    let push_or_flush = |atom: Option<FoldAtom>, cur: &mut Vec<FoldAtom>, best: &mut Vec<FoldAtom>| {
+    let push_or_flush = |atom: Option<FoldAtom>,
+                         cur: &mut Vec<FoldAtom>,
+                         best: &mut Vec<FoldAtom>| {
         if let Some(a) = atom {
             if cur.len() < 64 {
                 cur.push(a);
@@ -134,8 +152,12 @@ fn collect_mandatory_runs(hir: &Hir, cur: &mut Vec<FoldAtom>, best: &mut Vec<Fol
                 push_or_flush(FoldAtom::exact(b), cur, best);
             }
         }
-        HirKind::Class(ref cls) => push_or_flush(FoldAtom::from_class(cls), cur, best),
-        HirKind::Capture(hir::Capture { ref sub, .. }) => collect_mandatory_runs(sub, cur, best),
+        HirKind::Class(ref cls) => {
+            push_or_flush(FoldAtom::from_class(cls), cur, best)
+        }
+        HirKind::Capture(hir::Capture { ref sub, .. }) => {
+            collect_mandatory_runs(sub, cur, best)
+        }
         HirKind::Concat(ref subs) => {
             for sub in subs {
                 collect_mandatory_runs(sub, cur, best);
@@ -167,7 +189,8 @@ fn score_run(run: &[FoldAtom]) -> u32 {
     if best_two.0 >= 220 {
         return 0;
     }
-    (run.len() as u32) * 32 + 500u32.saturating_sub((best_two.0 + best_two.1) as u32)
+    (run.len() as u32) * 32
+        + 500u32.saturating_sub((best_two.0 + best_two.1) as u32)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,18 +216,23 @@ fn detect_simd_tier_uncached() -> SimdTier {
         let s = ov.to_string_lossy();
         let t = s.trim();
         if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
-            if t.eq_ignore_ascii_case("scalar") || t.eq_ignore_ascii_case("sse2") {
+            if t.eq_ignore_ascii_case("scalar")
+                || t.eq_ignore_ascii_case("sse2")
+            {
                 return SimdTier::Scalar;
             }
             #[cfg(target_arch = "x86_64")]
-            if (t.eq_ignore_ascii_case("avx512") || t.eq_ignore_ascii_case("avx-512"))
+            if (t.eq_ignore_ascii_case("avx512")
+                || t.eq_ignore_ascii_case("avx-512"))
                 && std::is_x86_feature_detected!("avx512f")
                 && std::is_x86_feature_detected!("avx512bw")
             {
                 return SimdTier::Avx512;
             }
             #[cfg(target_arch = "x86_64")]
-            if t.eq_ignore_ascii_case("avx2") && std::is_x86_feature_detected!("avx2") {
+            if t.eq_ignore_ascii_case("avx2")
+                && std::is_x86_feature_detected!("avx2")
+            {
                 return SimdTier::Avx2;
             }
             #[cfg(target_arch = "aarch64")]
@@ -221,7 +249,9 @@ fn detect_simd_tier_uncached() -> SimdTier {
     }
     #[cfg(target_arch = "x86_64")]
     {
-        if std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bw") {
+        if std::is_x86_feature_detected!("avx512f")
+            && std::is_x86_feature_detected!("avx512bw")
+        {
             return SimdTier::Avx512;
         }
         if std::is_x86_feature_detected!("avx2") {
@@ -240,11 +270,15 @@ fn detect_simd_tier_uncached() -> SimdTier {
 pub fn active_simd_tier_label() -> &'static str {
     match detect_simd_tier() {
         #[cfg(target_arch = "x86_64")]
-        SimdTier::Avx512 => "AVX-512 F+BW (512-bit Teddy-512 nibble LUT, 64 B/iter)",
+        SimdTier::Avx512 => {
+            "AVX-512 F+BW (512-bit Teddy-512 nibble LUT, 64 B/iter)"
+        }
         #[cfg(target_arch = "x86_64")]
         SimdTier::Avx2 => "AVX2 (256-bit Teddy-256 nibble LUT, 32 B/iter)",
         #[cfg(target_arch = "aarch64")]
-        SimdTier::Neon => "ARM64 NEON (128-bit vqtbl1q_u8 nibble LUT, 16 B/iter)",
+        SimdTier::Neon => {
+            "ARM64 NEON (128-bit vqtbl1q_u8 nibble LUT, 16 B/iter)"
+        }
         SimdTier::Scalar => "Scalar byte-table fallback (no wide SIMD active)",
     }
 }
@@ -292,7 +326,10 @@ impl TeddyLut {
             let (mut best_k, mut best_rank) = (0usize, u32::MAX);
             for k in 0..=(b.targets.len() - 3) {
                 let rank: u32 = (0..3)
-                    .map(|d| byte_rarity_rank(b.targets[k + d], b.masks[k + d] != 0) as u32)
+                    .map(|d| {
+                        byte_rarity_rank(b.targets[k + d], b.masks[k + d] != 0)
+                            as u32
+                    })
                     .sum();
                 if rank <= best_rank {
                     (best_rank, best_k) = (rank, k);
@@ -307,7 +344,13 @@ impl TeddyLut {
                 bank[d][1][((t ^ m) >> 4) as usize] |= bit;
             }
         }
-        Self { triple_idx, max_triple_idx, max_branch_len, has_bank_b: branches.len() > 8, luts }
+        Self {
+            triple_idx,
+            max_triple_idx,
+            max_branch_len,
+            has_bank_b: branches.len() > 8,
+            luts,
+        }
     }
 }
 
@@ -326,7 +369,11 @@ pub(crate) enum Avx512CaseFoldPrefilter {
 }
 
 impl Avx512CaseFoldPrefilter {
-    pub(crate) fn from_hir(hir: &Hir, has_line_term: bool, force_even_if_exact: bool) -> Option<Self> {
+    pub(crate) fn from_hir(
+        hir: &Hir,
+        has_line_term: bool,
+        force_even_if_exact: bool,
+    ) -> Option<Self> {
         if !has_line_term {
             return None;
         }
@@ -334,12 +381,26 @@ impl Avx512CaseFoldPrefilter {
         if tier == SimdTier::Scalar {
             return None;
         }
-        let opt_single = SingleCaseFoldPrefilter::from_hir(hir, force_even_if_exact, 2, tier);
+        let opt_single = SingleCaseFoldPrefilter::from_hir(
+            hir,
+            force_even_if_exact,
+            2,
+            tier,
+        );
         let mut best_alt: Option<(u32, MultiAltCaseFoldPrefilter)> = None;
-        collect_best_mandatory_alt(hir, force_even_if_exact, tier, &mut best_alt);
+        collect_best_mandatory_alt(
+            hir,
+            force_even_if_exact,
+            tier,
+            &mut best_alt,
+        );
 
         match (opt_single, best_alt) {
-            (Some(s), Some((alt_sc, m))) if alt_sc > s.selectivity_score + 64 => Some(Self::MultiAlt(Box::new(m))),
+            (Some(s), Some((alt_sc, m)))
+                if alt_sc > s.selectivity_score + 64 =>
+            {
+                Some(Self::MultiAlt(Box::new(m)))
+            }
             (Some(s), _) => Some(Self::Single(s)),
             (None, Some((_, m))) => Some(Self::MultiAlt(Box::new(m))),
             (None, None) => None,
@@ -367,15 +428,28 @@ fn collect_best_mandatory_alt(
         }
         HirKind::Concat(ref subs) => {
             for sub in subs {
-                collect_best_mandatory_alt(sub, force_even_if_exact, tier, best);
+                collect_best_mandatory_alt(
+                    sub,
+                    force_even_if_exact,
+                    tier,
+                    best,
+                );
             }
         }
         HirKind::Repetition(ref rep) if rep.min >= 1 => {
-            collect_best_mandatory_alt(&rep.sub, force_even_if_exact, tier, best);
+            collect_best_mandatory_alt(
+                &rep.sub,
+                force_even_if_exact,
+                tier,
+                best,
+            );
         }
         HirKind::Alternation(ref subs) => {
-            if let Some((sc, pf)) = MultiAltCaseFoldPrefilter::from_subs(subs, force_even_if_exact, tier)
-                && best.as_ref().is_none_or(|(cur_sc, _)| sc > *cur_sc)
+            if let Some((sc, pf)) = MultiAltCaseFoldPrefilter::from_subs(
+                subs,
+                force_even_if_exact,
+                tier,
+            ) && best.as_ref().is_none_or(|(cur_sc, _)| sc > *cur_sc)
             {
                 *best = Some((sc, pf));
             }
@@ -390,18 +464,28 @@ macro_rules! step_windows {
         let max_off = $max_off;
         let mut $off = 0usize;
         while $off + $lanes <= max_off {
-            { let ($base, $flt): (usize, $mask_ty) = ($off, !0); $body }
-            { let ($base, $flt): (usize, $mask_ty) = ($off + $lanes, !0); $body }
+            {
+                let ($base, $flt): (usize, $mask_ty) = ($off, !0);
+                $body
+            }
+            {
+                let ($base, $flt): (usize, $mask_ty) = ($off + $lanes, !0);
+                $body
+            }
             $off += 2 * $lanes;
         }
         while $off <= max_off {
-            { let ($base, $flt): (usize, $mask_ty) = ($off, !0); $body }
+            {
+                let ($base, $flt): (usize, $mask_ty) = ($off, !0);
+                $body
+            }
             $off += $lanes;
         }
         let overlap = $off - max_off;
         if ($tail_ok) && overlap < $lanes {
             debug_assert!(overlap > 0);
-            let ($base, $flt): (usize, $mask_ty) = (max_off, (!0 as $mask_ty) << overlap);
+            let ($base, $flt): (usize, $mask_ty) =
+                (max_off, (!0 as $mask_ty) << overlap);
             $body
         }
         None
@@ -433,7 +517,9 @@ mod neon {
             return 0;
         }
         // SAFETY: `BITS` is 16 readable bytes.
-        let bits = a::vandq_u8(a::vtstq_u8(v, v), unsafe { a::vld1q_u8(BITS.as_ptr()) });
+        let bits = a::vandq_u8(a::vtstq_u8(v, v), unsafe {
+            a::vld1q_u8(BITS.as_ptr())
+        });
         u16::from(a::vaddv_u8(a::vget_low_u8(bits)))
             | (u16::from(a::vaddv_u8(a::vget_high_u8(bits))) << 8)
     }
@@ -522,12 +608,17 @@ macro_rules! impl_teddy_kernel {
 }
 
 impl MultiAltCaseFoldPrefilter {
-    fn from_subs(subs: &[Hir], force_even_if_exact: bool, tier: SimdTier) -> Option<(u32, Self)> {
+    fn from_subs(
+        subs: &[Hir],
+        force_even_if_exact: bool,
+        tier: SimdTier,
+    ) -> Option<(u32, Self)> {
         if !(2..=16).contains(&subs.len()) {
             return None;
         }
         let mut branches = Vec::with_capacity(subs.len());
-        let (mut any_fold, mut min_branch_len, mut min_sc) = (false, usize::MAX, u32::MAX);
+        let (mut any_fold, mut min_branch_len, mut min_sc) =
+            (false, usize::MAX, u32::MAX);
         for sub in subs {
             let b = SingleCaseFoldPrefilter::from_hir(sub, true, 3, tier)?;
             any_fold |= b.masks.iter().any(|&m| m != 0);
@@ -558,11 +649,17 @@ impl MultiAltCaseFoldPrefilter {
         }
         match self.branches[0].simd_tier {
             #[cfg(target_arch = "x86_64")]
-            SimdTier::Avx512 if haystack.len() >= 66 => unsafe { self.find_avx512_teddy(haystack) },
+            SimdTier::Avx512 if haystack.len() >= 66 => unsafe {
+                self.find_avx512_teddy(haystack)
+            },
             #[cfg(target_arch = "x86_64")]
-            SimdTier::Avx512 | SimdTier::Avx2 if haystack.len() >= 34 => unsafe { self.find_avx2_teddy(haystack) },
+            SimdTier::Avx512 | SimdTier::Avx2 if haystack.len() >= 34 => unsafe {
+                self.find_avx2_teddy(haystack)
+            },
             #[cfg(target_arch = "aarch64")]
-            SimdTier::Neon if haystack.len() >= 18 => unsafe { self.find_neon_teddy(haystack) },
+            SimdTier::Neon if haystack.len() >= 18 => unsafe {
+                self.find_neon_teddy(haystack)
+            },
             _ => self.find_scalar(haystack),
         }
     }
@@ -571,7 +668,9 @@ impl MultiAltCaseFoldPrefilter {
     fn find_scalar(&self, haystack: &[u8]) -> Option<usize> {
         let mut best: Option<usize> = None;
         for b in self.branches.iter() {
-            let slice = best.map_or(haystack, |cur| &haystack[..(cur + b.targets.len()).min(haystack.len())]);
+            let slice = best.map_or(haystack, |cur| {
+                &haystack[..(cur + b.targets.len()).min(haystack.len())]
+            });
             if let Some(pos) = b.find_scalar(slice) {
                 best = Some(best.map_or(pos, |cur| cur.min(pos)));
             }
@@ -596,7 +695,8 @@ impl MultiAltCaseFoldPrefilter {
             let mut bbits = (lanes_a[k] as u16) | hi;
             while bbits != 0 {
                 let bi = bbits.trailing_zeros() as usize;
-                if let Some(cand) = (base + k).checked_sub(self.teddy.triple_idx[bi])
+                if let Some(cand) =
+                    (base + k).checked_sub(self.teddy.triple_idx[bi])
                     && best.is_none_or(|cur| cand < cur)
                     && self.branches[bi].verify_at(haystack, cand)
                 {
@@ -620,26 +720,59 @@ impl MultiAltCaseFoldPrefilter {
 
     #[cfg(target_arch = "x86_64")]
     impl_teddy_kernel!(
-        find_avx512_teddy, x86_64, ["avx512f", "avx512bw"], 64, __m512i, u64,
-        |p| _mm512_broadcast_i32x4(_mm_loadu_si128(p.cast())), _mm512_setzero_si512, _mm512_set1_epi8,
-        _mm512_loadu_si512, _mm512_storeu_si512, _mm512_and_si512,
-        _mm512_srli_epi16, _mm512_shuffle_epi8, |h, _z| _mm512_test_epi8_mask(h, h)
+        find_avx512_teddy,
+        x86_64,
+        ["avx512f", "avx512bw"],
+        64,
+        __m512i,
+        u64,
+        |p| _mm512_broadcast_i32x4(_mm_loadu_si128(p.cast())),
+        _mm512_setzero_si512,
+        _mm512_set1_epi8,
+        _mm512_loadu_si512,
+        _mm512_storeu_si512,
+        _mm512_and_si512,
+        _mm512_srli_epi16,
+        _mm512_shuffle_epi8,
+        |h, _z| _mm512_test_epi8_mask(h, h)
     );
 
     #[cfg(target_arch = "x86_64")]
     impl_teddy_kernel!(
-        find_avx2_teddy, x86_64, ["avx2"], 32, __m256i, u32,
-        |p| _mm256_broadcastsi128_si256(_mm_loadu_si128(p.cast())), _mm256_setzero_si256, _mm256_set1_epi8,
-        _mm256_loadu_si256, _mm256_storeu_si256, _mm256_and_si256,
-        _mm256_srli_epi16, _mm256_shuffle_epi8,
+        find_avx2_teddy,
+        x86_64,
+        ["avx2"],
+        32,
+        __m256i,
+        u32,
+        |p| _mm256_broadcastsi128_si256(_mm_loadu_si128(p.cast())),
+        _mm256_setzero_si256,
+        _mm256_set1_epi8,
+        _mm256_loadu_si256,
+        _mm256_storeu_si256,
+        _mm256_and_si256,
+        _mm256_srli_epi16,
+        _mm256_shuffle_epi8,
         |h, z| (!_mm256_movemask_epi8(_mm256_cmpeq_epi8(h, z))) as u32
     );
 
     #[cfg(target_arch = "aarch64")]
     impl_teddy_kernel!(
-        find_neon_teddy, aarch64, ["neon"], 16, uint8x16_t, u16,
-        |p| vld1q_u8(p), neon::zero, neon::set1, vld1q_u8, vst1q_u8,
-        vandq_u8, vshrq_n_u8, vqtbl1q_u8, |h, _z| neon::movemask(h)
+        find_neon_teddy,
+        aarch64,
+        ["neon"],
+        16,
+        uint8x16_t,
+        u16,
+        |p| vld1q_u8(p),
+        neon::zero,
+        neon::set1,
+        vld1q_u8,
+        vst1q_u8,
+        vandq_u8,
+        vshrq_n_u8,
+        vqtbl1q_u8,
+        |h, _z| neon::movemask(h)
     );
 }
 
@@ -724,13 +857,16 @@ impl SingleCaseFoldPrefilter {
         }
         let (mut idx2, mut best_pair) = (usize::from(idx1 == 0), i32::MIN);
         for (i, a) in best.iter().enumerate().filter(|&(i, _)| i != idx1) {
-            let s = (i.abs_diff(idx1).min(16) as i32) * 4 - byte_rarity_rank(a.target, a.mask != 0) as i32;
+            let s = (i.abs_diff(idx1).min(16) as i32) * 4
+                - byte_rarity_rank(a.target, a.mask != 0) as i32;
             if s > best_pair {
                 (best_pair, idx2) = (s, i);
             }
         }
         let (mut idx3, mut rank3) = (idx2, u16::MAX);
-        for (i, a) in best.iter().enumerate().filter(|&(i, _)| i != idx1 && i != idx2) {
+        for (i, a) in
+            best.iter().enumerate().filter(|&(i, _)| i != idx1 && i != idx2)
+        {
             let r = byte_rarity_rank(a.target, a.mask != 0);
             if r <= rank3 {
                 (rank3, idx3) = (r, i);
@@ -740,10 +876,15 @@ impl SingleCaseFoldPrefilter {
         Some(Self {
             masks: best.iter().map(|a| a.mask).collect(),
             targets: best.iter().map(|a| a.target).collect(),
-            idx1, idx2, idx3,
-            mask1: best[idx1].mask, target1: best[idx1].target,
-            mask2: best[idx2].mask, target2: best[idx2].target,
-            mask3: best[idx3].mask, target3: best[idx3].target,
+            idx1,
+            idx2,
+            idx3,
+            mask1: best[idx1].mask,
+            target1: best[idx1].target,
+            mask2: best[idx2].mask,
+            target2: best[idx2].target,
+            mask3: best[idx3].mask,
+            target3: best[idx3].target,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             max_idx: idx1.max(idx2).max(idx3),
             selectivity_score,
@@ -764,13 +905,17 @@ impl SingleCaseFoldPrefilter {
         }
         match self.simd_tier {
             #[cfg(target_arch = "x86_64")]
-            SimdTier::Avx512 if haystack.len() >= self.min_simd_len(64) => unsafe { self.find_avx512(haystack) },
+            SimdTier::Avx512 if haystack.len() >= self.min_simd_len(64) => unsafe {
+                self.find_avx512(haystack)
+            },
             #[cfg(target_arch = "x86_64")]
-            SimdTier::Avx512 | SimdTier::Avx2 if haystack.len() >= self.min_simd_len(32) => {
-                unsafe { self.find_avx2(haystack) }
-            }
+            SimdTier::Avx512 | SimdTier::Avx2
+                if haystack.len() >= self.min_simd_len(32) =>
+            unsafe { self.find_avx2(haystack) },
             #[cfg(target_arch = "aarch64")]
-            SimdTier::Neon if haystack.len() >= self.min_simd_len(16) => unsafe { self.find_neon(haystack) },
+            SimdTier::Neon if haystack.len() >= self.min_simd_len(16) => unsafe {
+                self.find_neon(haystack)
+            },
             _ => self.find_scalar(haystack),
         }
     }
@@ -793,31 +938,58 @@ impl SingleCaseFoldPrefilter {
     #[inline(always)]
     fn verify_at(&self, haystack: &[u8], pos: usize) -> bool {
         let (masks, targets) = (&*self.masks, &*self.targets);
-        let Some(slice) = haystack.get(pos..pos + targets.len()) else { return false };
+        let Some(slice) = haystack.get(pos..pos + targets.len()) else {
+            return false;
+        };
         (0..targets.len()).all(|i| (slice[i] | masks[i]) == targets[i])
     }
 
     #[cfg(target_arch = "x86_64")]
     impl_single_kernel!(
-        find_avx512, x86_64, ["avx512f", "avx512bw"], 64, u64,
-        _mm512_set1_epi8, _mm512_loadu_si512, _mm512_or_si512,
-        |c1, v1, c2, v2| _mm512_cmpeq_epi8_mask(c1, v1) & _mm512_cmpeq_epi8_mask(c2, v2),
+        find_avx512,
+        x86_64,
+        ["avx512f", "avx512bw"],
+        64,
+        u64,
+        _mm512_set1_epi8,
+        _mm512_loadu_si512,
+        _mm512_or_si512,
+        |c1, v1, c2, v2| _mm512_cmpeq_epi8_mask(c1, v1)
+            & _mm512_cmpeq_epi8_mask(c2, v2),
         |c3, v3| _mm512_cmpeq_epi8_mask(c3, v3)
     );
 
     #[cfg(target_arch = "x86_64")]
     impl_single_kernel!(
-        find_avx2, x86_64, ["avx2"], 32, u32,
-        _mm256_set1_epi8, _mm256_loadu_si256, _mm256_or_si256,
-        |c1, v1, c2, v2| _mm256_movemask_epi8(_mm256_and_si256(_mm256_cmpeq_epi8(c1, v1), _mm256_cmpeq_epi8(c2, v2))) as u32,
+        find_avx2,
+        x86_64,
+        ["avx2"],
+        32,
+        u32,
+        _mm256_set1_epi8,
+        _mm256_loadu_si256,
+        _mm256_or_si256,
+        |c1, v1, c2, v2| _mm256_movemask_epi8(_mm256_and_si256(
+            _mm256_cmpeq_epi8(c1, v1),
+            _mm256_cmpeq_epi8(c2, v2)
+        )) as u32,
         |c3, v3| _mm256_movemask_epi8(_mm256_cmpeq_epi8(c3, v3)) as u32
     );
 
     #[cfg(target_arch = "aarch64")]
     impl_single_kernel!(
-        find_neon, aarch64, ["neon"], 16, u16,
-        neon::set1, vld1q_u8, vorrq_u8,
-        |c1, v1, c2, v2| neon::movemask(vandq_u8(vceqq_u8(c1, v1), vceqq_u8(c2, v2))),
+        find_neon,
+        aarch64,
+        ["neon"],
+        16,
+        u16,
+        neon::set1,
+        vld1q_u8,
+        vorrq_u8,
+        |c1, v1, c2, v2| neon::movemask(vandq_u8(
+            vceqq_u8(c1, v1),
+            vceqq_u8(c2, v2)
+        )),
         |c3, v3| neon::movemask(vceqq_u8(c3, v3))
     );
 }
@@ -854,7 +1026,9 @@ impl TrigramPlan {
         match self {
             Self::All | Self::Tri(_) => false,
             Self::FileAnd(_) => true,
-            Self::And(subs) | Self::Or(subs) => subs.iter().any(Self::has_file_and),
+            Self::And(subs) | Self::Or(subs) => {
+                subs.iter().any(Self::has_file_and)
+            }
         }
     }
 
@@ -883,7 +1057,8 @@ impl TrigramPlan {
     /// the identity of a conjunction and absorbs a disjunction.
     fn reduce(items: Vec<Self>, wrap: fn(Vec<Self>) -> Self) -> Self {
         let empty = wrap(Vec::new());
-        let (kind, is_or) = (std::mem::discriminant(&empty), matches!(empty, Self::Or(_)));
+        let (kind, is_or) =
+            (std::mem::discriminant(&empty), matches!(empty, Self::Or(_)));
         if is_or && items.is_empty() {
             return Self::All;
         }
@@ -891,7 +1066,11 @@ impl TrigramPlan {
         for item in items {
             let same_kind = std::mem::discriminant(&item) == kind;
             let subs = match item {
-                Self::And(subs) | Self::FileAnd(subs) | Self::Or(subs) if same_kind => subs,
+                Self::And(subs) | Self::FileAnd(subs) | Self::Or(subs)
+                    if same_kind =>
+                {
+                    subs
+                }
                 other => vec![other],
             };
             for sub in subs {
@@ -913,7 +1092,8 @@ impl TrigramPlan {
     fn from_lower_run(run: &[u8], budget: &mut usize) -> Self {
         let (mut segs, mut start) = (Vec::new(), 0usize);
         while start + 3 <= run.len() && *budget > 0 {
-            let win = &run[start..(start + MAX_CHAIN_WINDOW_BYTES).min(run.len())];
+            let win =
+                &run[start..(start + MAX_CHAIN_WINDOW_BYTES).min(run.len())];
             let n_win = win.len() - 2;
             let take = (*budget).min(n_win);
             let mut tris = Vec::with_capacity(take);
@@ -968,7 +1148,12 @@ fn push_unique_bounded(out: &mut Atom, seq: Vec<u8>) -> bool {
     true
 }
 
-fn cartesian_concat(lhs: &[Vec<u8>], rhs: &[Vec<u8>], max_combos: usize, max_len: usize) -> Option<Atom> {
+fn cartesian_concat(
+    lhs: &[Vec<u8>],
+    rhs: &[Vec<u8>],
+    max_combos: usize,
+    max_len: usize,
+) -> Option<Atom> {
     if lhs.len() * rhs.len() > max_combos {
         return None;
     }
@@ -1015,12 +1200,20 @@ fn exact_sub_variants(hir: &Hir, depth: usize) -> Option<Atom> {
             for sub in subs {
                 let inner = peel_captures(sub);
                 if !matches!(*inner.kind(), HirKind::Empty) {
-                    acc = cartesian_concat(&acc, &exact_sub_variants(inner, depth + 1)?, MAX_ATOM_VARIANTS, 16)?;
+                    acc = cartesian_concat(
+                        &acc,
+                        &exact_sub_variants(inner, depth + 1)?,
+                        MAX_ATOM_VARIANTS,
+                        16,
+                    )?;
                 }
             }
-            (!acc.is_empty() && acc.iter().all(|s| !s.is_empty())).then_some(acc)
+            (!acc.is_empty() && acc.iter().all(|s| !s.is_empty()))
+                .then_some(acc)
         }
-        HirKind::Alternation(ref subs) if !subs.is_empty() && subs.len() <= MAX_ATOM_VARIANTS => {
+        HirKind::Alternation(ref subs)
+            if !subs.is_empty() && subs.len() <= MAX_ATOM_VARIANTS =>
+        {
             let mut out = Vec::new();
             for sub in subs {
                 for v in exact_sub_variants(sub, depth + 1)? {
@@ -1043,8 +1236,12 @@ fn plan_from_atom_window(chain: &[Atom], budget: &mut usize) -> TrigramPlan {
         }
         let (mut combos, mut j) = (chain[i].clone(), i + 1);
         while combos.iter().any(|c| c.len() < 3) && j < chain.len() {
-            let Some(merged) = cartesian_concat(&combos, &chain[j], MAX_WINDOW_COMBOS, MAX_CHAIN_WINDOW_BYTES)
-            else {
+            let Some(merged) = cartesian_concat(
+                &combos,
+                &chain[j],
+                MAX_WINDOW_COMBOS,
+                MAX_CHAIN_WINDOW_BYTES,
+            ) else {
                 break;
             };
             combos = merged;
@@ -1059,7 +1256,10 @@ fn plan_from_atom_window(chain: &[Atom], budget: &mut usize) -> TrigramPlan {
                         first
                     } else {
                         let n = s.len();
-                        TrigramPlan::and(vec![first, TrigramPlan::Tri([s[n - 3], s[n - 2], s[n - 1]])])
+                        TrigramPlan::and(vec![
+                            first,
+                            TrigramPlan::Tri([s[n - 3], s[n - 2], s[n - 1]]),
+                        ])
                     }
                 })
                 .collect();
@@ -1106,7 +1306,10 @@ fn plan_from_atom_chain(chain: &[Atom], budget: &mut usize) -> TrigramPlan {
         if end >= chain.len() {
             break;
         }
-        let (keep, _) = overlap_tail_count(&chain[start + 1..end], atom_width(&chain[end]));
+        let (keep, _) = overlap_tail_count(
+            &chain[start + 1..end],
+            atom_width(&chain[end]),
+        );
         start = (end - keep).max(start + 1);
     }
     TrigramPlan::file_and(file_parts)
@@ -1129,7 +1332,10 @@ fn extract_trigram_plan(hir: &Hir, budget: &mut usize) -> TrigramPlan {
             let (mut parts, mut run) = (Vec::new(), Vec::new());
             for &b in bytes {
                 if matches!(b, b'\n' | b'\r' | 0) {
-                    push_if_sel(&mut parts, TrigramPlan::from_lower_run(&run, budget));
+                    push_if_sel(
+                        &mut parts,
+                        TrigramPlan::from_lower_run(&run, budget),
+                    );
                     run.clear();
                 } else {
                     run.push(b.to_ascii_lowercase());
@@ -1138,17 +1344,29 @@ fn extract_trigram_plan(hir: &Hir, budget: &mut usize) -> TrigramPlan {
             push_if_sel(&mut parts, TrigramPlan::from_lower_run(&run, budget));
             TrigramPlan::file_and(parts)
         }
-        HirKind::Capture(hir::Capture { ref sub, .. }) => extract_trigram_plan(sub, budget),
-        HirKind::Repetition(ref rep) if rep.min > 0 => extract_trigram_plan(&rep.sub, budget),
+        HirKind::Capture(hir::Capture { ref sub, .. }) => {
+            extract_trigram_plan(sub, budget)
+        }
+        HirKind::Repetition(ref rep) if rep.min > 0 => {
+            extract_trigram_plan(&rep.sub, budget)
+        }
         HirKind::Repetition(_) => TrigramPlan::All,
         HirKind::Concat(ref subs) => {
-            let (mut parts, mut chain, mut chain_bytes) = (Vec::new(), Vec::<Atom>::new(), 0usize);
-            let flush = |chain: &mut Vec<Atom>, cb: &mut usize, parts: &mut Vec<TrigramPlan>, b: &mut usize| {
+            let (mut parts, mut chain, mut chain_bytes) =
+                (Vec::new(), Vec::<Atom>::new(), 0usize);
+            let flush = |chain: &mut Vec<Atom>,
+                         cb: &mut usize,
+                         parts: &mut Vec<TrigramPlan>,
+                         b: &mut usize| {
                 push_if_sel(parts, plan_from_atom_chain(chain, b));
                 chain.clear();
                 *cb = 0;
             };
-            let push_atom = |atom: Atom, chain: &mut Vec<Atom>, cb: &mut usize, parts: &mut Vec<TrigramPlan>, b: &mut usize| {
+            let push_atom = |atom: Atom,
+                             chain: &mut Vec<Atom>,
+                             cb: &mut usize,
+                             parts: &mut Vec<TrigramPlan>,
+                             b: &mut usize| {
                 let aw = atom_width(&atom);
                 if !chain.is_empty() && *cb + aw > MAX_CHAIN_WINDOW_BYTES {
                     let (keep_n, keep_b) = overlap_tail_count(chain, aw);
@@ -1166,19 +1384,44 @@ fn extract_trigram_plan(hir: &Hir, budget: &mut usize) -> TrigramPlan {
                     HirKind::Literal(hir::Literal(ref bytes)) => {
                         for &byte in bytes {
                             if matches!(byte, b'\n' | b'\r' | 0) {
-                                flush(&mut chain, &mut chain_bytes, &mut parts, budget);
+                                flush(
+                                    &mut chain,
+                                    &mut chain_bytes,
+                                    &mut parts,
+                                    budget,
+                                );
                             } else {
-                                push_atom(vec![vec![byte.to_ascii_lowercase()]], &mut chain, &mut chain_bytes, &mut parts, budget);
+                                push_atom(
+                                    vec![vec![byte.to_ascii_lowercase()]],
+                                    &mut chain,
+                                    &mut chain_bytes,
+                                    &mut parts,
+                                    budget,
+                                );
                             }
                         }
                     }
                     HirKind::Empty => {}
                     _ if let Some(vars) = exact_sub_variants(inner, 0) => {
-                        push_atom(vars, &mut chain, &mut chain_bytes, &mut parts, budget);
+                        push_atom(
+                            vars,
+                            &mut chain,
+                            &mut chain_bytes,
+                            &mut parts,
+                            budget,
+                        );
                     }
                     _ => {
-                        flush(&mut chain, &mut chain_bytes, &mut parts, budget);
-                        push_if_sel(&mut parts, extract_trigram_plan(inner, budget));
+                        flush(
+                            &mut chain,
+                            &mut chain_bytes,
+                            &mut parts,
+                            budget,
+                        );
+                        push_if_sel(
+                            &mut parts,
+                            extract_trigram_plan(inner, budget),
+                        );
                     }
                 }
             }
@@ -1186,7 +1429,10 @@ fn extract_trigram_plan(hir: &Hir, budget: &mut usize) -> TrigramPlan {
             TrigramPlan::file_and(parts)
         }
         HirKind::Alternation(ref subs) => {
-            if subs.is_empty() || subs.len() > MAX_ALT_BRANCHES || *budget < subs.len() {
+            if subs.is_empty()
+                || subs.len() > MAX_ALT_BRANCHES
+                || *budget < subs.len()
+            {
                 return TrigramPlan::All;
             }
             let mut branches = Vec::with_capacity(subs.len());
@@ -1201,7 +1447,8 @@ fn extract_trigram_plan(hir: &Hir, budget: &mut usize) -> TrigramPlan {
                 if !p.is_selective() {
                     return TrigramPlan::All;
                 }
-                *budget = budget.saturating_sub(alloc.saturating_sub(sub_budget));
+                *budget =
+                    budget.saturating_sub(alloc.saturating_sub(sub_budget));
                 branches.push(p);
             }
             TrigramPlan::or(branches)
@@ -1216,17 +1463,26 @@ mod tests {
     use grep_matcher::Matcher;
 
     fn plan_satisfied_by(plan: &TrigramPlan, raw_hay: &[u8]) -> bool {
-        let lowered: Vec<u8> = raw_hay.iter().map(u8::to_ascii_lowercase).collect();
+        let lowered: Vec<u8> =
+            raw_hay.iter().map(u8::to_ascii_lowercase).collect();
         match plan {
             TrigramPlan::All => true,
             TrigramPlan::Tri(t) => lowered.windows(3).any(|w| w == t),
-            TrigramPlan::And(subs) | TrigramPlan::FileAnd(subs) => subs.iter().all(|s| plan_satisfied_by(s, raw_hay)),
-            TrigramPlan::Or(subs) => subs.iter().any(|s| plan_satisfied_by(s, raw_hay)),
+            TrigramPlan::And(subs) | TrigramPlan::FileAnd(subs) => {
+                subs.iter().all(|s| plan_satisfied_by(s, raw_hay))
+            }
+            TrigramPlan::Or(subs) => {
+                subs.iter().any(|s| plan_satisfied_by(s, raw_hay))
+            }
         }
     }
 
     fn parse_ci_prefilter(pat: &str) -> Avx512CaseFoldPrefilter {
-        let hir = regex_syntax::ParserBuilder::new().case_insensitive(true).build().parse(pat).unwrap();
+        let hir = regex_syntax::ParserBuilder::new()
+            .case_insensitive(true)
+            .build()
+            .parse(pat)
+            .unwrap();
         Avx512CaseFoldPrefilter::from_hir(&hir, true, false).unwrap()
     }
 
@@ -1241,11 +1497,14 @@ mod tests {
             assert_eq!(pf.find_candidate(&hay), None);
             if hlen >= nlen {
                 let rem = hlen - nlen;
-                for pos in [0, 1.min(rem), rem / 2, rem.saturating_sub(1), rem] {
+                for pos in [0, 1.min(rem), rem / 2, rem.saturating_sub(1), rem]
+                {
                     hay.fill(b'.');
                     hay[pos..pos + nlen].copy_from_slice(needle);
                     let got = pf.find_candidate(&hay);
-                    assert!(matches!(got, Some(c) if c >= pos && c < pos + nlen));
+                    assert!(
+                        matches!(got, Some(c) if c >= pos && c < pos + nlen)
+                    );
                 }
             }
         }
@@ -1266,42 +1525,83 @@ mod tests {
         let hay = "prefix line\nfoo \u{017f}CHED_\u{212a}ERNEL_entity bar\ntrailer\n";
         assert!(m.find_candidate_line(hay.as_bytes()).unwrap().is_some());
         assert!(m.is_match(hay.as_bytes()).unwrap());
-        assert!(m.trigram_plan().is_selective() && plan_satisfied_by(m.trigram_plan(), hay.as_bytes()));
-        assert!(!plan_satisfied_by(m.trigram_plan(), b"unrelated text without target"));
+        assert!(
+            m.trigram_plan().is_selective()
+                && plan_satisfied_by(m.trigram_plan(), hay.as_bytes())
+        );
+        assert!(!plan_satisfied_by(
+            m.trigram_plan(),
+            b"unrelated text without target"
+        ));
 
-        for (pat, exotic_hay) in [("sql", "\u{017f}QL"), ("key", "\u{212a}ey")] {
-            let ms = RegexMatcherBuilder::new().case_insensitive(true).line_terminator(Some(b'\n')).build(pat).unwrap();
+        for (pat, exotic_hay) in [("sql", "\u{017f}QL"), ("key", "\u{212a}ey")]
+        {
+            let ms = RegexMatcherBuilder::new()
+                .case_insensitive(true)
+                .line_terminator(Some(b'\n'))
+                .build(pat)
+                .unwrap();
             assert!(ms.trigram_plan().is_selective());
-            assert!(plan_satisfied_by(ms.trigram_plan(), exotic_hay.as_bytes()));
+            assert!(plan_satisfied_by(
+                ms.trigram_plan(),
+                exotic_hay.as_bytes()
+            ));
             assert!(plan_satisfied_by(ms.trigram_plan(), pat.as_bytes()));
             assert!(!plan_satisfied_by(ms.trigram_plan(), b"zzz"));
         }
 
-        let m_alt = RegexMatcherBuilder::new().line_terminator(Some(b'\n')).build("alpha_token|beta_secret").unwrap();
+        let m_alt = RegexMatcherBuilder::new()
+            .line_terminator(Some(b'\n'))
+            .build("alpha_token|beta_secret")
+            .unwrap();
         assert!(matches!(m_alt.trigram_plan(), TrigramPlan::Or(_)));
-        let m_short = RegexMatcherBuilder::new().line_terminator(Some(b'\n')).build("alpha_token|xy").unwrap();
+        let m_short = RegexMatcherBuilder::new()
+            .line_terminator(Some(b'\n'))
+            .build("alpha_token|xy")
+            .unwrap();
         assert_eq!(m_short.trigram_plan(), &TrigramPlan::All);
-        let m_opt = RegexMatcherBuilder::new().line_terminator(Some(b'\n')).build("(optional_prefix)?mandatory_core").unwrap();
+        let m_opt = RegexMatcherBuilder::new()
+            .line_terminator(Some(b'\n'))
+            .build("(optional_prefix)?mandatory_core")
+            .unwrap();
         assert!(m_opt.trigram_plan().is_selective());
 
         let branches: Vec<String> = (0..40)
-            .map(|i| format!("{}{i:02}_very_long_function_identifier_target_{i:02}", (b'a' + (i % 26) as u8) as char))
+            .map(|i| {
+                format!(
+                    "{}{i:02}_very_long_function_identifier_target_{i:02}",
+                    (b'a' + (i % 26) as u8) as char
+                )
+            })
             .collect();
         let big_alt = branches.join("|");
         for ci in [false, true] {
-            let m_big = RegexMatcherBuilder::new().case_insensitive(ci).line_terminator(Some(b'\n')).build(&big_alt).unwrap();
+            let m_big = RegexMatcherBuilder::new()
+                .case_insensitive(ci)
+                .line_terminator(Some(b'\n'))
+                .build(&big_alt)
+                .unwrap();
             let p_big = m_big.trigram_plan();
             assert!(p_big.is_selective());
             for b in &branches {
                 assert!(plan_satisfied_by(p_big, b.as_bytes()));
                 if ci {
-                    assert!(plan_satisfied_by(p_big, b.to_ascii_uppercase().as_bytes()));
+                    assert!(plan_satisfied_by(
+                        p_big,
+                        b.to_ascii_uppercase().as_bytes()
+                    ));
                 }
             }
-            assert!(!plan_satisfied_by(p_big, b"completely_unrelated_haystack_text"));
+            assert!(!plan_satisfied_by(
+                p_big,
+                b"completely_unrelated_haystack_text"
+            ));
         }
 
-        let m_ext = RegexMatcherBuilder::new().line_terminator(Some(b'\n')).build(r"\.(py|js|ts|rs|go|sh|md|rb)").unwrap();
+        let m_ext = RegexMatcherBuilder::new()
+            .line_terminator(Some(b'\n'))
+            .build(r"\.(py|js|ts|rs|go|sh|md|rb)")
+            .unwrap();
         assert!(m_ext.trigram_plan().is_selective());
         for ext in [".py", ".js", ".ts", ".rs", ".go", ".sh", ".md", ".rb"] {
             assert!(plan_satisfied_by(m_ext.trigram_plan(), ext.as_bytes()));
@@ -1316,8 +1616,13 @@ mod tests {
             .line_terminator(Some(b'\n'))
             .build("status_alpha_check|kernel_beta_probe|quorum_gamma_sync")
             .unwrap();
-        for hay in ["header\nrow1 \u{017f}TATUS_ALPHA_CHECK ok\n", "header\nrow1 \u{212a}ERNEL_BETA_PROBE ok\n"] {
-            assert!(m_uni.find_candidate_line(hay.as_bytes()).unwrap().is_some());
+        for hay in [
+            "header\nrow1 \u{017f}TATUS_ALPHA_CHECK ok\n",
+            "header\nrow1 \u{212a}ERNEL_BETA_PROBE ok\n",
+        ] {
+            assert!(
+                m_uni.find_candidate_line(hay.as_bytes()).unwrap().is_some()
+            );
             assert!(m_uni.is_match(hay.as_bytes()).unwrap());
         }
 
@@ -1327,19 +1632,33 @@ mod tests {
                 .build()
                 .parse("zengrep_scalar_fallback_check")
                 .unwrap();
-            assert!(Avx512CaseFoldPrefilter::from_hir(&hir, true, false).is_none());
+            assert!(
+                Avx512CaseFoldPrefilter::from_hir(&hir, true, false).is_none()
+            );
             return;
         }
 
         let base = "zengrep_needle_casefold_alignment_verification_buffer_long_pattern_check_end";
         for nlen in [2usize, 3, 4, 8, 15, 16, 24, 31, 32, 48, 63, 64, 65, 76] {
             let needle = &base[..nlen];
-            assert_prefilter_sweep(&parse_ci_prefilter(needle), needle.to_ascii_uppercase().as_bytes(), [0, 1, 15, 16, 31, 32, 63, 64, 65, 128, 195]);
+            assert_prefilter_sweep(
+                &parse_ci_prefilter(needle),
+                needle.to_ascii_uppercase().as_bytes(),
+                [0, 1, 15, 16, 31, 32, 63, 64, 65, 128, 195],
+            );
         }
 
-        let hir_ws = regex_syntax::ParserBuilder::new().case_insensitive(true).build().parse(r"    \d{4}-\d{2}").unwrap();
-        assert!(Avx512CaseFoldPrefilter::from_hir(&hir_ws, true, true).is_none());
-        let Avx512CaseFoldPrefilter::Single(ref sf_te) = parse_ci_prefilter(r"        \d+te") else {
+        let hir_ws = regex_syntax::ParserBuilder::new()
+            .case_insensitive(true)
+            .build()
+            .parse(r"    \d{4}-\d{2}")
+            .unwrap();
+        assert!(
+            Avx512CaseFoldPrefilter::from_hir(&hir_ws, true, true).is_none()
+        );
+        let Avx512CaseFoldPrefilter::Single(ref sf_te) =
+            parse_ci_prefilter(r"        \d+te")
+        else {
             panic!("expected Single");
         };
         assert_eq!(&*sf_te.targets, b"te");
@@ -1347,7 +1666,11 @@ mod tests {
         let pf = parse_ci_prefilter(PAT_14);
         assert!(matches!(pf, Avx512CaseFoldPrefilter::MultiAlt(_)));
         for target_up in ["CHARLIE_FAULT_03", "NOVEMBER_ZODIAC_14"] {
-            assert_prefilter_sweep(&pf, target_up.as_bytes(), [0, 15, 16, 63, 64, 65, 66, 127, 128, 129, 210]);
+            assert_prefilter_sweep(
+                &pf,
+                target_up.as_bytes(),
+                [0, 15, 16, 63, 64, 65, 66, 127, 128, 129, 210],
+            );
         }
         let mut two_lines = vec![b'.'; 96];
         two_lines[4..22].copy_from_slice(b"NoVeMbEr_ZoDiAc_14");
@@ -1355,28 +1678,42 @@ mod tests {
         two_lines[28..43].copy_from_slice(b"AlPhA_qUoRuM_01");
         assert!(pf.find_candidate(&two_lines).unwrap() < 24);
 
-        let Avx512CaseFoldPrefilter::MultiAlt(ref m_ast) =
-            parse_ci_prefilter("(INFO|ERROR).*(quorum_split_alpha|mixedcase_fault_signal_|raft_lease_panic)")
-        else {
+        let Avx512CaseFoldPrefilter::MultiAlt(ref m_ast) = parse_ci_prefilter(
+            "(INFO|ERROR).*(quorum_split_alpha|mixedcase_fault_signal_|raft_lease_panic)",
+        ) else {
             panic!("expected MultiAlt winner");
         };
         assert_eq!(m_ast.branches.len(), 3);
 
         #[cfg(target_arch = "x86_64")]
         if std::is_x86_feature_detected!("avx2") {
-            let Avx512CaseFoldPrefilter::Single(mut sf) = parse_ci_prefilter("zengrep_avx2_anchor_check") else {
+            let Avx512CaseFoldPrefilter::Single(mut sf) =
+                parse_ci_prefilter("zengrep_avx2_anchor_check")
+            else {
                 panic!("expected Single");
             };
             sf.simd_tier = SimdTier::Avx2;
-            assert_prefilter_sweep(&Avx512CaseFoldPrefilter::Single(sf), b"ZENGREP_AVX2_ANCHOR_CHECK", [0, 25, 31, 32, 33, 64, 140]);
+            assert_prefilter_sweep(
+                &Avx512CaseFoldPrefilter::Single(sf),
+                b"ZENGREP_AVX2_ANCHOR_CHECK",
+                [0, 25, 31, 32, 33, 64, 140],
+            );
 
-            let Avx512CaseFoldPrefilter::MultiAlt(mut mf) = parse_ci_prefilter(PAT_14) else {
+            let Avx512CaseFoldPrefilter::MultiAlt(mut mf) =
+                parse_ci_prefilter(PAT_14)
+            else {
                 panic!("expected MultiAlt");
             };
             mf.branches.iter_mut().for_each(|b| b.simd_tier = SimdTier::Avx2);
             let pf_multi = Avx512CaseFoldPrefilter::MultiAlt(mf);
-            for target_up in ["ALPHA_QUORUM_01", "HOTEL_SHARD_08", "NOVEMBER_ZODIAC_14"] {
-                assert_prefilter_sweep(&pf_multi, target_up.as_bytes(), [0, 16, 33, 34, 63, 64, 65, 130, 175]);
+            for target_up in
+                ["ALPHA_QUORUM_01", "HOTEL_SHARD_08", "NOVEMBER_ZODIAC_14"]
+            {
+                assert_prefilter_sweep(
+                    &pf_multi,
+                    target_up.as_bytes(),
+                    [0, 16, 33, 34, 63, 64, 65, 130, 175],
+                );
             }
         }
 
@@ -1384,7 +1721,11 @@ mod tests {
         for p in 10..80 {
             let mut hay = vec![b'.'; 200];
             hay[p..p + 23].copy_from_slice(b"AAAAAJXZAAAAAAAAAAAAJXZ");
-            assert_eq!(pf_xwin.find_candidate(&hay), Some(p), "failed cross-window leftmost at p={p}");
+            assert_eq!(
+                pf_xwin.find_candidate(&hay),
+                Some(p),
+                "failed cross-window leftmost at p={p}"
+            );
         }
     }
 }

@@ -1041,7 +1041,7 @@ ZenGrep adds several optional diagnostics, catalog controls, and safety
 environment variables on top of standard `ripgrep 16.0.0`:
 
 * `--index` / `--no-index`: Force (even outside default repository/file-count
-  eligibility heuristics) or bypass the out-of-repo `ZRGIDX09` trigram and file
+  eligibility heuristics) or bypass the out-of-repo `ZRGIDX10` trigram and file
   catalog stored under `$XDG_CACHE_HOME/zrg/v2` (default `~/.cache/zrg/v2` on
   Unix; automatic eligibility-gated reuse is the default).
 * `--zrg-warm [PATH]`: Synchronously build or incrementally refresh the `.zidx`

@@ -110,7 +110,10 @@ impl SearchWorkerBuilder {
         self
     }
 
-    pub(crate) fn search_zip(&mut self, yes: bool) -> &mut SearchWorkerBuilder {
+    pub(crate) fn search_zip(
+        &mut self,
+        yes: bool,
+    ) -> &mut SearchWorkerBuilder {
         self.config.search_zip = yes;
         self
     }
@@ -139,7 +142,10 @@ pub(crate) struct SearchResult {
 }
 
 impl SearchResult {
-    pub(crate) fn new(has_match: bool, stats: Option<grep::printer::Stats>) -> SearchResult {
+    pub(crate) fn new(
+        has_match: bool,
+        stats: Option<grep::printer::Stats>,
+    ) -> SearchResult {
         SearchResult { has_match, stats }
     }
 
@@ -219,7 +225,10 @@ pub(crate) struct SearchWorker<W> {
 }
 
 impl<W: WriteColor> SearchWorker<W> {
-    pub(crate) fn search(&mut self, haystack: &crate::haystack::Haystack) -> io::Result<SearchResult> {
+    pub(crate) fn search(
+        &mut self,
+        haystack: &crate::haystack::Haystack,
+    ) -> io::Result<SearchResult> {
         let bin = if haystack.is_explicit() {
             self.config.binary_explicit.clone()
         } else {
@@ -252,7 +261,10 @@ impl<W: WriteColor> SearchWorker<W> {
 
     #[cfg(unix)]
     #[inline]
-    pub(crate) fn open_path_file(&mut self, path: &Path) -> io::Result<std::fs::File> {
+    pub(crate) fn open_path_file(
+        &mut self,
+        path: &Path,
+    ) -> io::Result<std::fs::File> {
         if let Some(file) = self.dir_fd_cache.open_child(path) {
             return Ok(file);
         }
@@ -285,12 +297,17 @@ impl<W: WriteColor> SearchWorker<W> {
 
     pub(crate) fn matcher_searcher_and_printer_mut(
         &mut self,
-    ) -> (&PatternMatcher, &mut grep::searcher::Searcher, &mut Printer<W>) {
+    ) -> (&PatternMatcher, &mut grep::searcher::Searcher, &mut Printer<W>)
+    {
         (&self.matcher, &mut self.searcher, &mut self.printer)
     }
 
     #[inline]
-    fn run_sink_source(&mut self, path: &Path, src: impl SinkRunner) -> io::Result<SearchResult> {
+    fn run_sink_source(
+        &mut self,
+        path: &Path,
+        src: impl SinkRunner,
+    ) -> io::Result<SearchResult> {
         let (searcher, printer, gnu_sep) =
             (&mut self.searcher, &mut self.printer, &mut self.gnu_sep_state);
         dispatch_matcher!(&self.matcher, |m| {
@@ -298,13 +315,21 @@ impl<W: WriteColor> SearchWorker<W> {
         })
     }
 
-    pub(crate) fn search_implicit_path(&mut self, path: &Path) -> io::Result<SearchResult> {
-        self.searcher.set_binary_detection(self.config.binary_implicit.clone());
+    pub(crate) fn search_implicit_path(
+        &mut self,
+        path: &Path,
+    ) -> io::Result<SearchResult> {
+        self.searcher
+            .set_binary_detection(self.config.binary_implicit.clone());
         self.search_path(path)
     }
 
-    pub(crate) fn search_explicit_path(&mut self, path: &Path) -> io::Result<SearchResult> {
-        self.searcher.set_binary_detection(self.config.binary_explicit.clone());
+    pub(crate) fn search_explicit_path(
+        &mut self,
+        path: &Path,
+    ) -> io::Result<SearchResult> {
+        self.searcher
+            .set_binary_detection(self.config.binary_explicit.clone());
         self.search_path(path)
     }
 
@@ -314,31 +339,45 @@ impl<W: WriteColor> SearchWorker<W> {
         file: &std::fs::File,
         known_len: Option<u64>,
     ) -> io::Result<SearchResult> {
-        self.searcher.set_binary_detection(self.config.binary_implicit.clone());
+        self.searcher
+            .set_binary_detection(self.config.binary_implicit.clone());
         self.run_sink_source(path, OpenFileSource(file, known_len))
     }
 
     fn should_decompress(&self, path: &Path) -> bool {
-        self.decomp_builder.as_ref().is_some_and(|db| db.get_matcher().has_command(path))
+        self.decomp_builder
+            .as_ref()
+            .is_some_and(|db| db.get_matcher().has_command(path))
     }
 
     fn should_preprocess(&self, path: &Path) -> bool {
         self.config.preprocessor.is_some()
             && (self.config.preprocessor_globs.is_empty()
-                || !self.config.preprocessor_globs.matched(path, false).is_ignore())
+                || !self
+                    .config
+                    .preprocessor_globs
+                    .matched(path, false)
+                    .is_ignore())
     }
 
-    fn search_preprocessor(&mut self, path: &Path) -> io::Result<SearchResult> {
+    fn search_preprocessor(
+        &mut self,
+        path: &Path,
+    ) -> io::Result<SearchResult> {
         use std::{fs::File, process::Stdio};
         let bin = self.config.preprocessor.as_ref().unwrap();
         let mut cmd = std::process::Command::new(bin);
         cmd.arg(path).stdin(Stdio::from(File::open(path)?));
 
         let mut rdr = self.command_builder.build(&mut cmd).map_err(|err| {
-            io::Error::other(format!("preprocessor command could not start: '{cmd:?}': {err}"))
+            io::Error::other(format!(
+                "preprocessor command could not start: '{cmd:?}': {err}"
+            ))
         })?;
         let result = self.search_reader(path, &mut rdr).map_err(|err| {
-            io::Error::other(format!("preprocessor command failed: '{cmd:?}': {err}"))
+            io::Error::other(format!(
+                "preprocessor command failed: '{cmd:?}': {err}"
+            ))
         });
         let close_result = rdr.close();
         let search_result = result?;
@@ -366,16 +405,20 @@ impl<W: WriteColor> SearchWorker<W> {
         self.run_decomp_reader(path, rdr)
     }
 
-    fn search_decompress_by_magic(&mut self, path: &Path) -> io::Result<SearchResult> {
+    fn search_decompress_by_magic(
+        &mut self,
+        path: &Path,
+    ) -> io::Result<SearchResult> {
         let Some(ref decomp_builder) = self.decomp_builder else {
             return self.search_path(path);
         };
-        let Some(rdr) = decomp_builder.build_by_magic(path).map_err(|err| {
-            io::Error::other(format!(
-                "decompression reader could not be built for '{}': {err}",
-                path.display(),
-            ))
-        })?
+        let Some(rdr) =
+            decomp_builder.build_by_magic(path).map_err(|err| {
+                io::Error::other(format!(
+                    "decompression reader could not be built for '{}': {err}",
+                    path.display(),
+                ))
+            })?
         else {
             return self.search_path(path);
         };
@@ -393,12 +436,17 @@ impl<W: WriteColor> SearchWorker<W> {
     ) -> io::Result<SearchResult> {
         #[cfg(unix)]
         if let Some(file) = self.dir_fd_cache.open_child(path) {
-            return self.run_sink_source(path, OpenFileSource(&file, known_len));
+            return self
+                .run_sink_source(path, OpenFileSource(&file, known_len));
         }
         self.run_sink_source(path, PathSource(known_len))
     }
 
-    fn search_reader<R: io::Read>(&mut self, path: &Path, rdr: &mut R) -> io::Result<SearchResult> {
+    fn search_reader<R: io::Read>(
+        &mut self,
+        path: &Path,
+        rdr: &mut R,
+    ) -> io::Result<SearchResult> {
         self.run_sink_source(path, ReaderSource(rdr))
     }
 }
@@ -462,7 +510,10 @@ impl<'a, S> StandardCliSink<'a, S> {
     }
 
     #[inline]
-    fn maybe_emit_leading_sep(&mut self, searcher: &grep::searcher::Searcher) -> Result<(), S::Error>
+    fn maybe_emit_leading_sep(
+        &mut self,
+        searcher: &grep::searcher::Searcher,
+    ) -> Result<(), S::Error>
     where
         S: grep::searcher::Sink,
     {
@@ -514,19 +565,27 @@ impl<S: grep::searcher::Sink> grep::searcher::Sink for StandardCliSink<'_, S> {
     }
 
     #[inline]
-    fn context_break(&mut self, searcher: &grep::searcher::Searcher) -> Result<bool, Self::Error> {
+    fn context_break(
+        &mut self,
+        searcher: &grep::searcher::Searcher,
+    ) -> Result<bool, Self::Error> {
         if self.gnu_compat_convert && self.saw_binary {
             return Ok(true);
         }
         self.printed_any_text = true;
-        if crate::messages::is_gnu_grep_compat() && searcher.line_terminator().as_byte() == 0 {
+        if crate::messages::is_gnu_grep_compat()
+            && searcher.line_terminator().as_byte() == 0
+        {
             return NL_SEARCHER.with(|nl| self.inner.context_break(nl));
         }
         self.inner.context_break(searcher)
     }
 
     #[inline]
-    fn utf8_binary_line(&mut self, searcher: &grep::searcher::Searcher) -> Result<bool, Self::Error> {
+    fn utf8_binary_line(
+        &mut self,
+        searcher: &grep::searcher::Searcher,
+    ) -> Result<bool, Self::Error> {
         self.saw_binary_match = true;
         if self.gnu_compat_convert && self.saw_binary {
             return Ok(false);
@@ -549,10 +608,16 @@ impl<S: grep::searcher::Sink> grep::searcher::Sink for StandardCliSink<'_, S> {
     }
 
     #[inline]
-    fn begin(&mut self, searcher: &grep::searcher::Searcher) -> Result<bool, Self::Error> {
-        (self.printed_any_text, self.saw_binary, self.saw_binary_match) = (false, false, false);
+    fn begin(
+        &mut self,
+        searcher: &grep::searcher::Searcher,
+    ) -> Result<bool, Self::Error> {
+        (self.printed_any_text, self.saw_binary, self.saw_binary_match) =
+            (false, false, false);
         let _ = searcher.take_gnu_only_matching_binary_hit();
-        if crate::messages::is_gnu_grep_compat() && searcher.line_terminator().as_byte() == 0 {
+        if crate::messages::is_gnu_grep_compat()
+            && searcher.line_terminator().as_byte() == 0
+        {
             return NL_SEARCHER.with(|nl| self.inner.begin(nl));
         }
         self.inner.begin(searcher)
@@ -583,10 +648,14 @@ fn update_gnu_sep_state(
     printed_any_text: bool,
     saw_binary_match: bool,
 ) {
-    let has_ctx = searcher.before_context() > 0 || searcher.after_context() > 0;
+    let has_ctx =
+        searcher.before_context() > 0 || searcher.after_context() > 0;
     if printed_any_text {
         *gnu_sep = (true, false);
-    } else if has_ctx && saw_binary_match && crate::messages::is_gnu_grep_compat() {
+    } else if has_ctx
+        && saw_binary_match
+        && crate::messages::is_gnu_grep_compat()
+    {
         gnu_sep.1 = true;
     }
 }
@@ -607,7 +676,11 @@ impl SinkRunner for OpenFileSource<'_> {
     const CHECK_SUMMARY_GNU_BIN: bool = true;
     #[inline]
     fn run<M: Matcher, S: grep::searcher::Sink<Error = io::Error>>(
-        self, s: &mut grep::searcher::Searcher, m: &M, path: &Path, sink: S,
+        self,
+        s: &mut grep::searcher::Searcher,
+        m: &M,
+        path: &Path,
+        sink: S,
     ) -> io::Result<()> {
         s.search_file_with_path_and_len(m, path, self.0, self.1, sink)
     }
@@ -618,7 +691,11 @@ impl SinkRunner for PathSource {
     const CHECK_SUMMARY_GNU_BIN: bool = true;
     #[inline]
     fn run<M: Matcher, S: grep::searcher::Sink<Error = io::Error>>(
-        self, s: &mut grep::searcher::Searcher, m: &M, path: &Path, sink: S,
+        self,
+        s: &mut grep::searcher::Searcher,
+        m: &M,
+        path: &Path,
+        sink: S,
     ) -> io::Result<()> {
         let file = std::fs::File::open(path)?;
         s.search_file_with_path_and_len(m, path, &file, self.0, sink)
@@ -630,7 +707,11 @@ impl<R: io::Read> SinkRunner for ReaderSource<'_, R> {
     const CHECK_SUMMARY_GNU_BIN: bool = false;
     #[inline]
     fn run<M: Matcher, S: grep::searcher::Sink<Error = io::Error>>(
-        self, s: &mut grep::searcher::Searcher, m: &M, _path: &Path, sink: S,
+        self,
+        s: &mut grep::searcher::Searcher,
+        m: &M,
+        _path: &Path,
+        sink: S,
     ) -> io::Result<()> {
         s.search_reader(m, self.0, sink)
     }
@@ -647,16 +728,20 @@ fn search_with_sink_runner<M: Matcher, W: WriteColor, R: SinkRunner>(
     match *printer {
         Printer::Standard(ref mut p) => {
             let want_sep = crate::messages::is_gnu_grep_compat()
-                && (searcher.before_context() > 0 || searcher.after_context() > 0)
+                && (searcher.before_context() > 0
+                    || searcher.after_context() > 0)
                 && (gnu_sep.0 || gnu_sep.1);
             let mut sink = p.sink_with_path(matcher, path);
             let need_bin = sink.stats().is_some();
-            let mut wrapped = StandardCliSink::new(&mut sink, need_bin, searcher, want_sep);
+            let mut wrapped =
+                StandardCliSink::new(&mut sink, need_bin, searcher, want_sep);
             runner.run(searcher, matcher, path, &mut wrapped)?;
-            let (bin_matched, printed_text) = (wrapped.saw_binary_match, wrapped.printed_any_text);
+            let (bin_matched, printed_text) =
+                (wrapped.saw_binary_match, wrapped.printed_any_text);
             let emit_bin_notice = wrapped.gnu_compat_convert && bin_matched;
             drop(wrapped);
-            let (has_m, stats) = (bin_matched || sink.has_match(), sink.stats().cloned());
+            let (has_m, stats) =
+                (bin_matched || sink.has_match(), sink.stats().cloned());
             drop(sink);
             if emit_bin_notice {
                 let _ = io::Write::flush(p.get_mut());
@@ -678,12 +763,18 @@ fn search_with_sink_runner<M: Matcher, W: WriteColor, R: SinkRunner>(
             {
                 crate::messages::eprint_gnu_binary_match(path);
             }
-            Ok(SearchResult { has_match: sink.has_match(), stats: sink.stats().cloned() })
+            Ok(SearchResult {
+                has_match: sink.has_match(),
+                stats: sink.stats().cloned(),
+            })
         }
         Printer::JSON(ref mut p) => {
             let mut sink = p.sink_with_path(matcher, path);
             runner.run(searcher, matcher, path, &mut sink)?;
-            Ok(SearchResult { has_match: sink.has_match(), stats: Some(sink.stats().clone()) })
+            Ok(SearchResult {
+                has_match: sink.has_match(),
+                stats: Some(sink.stats().clone()),
+            })
         }
     }
 }

@@ -42,7 +42,9 @@ fn set_engine_fingerprint() {
             let path = ent.path();
             if ft.is_dir() {
                 collect(&path, out);
-            } else if ft.is_file() && path.extension().is_some_and(|ext| ext == "rs") {
+            } else if ft.is_file()
+                && path.extension().is_some_and(|ext| ext == "rs")
+            {
                 out.push(path);
             }
         }
@@ -70,9 +72,11 @@ fn set_engine_fingerprint() {
     // Track `.git/logs/HEAD` for both normal repos and linked worktrees (`.git` file with `gitdir:`).
     let git_meta = std::path::Path::new(".git");
     let git_dir = if git_meta.is_file() {
-        std::fs::read_to_string(git_meta)
-            .ok()
-            .and_then(|s| s.trim().strip_prefix("gitdir:").map(|p| std::path::PathBuf::from(p.trim())))
+        std::fs::read_to_string(git_meta).ok().and_then(|s| {
+            s.trim()
+                .strip_prefix("gitdir:")
+                .map(|p| std::path::PathBuf::from(p.trim()))
+        })
     } else {
         Some(git_meta.to_path_buf())
     };

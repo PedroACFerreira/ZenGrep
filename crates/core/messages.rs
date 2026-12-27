@@ -36,7 +36,9 @@ static ERRORED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn is_gnu_grep_compat() -> bool {
     static COMPAT: OnceLock<bool> = OnceLock::new();
-    *COMPAT.get_or_init(|| std::env::var_os("ZRG_GNU_GREP_COMPAT").is_some_and(|v| v == "1"))
+    *COMPAT.get_or_init(|| {
+        std::env::var_os("ZRG_GNU_GREP_COMPAT").is_some_and(|v| v == "1")
+    })
 }
 
 pub(crate) fn ensure_gnu_locales() {
@@ -68,7 +70,9 @@ fn gnu_gettext(msgid: &'static std::ffi::CStr) -> Cow<'static, str> {
         if ptr.is_null() {
             msgid.to_string_lossy()
         } else {
-            Cow::Owned(std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned())
+            Cow::Owned(
+                std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned(),
+            )
         }
     }
 }
@@ -81,14 +85,18 @@ fn gnu_gettext(msgid: &'static std::ffi::CStr) -> Cow<'static, str> {
 pub(crate) fn gnu_stdin_path() -> &'static Path {
     static STDIN_PATH: OnceLock<PathBuf> = OnceLock::new();
     STDIN_PATH
-        .get_or_init(|| PathBuf::from(gnu_gettext(c"(standard input)").into_owned()))
+        .get_or_init(|| {
+            PathBuf::from(gnu_gettext(c"(standard input)").into_owned())
+        })
         .as_path()
 }
 
 pub(crate) fn is_gnu_implicit_cwd() -> bool {
     static IMPLICIT_CWD: OnceLock<bool> = OnceLock::new();
     *IMPLICIT_CWD.get_or_init(|| {
-        is_gnu_grep_compat() && std::env::var_os("ZRG_GNU_IMPLICIT_CWD").is_some_and(|v| v == "1")
+        is_gnu_grep_compat()
+            && std::env::var_os("ZRG_GNU_IMPLICIT_CWD")
+                .is_some_and(|v| v == "1")
     })
 }
 
@@ -147,7 +155,11 @@ pub(crate) fn emit_prebuilt_stderr_line(line: &str) {
 pub(crate) fn eprint_gnu_binary_match(path: &Path) {
     let tmpl = gnu_gettext(c"%s: binary file matches");
     let p_disp = stderr_path(path).display().to_string();
-    emit_prebuilt_stderr_line(&format!("{}: {}", diag_prog_prefix(), tmpl.replacen("%s", &p_disp, 1)));
+    emit_prebuilt_stderr_line(&format!(
+        "{}: {}",
+        diag_prog_prefix(),
+        tmpl.replacen("%s", &p_disp, 1)
+    ));
 }
 
 pub(crate) fn eprint_gnu_stdout_write_error(err: &std::io::Error) {
@@ -156,7 +168,10 @@ pub(crate) fn eprint_gnu_stdout_write_error(err: &std::io::Error) {
     if !REPORTED.swap(true, Ordering::Relaxed) {
         let label = gnu_gettext(c"write error");
         let detail = strip_gnu_os_error_noise(err.to_string());
-        emit_prebuilt_stderr_line(&format!("{}: {label}: {detail}", diag_prog_prefix()));
+        emit_prebuilt_stderr_line(&format!(
+            "{}: {label}: {detail}",
+            diag_prog_prefix()
+        ));
     }
 }
 
@@ -178,7 +193,10 @@ pub(crate) fn strip_gnu_os_error_noise(mut s: String) -> String {
     }
     if let Some(idx) = s.rfind(" (os error ") {
         let code = &s[idx + 11..s.len().saturating_sub(1)];
-        if s.ends_with(')') && !code.is_empty() && code.chars().all(|c| c.is_ascii_digit() || c == '-') {
+        if s.ends_with(')')
+            && !code.is_empty()
+            && code.chars().all(|c| c.is_ascii_digit() || c == '-')
+        {
             s.truncate(idx);
         }
     }
@@ -208,14 +226,17 @@ pub(crate) fn extract_ignore_error_path(err: &ignore::Error) -> Option<&Path> {
     match err {
         ignore::Error::WithPath { path, .. } => Some(path.as_path()),
         ignore::Error::Loop { child, .. } => Some(child.as_path()),
-        ignore::Error::WithDepth { err, .. } | ignore::Error::WithLineNumber { err, .. } => {
+        ignore::Error::WithDepth { err, .. }
+        | ignore::Error::WithLineNumber { err, .. } => {
             extract_ignore_error_path(err)
         }
         _ => None,
     }
 }
 
-fn format_gnu_loop_warning_line(err: &ignore::Error) -> Option<Option<String>> {
+fn format_gnu_loop_warning_line(
+    err: &ignore::Error,
+) -> Option<Option<String>> {
     if !is_gnu_grep_compat() {
         return None;
     }
@@ -227,7 +248,9 @@ fn format_gnu_loop_warning_line(err: &ignore::Error) -> Option<Option<String>> {
     }))
 }
 
-pub(crate) fn format_gnu_walk_error(err: ignore::Error) -> (bool, Option<String>) {
+pub(crate) fn format_gnu_walk_error(
+    err: ignore::Error,
+) -> (bool, Option<String>) {
     if let Some(line) = format_gnu_loop_warning_line(&err) {
         return (false, line);
     }
@@ -323,7 +346,10 @@ pub(crate) fn set_errored() {
 /// Return `path` with control characters replaced if stderr is a terminal.
 pub(crate) fn stderr_path(path: &Path) -> Cow<'_, Path> {
     let path = if is_gnu_implicit_cwd() {
-        path.strip_prefix("./").ok().filter(|p| !p.as_os_str().is_empty()).unwrap_or(path)
+        path.strip_prefix("./")
+            .ok()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(path)
     } else {
         path
     };
@@ -379,17 +405,28 @@ fn escape_error(err: ignore::Error) -> ignore::Error {
     let fix = |path: PathBuf| escape_path(&path).into_owned();
     let fix_err = |err: Box<Error>| Box::new(escape_error(*err));
     match err {
-        Error::Partial(errs) => Error::Partial(errs.into_iter().map(escape_error).collect()),
-        Error::WithLineNumber { line, err } => Error::WithLineNumber { line, err: fix_err(err) },
-        Error::WithPath { path, err } => Error::WithPath { path: fix(path), err: fix_err(err) },
-        Error::WithDepth { depth, err } => Error::WithDepth { depth, err: fix_err(err) },
+        Error::Partial(errs) => {
+            Error::Partial(errs.into_iter().map(escape_error).collect())
+        }
+        Error::WithLineNumber { line, err } => {
+            Error::WithLineNumber { line, err: fix_err(err) }
+        }
+        Error::WithPath { path, err } => {
+            Error::WithPath { path: fix(path), err: fix_err(err) }
+        }
+        Error::WithDepth { depth, err } => {
+            Error::WithDepth { depth, err: fix_err(err) }
+        }
         Error::Loop { ancestor, child } => {
             Error::Loop { ancestor: fix(ancestor), child: fix(child) }
         }
         Error::Glob { glob, err } => {
             Error::Glob { glob: glob.map(escape_str), err: escape_str(err) }
         }
-        Error::Io(ioe) => Error::Io(std::io::Error::new(ioe.kind(), escape_str(ioe.to_string()))),
+        Error::Io(ioe) => Error::Io(std::io::Error::new(
+            ioe.kind(),
+            escape_str(ioe.to_string()),
+        )),
         err => err,
     }
 }

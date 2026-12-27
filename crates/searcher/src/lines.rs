@@ -153,7 +153,8 @@ unsafe fn count_byte_avx512(slice: &[u8], needle: u8) -> u64 {
         count += (_mm512_cmpeq_epi8_mask(v0, nl).count_ones()
             + _mm512_cmpeq_epi8_mask(v1, nl).count_ones()
             + _mm512_cmpeq_epi8_mask(v2, nl).count_ones()
-            + _mm512_cmpeq_epi8_mask(v3, nl).count_ones()) as u64;
+            + _mm512_cmpeq_epi8_mask(v3, nl).count_ones())
+            as u64;
         off += 256;
     }
     while off + 64 <= len {
@@ -165,7 +166,8 @@ unsafe fn count_byte_avx512(slice: &[u8], needle: u8) -> u64 {
     if rem > 0 {
         let tail_mask = u64::MAX >> (64 - rem);
         let v = _mm512_maskz_loadu_epi8(tail_mask, ptr.add(off).cast());
-        count += (_mm512_cmpeq_epi8_mask(v, nl) & tail_mask).count_ones() as u64;
+        count +=
+            (_mm512_cmpeq_epi8_mask(v, nl) & tail_mask).count_ones() as u64;
     }
     count
 }
@@ -186,16 +188,20 @@ unsafe fn count_byte_avx2(slice: &[u8], needle: u8) -> u64 {
         let v1 = _mm256_loadu_si256(ptr.add(off + 32).cast());
         let v2 = _mm256_loadu_si256(ptr.add(off + 64).cast());
         let v3 = _mm256_loadu_si256(ptr.add(off + 96).cast());
-        count += ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, nl)) as u32).count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, nl)) as u32).count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v2, nl)) as u32).count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v3, nl)) as u32).count_ones())
-            as u64;
+        count += ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, nl)) as u32)
+            .count_ones()
+            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, nl)) as u32)
+                .count_ones()
+            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v2, nl)) as u32)
+                .count_ones()
+            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v3, nl)) as u32)
+                .count_ones()) as u64;
         off += 128;
     }
     while off + 32 <= len {
         let v = _mm256_loadu_si256(ptr.add(off).cast());
-        count += (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, nl)) as u32).count_ones() as u64;
+        count += (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, nl)) as u32)
+            .count_ones() as u64;
         off += 32;
     }
     count + count_byte_scalar(&slice[off..], needle)
@@ -272,15 +278,20 @@ fn scan_tier() -> ScanTier {
         if let Some(ov) = std::env::var_os("ZRG_SIMD_TIER") {
             let s = ov.to_string_lossy();
             let t = s.trim();
-            if t.eq_ignore_ascii_case("scalar") || t.eq_ignore_ascii_case("sse2") {
+            if t.eq_ignore_ascii_case("scalar")
+                || t.eq_ignore_ascii_case("sse2")
+            {
                 return ScanTier::Scalar;
             }
             #[cfg(target_arch = "x86_64")]
-            if t.eq_ignore_ascii_case("avx2") && std::is_x86_feature_detected!("avx2") {
+            if t.eq_ignore_ascii_case("avx2")
+                && std::is_x86_feature_detected!("avx2")
+            {
                 return ScanTier::Avx2;
             }
             #[cfg(target_arch = "x86_64")]
-            if (t.eq_ignore_ascii_case("avx512") || t.eq_ignore_ascii_case("avx-512"))
+            if (t.eq_ignore_ascii_case("avx512")
+                || t.eq_ignore_ascii_case("avx-512"))
                 && std::is_x86_feature_detected!("avx512bw")
             {
                 return ScanTier::Avx512;
@@ -349,7 +360,8 @@ unsafe fn scan_lf_and_nul_avx512(slice: &[u8]) -> (bool, u64) {
         count += (_mm512_cmpeq_epi8_mask(v0, nl).count_ones()
             + _mm512_cmpeq_epi8_mask(v1, nl).count_ones()
             + _mm512_cmpeq_epi8_mask(v2, nl).count_ones()
-            + _mm512_cmpeq_epi8_mask(v3, nl).count_ones()) as u64;
+            + _mm512_cmpeq_epi8_mask(v3, nl).count_ones())
+            as u64;
         off += 256;
     }
     while off + 64 <= len {
@@ -389,17 +401,26 @@ unsafe fn scan_lf_and_nul_avx2(slice: &[u8]) -> (bool, u64) {
         let v2 = _mm256_loadu_si256(ptr.add(off + 64).cast());
         let v3 = _mm256_loadu_si256(ptr.add(off + 96).cast());
         let nul_or = _mm256_or_si256(
-            _mm256_or_si256(_mm256_cmpeq_epi8(v0, zero), _mm256_cmpeq_epi8(v1, zero)),
-            _mm256_or_si256(_mm256_cmpeq_epi8(v2, zero), _mm256_cmpeq_epi8(v3, zero)),
+            _mm256_or_si256(
+                _mm256_cmpeq_epi8(v0, zero),
+                _mm256_cmpeq_epi8(v1, zero),
+            ),
+            _mm256_or_si256(
+                _mm256_cmpeq_epi8(v2, zero),
+                _mm256_cmpeq_epi8(v3, zero),
+            ),
         );
         if _mm256_movemask_epi8(nul_or) != 0 {
             return (true, 0);
         }
-        count += ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, nl)) as u32).count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, nl)) as u32).count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v2, nl)) as u32).count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v3, nl)) as u32).count_ones())
-            as u64;
+        count += ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, nl)) as u32)
+            .count_ones()
+            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, nl)) as u32)
+                .count_ones()
+            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v2, nl)) as u32)
+                .count_ones()
+            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v3, nl)) as u32)
+                .count_ones()) as u64;
         off += 128;
     }
     while off + 32 <= len {
@@ -407,7 +428,8 @@ unsafe fn scan_lf_and_nul_avx2(slice: &[u8]) -> (bool, u64) {
         if _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) != 0 {
             return (true, 0);
         }
-        count += (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, nl)) as u32).count_ones() as u64;
+        count += (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, nl)) as u32)
+            .count_ones() as u64;
         off += 32;
     }
     let (tail_nul, tail_lf) = scan_lf_and_nul_scalar(&slice[off..]);
@@ -419,7 +441,8 @@ unsafe fn scan_lf_and_nul_avx2(slice: &[u8]) -> (bool, u64) {
 #[allow(unsafe_op_in_unsafe_fn)]
 unsafe fn scan_lf_and_nul_neon(slice: &[u8]) -> (bool, u64) {
     use core::arch::aarch64::{
-        vaddvq_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8, vorrq_u8,
+        vaddvq_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8,
+        vorrq_u8,
     };
     let (zero, nl, one) = (vdupq_n_u8(0), vdupq_n_u8(b'\n'), vdupq_n_u8(1));
     let (ptr, len) = (slice.as_ptr(), slice.len());
@@ -625,10 +648,14 @@ and exhibited clearly, with a label attached.\
                     #[cfg(target_arch = "x86_64")]
                     {
                         if std::is_x86_feature_detected!("avx2") {
-                            assert_eq!(exp, unsafe { count_byte_avx2(s, term) });
+                            assert_eq!(exp, unsafe {
+                                count_byte_avx2(s, term)
+                            });
                         }
                         if std::is_x86_feature_detected!("avx512bw") {
-                            assert_eq!(exp, unsafe { count_byte_avx512(s, term) });
+                            assert_eq!(exp, unsafe {
+                                count_byte_avx512(s, term)
+                            });
                         }
                     }
                 }
@@ -643,7 +670,19 @@ and exhibited clearly, with a label attached.\
                 }
             };
             check(&buf);
-            for pos in [0, 31, 32, 63, 64, 127, 128, 255, 256, len / 2, len.saturating_sub(1)] {
+            for pos in [
+                0,
+                31,
+                32,
+                63,
+                64,
+                127,
+                128,
+                255,
+                256,
+                len / 2,
+                len.saturating_sub(1),
+            ] {
                 if pos < len {
                     let saved = buf[pos];
                     buf[pos] = 0;

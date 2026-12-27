@@ -2,7 +2,7 @@
 Non-Unix (`Windows`, `WASI`) fallback stubs for `parallel_file` and `trigram_index`.
 */
 
-    pub(crate) mod parallel_file {
+pub(crate) mod parallel_file {
     use std::io;
     use termcolor::WriteColor;
 
@@ -41,7 +41,10 @@ pub(crate) mod trigram_index {
     pub(crate) const AUTO_INDEX_MIN_MILLIS: u128 = u128::MAX;
 
     #[inline]
-    pub(crate) fn build_index_for_root(_canon_root: &Path, _threads: usize) -> anyhow::Result<()> {
+    pub(crate) fn build_index_for_root(
+        _canon_root: &Path,
+        _threads: usize,
+    ) -> anyhow::Result<()> {
         Ok(())
     }
 
@@ -49,25 +52,37 @@ pub(crate) mod trigram_index {
     pub(crate) fn spawn_auto_index_for_roots(_roots: &[(PathBuf, PathBuf)]) {}
 
     #[inline]
-    pub(crate) fn try_search_indexed(_args: &HiArgs, _mode: SearchMode) -> anyhow::Result<Option<bool>> {
+    pub(crate) fn try_search_indexed(
+        _args: &HiArgs,
+        _mode: SearchMode,
+    ) -> anyhow::Result<Option<bool>> {
         Ok(None)
     }
 
     #[inline]
-    pub(crate) fn try_files_indexed(_args: &HiArgs) -> anyhow::Result<Option<bool>> {
+    pub(crate) fn try_files_indexed(
+        _args: &HiArgs,
+    ) -> anyhow::Result<Option<bool>> {
         Ok(None)
     }
 
-    pub(crate) fn status_report(_target_root: Option<&Path>) -> anyhow::Result<String> {
+    pub(crate) fn status_report(
+        _target_root: Option<&Path>,
+    ) -> anyhow::Result<String> {
         Ok("ZenGrep (.zidx) trigram catalog: Unix-only (standard SIMD walker active on this OS)\n"
             .to_owned())
     }
 
-    pub(crate) fn doctor_status_report(target_root: Option<&Path>) -> anyhow::Result<String> {
+    pub(crate) fn doctor_status_report(
+        target_root: Option<&Path>,
+    ) -> anyhow::Result<String> {
         status_report(target_root)
     }
 
-    pub(crate) fn warm_roots_report(_roots: &[PathBuf], _threads: usize) -> anyhow::Result<String> {
+    pub(crate) fn warm_roots_report(
+        _roots: &[PathBuf],
+        _threads: usize,
+    ) -> anyhow::Result<String> {
         Ok("ZenGrep (.zidx) trigram catalog is Unix-only; no index needed on this OS.\n".to_owned())
     }
 

@@ -48,6 +48,78 @@ fn zidx_files(cache: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The one `.zidx` in a cache folder, read field by field straight from its bytes.
+#[cfg(unix)]
+struct RawZidx(Vec<u8>);
+
+#[cfg(unix)]
+impl RawZidx {
+    const NO_ALWAYS_SCAN: u32 = 1 << 9;
+    #[cfg(target_os = "linux")]
+    const NO_MULTI_HARDLINK: u32 = 1 << 10;
+    #[cfg(target_os = "linux")]
+    const BOUNDED_HARDLINKS: u32 = 1 << 11;
+    const FILE_ALWAYS_SCAN: u32 = 1 << 0;
+    #[cfg(target_os = "linux")]
+    const FILE_MULTI_HARDLINK: u32 = 1 << 5;
+    const ELIDED: u32 = u32::MAX;
+
+    fn read(cache: &Path) -> Self {
+        let files = zidx_files(cache);
+        assert_eq!(files.len(), 1, "{files:?}");
+        Self(fs::read(&files[0]).unwrap())
+    }
+
+    fn u32_at(&self, off: usize) -> u32 {
+        u32::from_ne_bytes(self.0[off..off + 4].try_into().unwrap())
+    }
+
+    /// Start of the table whose offset is stored at header byte `field`.
+    fn table(&self, field: usize) -> usize {
+        136 + self.u32_at(field) as usize
+    }
+
+    fn num_chunks(&self) -> u32 {
+        self.u32_at(76)
+    }
+
+    fn has_flag(&self, flag: u32) -> bool {
+        self.u32_at(112) & flag != 0
+    }
+
+    fn files_flagged(&self, flag: u32) -> usize {
+        let files = self.table(40);
+        (0..self.u32_at(44) as usize)
+            .filter(|i| self.u32_at(files + i * 56 + 44) & flag != 0)
+            .count()
+    }
+
+    /// `[post_offset, post_len, doc_freq, checksum]` of `tri`, or `None` when no chunk has it.
+    fn tri(&self, tri: &[u8; 3]) -> Option<[u32; 4]> {
+        let key = u32::from_be_bytes([0, tri[0], tri[1], tri[2]]);
+        let (tris, csums) = (self.table(84), self.table(88));
+        (0..self.u32_at(92) as usize)
+            .find(|i| self.u32_at(tris + i * 16) == key)
+            .map(|i| {
+                let e = tris + i * 16;
+                [
+                    self.u32_at(e + 4),
+                    self.u32_at(e + 8),
+                    self.u32_at(e + 12),
+                    self.u32_at(csums + i * 4),
+                ]
+            })
+    }
+}
+
+/// Builds or updates the index of `repo` without starting a watcher.
+#[cfg(unix)]
+fn warm(env: &TestEnv, repo: &Path) -> RawZidx {
+    let out = env.run_in(repo, &["--no-watch", "--zrg-warm", "."]);
+    assert!(out.status.success(), "{out:?}");
+    RawZidx::read(&env.cache)
+}
+
 fn set_mtime(path: &Path, secs: u64) {
     File::options()
         .write(true)
@@ -420,7 +492,7 @@ fn corrupt_zidx_recovery_and_cache_lifecycle() {
         .map(|p| fs::read(p).unwrap())
         .max_by_key(|b| b.len())
         .unwrap();
-    assert!(clean.len() > 136 && clean.starts_with(b"ZRGIDX09"));
+    assert!(clean.len() > 136 && clean.starts_with(b"ZRGIDX10"));
 
     let sorted_lines = |b: &[u8]| -> Vec<u8> {
         let mut ls: Vec<&[u8]> =
@@ -1604,7 +1676,10 @@ fn enclosing_repo_include_if_and_worktree_excludes_apply() {
             ("gitdir", &format!("{}\n", bare_wt.join(".git").display())),
         ],
     );
-    write_tree(&bare_wt, &[(".git", &format!("gitdir: {}\n", bare_wt_git.display()))]);
+    write_tree(
+        &bare_wt,
+        &[(".git", &format!("gitdir: {}\n", bare_wt_git.display()))],
+    );
     warm_tree(&bare_wt);
     write_tree(&bare, &[("info/exclude", "a.txt\n")]);
     assert_eq!(env.index_parity_in(&bare_wt, &args), "b.txt\n");
@@ -1621,13 +1696,23 @@ fn sorted_files_keep_hidden_dirs_admitted_by_glob() {
     let env = TestEnv::new("zrg_sorted_files_hidden_glob");
     let root = env.path("repo");
     init_git_stub(&root);
-    write_tree(&root, &[("d/a.txt", "x\n"), ("d/.h/b.txt", "x\n"), (".top/c.txt", "x\n")]);
+    write_tree(
+        &root,
+        &[("d/a.txt", "x\n"), ("d/.h/b.txt", "x\n"), (".top/c.txt", "x\n")],
+    );
     for i in 0..12 {
         write_tree(&root, &[(&format!("e{i}/other.txt"), "none\n")]);
     }
     assert!(env.run_in(&root, &["--zrg-warm", "."]).status.success());
-    for sort in ["--sort=path", "--sortr=path", "--sort=modified", "--sortr=modified", "--sort=accessed"] {
-        let listed = env.index_parity_in(&root, &["--files", sort, "-g", "d/**"]);
+    for sort in [
+        "--sort=path",
+        "--sortr=path",
+        "--sort=modified",
+        "--sortr=modified",
+        "--sort=accessed",
+    ] {
+        let listed =
+            env.index_parity_in(&root, &["--files", sort, "-g", "d/**"]);
         assert!(listed.contains("d/.h/b.txt"), "{sort}: {listed}");
         env.index_parity_in(&root, &["--files", sort]);
     }
@@ -1645,19 +1730,33 @@ fn equal_chunk_count_shrink_shift_grow_keeps_shifted_middle_file() {
     for sub in ["sub_a", "sub_b", "sub_c", "sub_z"] {
         fs::create_dir_all(root.join(sub)).unwrap();
     }
-    let chunk_pad = "0123456789abcdef0123456789abcdef\n".repeat(620); // ~20.4 KiB -> 2x = ~40.9 KiB = 2 chunks!
+    let chunk_pad = "0123456789abcdef0123456789abcdef\n".repeat(1_240); // ~40 KiB -> 2x = ~80 KiB = 2 chunks!
 
     // sub_a/a.txt: 2 chunks (cids 0, 1), no SHIFT_NEEDLE
-    fs::write(root.join("sub_a/a.txt"), format!("{chunk_pad}{chunk_pad}")).unwrap();
+    fs::write(root.join("sub_a/a.txt"), format!("{chunk_pad}{chunk_pad}"))
+        .unwrap();
     // sub_b/b.txt: 1 chunk (cid 2), untouched folder + untouched file!
-    fs::write(root.join("sub_b/b.txt"), "SHIFT_NEEDLE_771\nDENSE_TOK_772\n").unwrap();
+    fs::write(root.join("sub_b/b.txt"), "SHIFT_NEEDLE_771\nDENSE_TOK_772\n")
+        .unwrap();
     // sub_c/c.txt: 1 chunk (cid 3), no SHIFT_NEEDLE initially
     fs::write(root.join("sub_c/c.txt"), "initial_c\n").unwrap();
     for i in 0..80 {
-        fs::write(root.join(format!("sub_z/z_{i:02}.txt")), format!("DENSE_TOK_772 tail_{i}\n{chunk_pad}{chunk_pad}")).unwrap();
+        fs::write(
+            root.join(format!("sub_z/z_{i:02}.txt")),
+            format!("DENSE_TOK_772 tail_{i}\n{chunk_pad}{chunk_pad}"),
+        )
+        .unwrap();
     }
 
-    assert!(env.cmd_in(&root).env("ZRG_WATCH", "0").args(["--zrg-warm", "."]).output().unwrap().status.success());
+    assert!(
+        env.cmd_in(&root)
+            .env("ZRG_WATCH", "0")
+            .args(["--zrg-warm", "."])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 
     // Shrink sub_a/a.txt (2 -> 1 chunk, cid 0), leave sub_b/b.txt untouched (shifts cid 2 -> 1!),
     // grow sub_c/c.txt (1 -> 2 chunks, cids 2, 3) with SHIFT_NEEDLE_771 & DENSE_TOK_772 in chunk 0 (cid 2)!
@@ -1668,15 +1767,268 @@ fn equal_chunk_count_shrink_shift_grow_keeps_shifted_middle_file() {
         format!("SHIFT_NEEDLE_771\nDENSE_TOK_772\n{chunk_pad}{chunk_pad}"),
     )
     .unwrap();
-    assert!(env.cmd_in(&root).env("ZRG_WATCH", "0").args(["--zrg-warm", "."]).output().unwrap().status.success());
+    assert!(
+        env.cmd_in(&root)
+            .env("ZRG_WATCH", "0")
+            .args(["--zrg-warm", "."])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
 
     for pat in ["SHIFT_NEEDLE_771", "DENSE_TOK_772"] {
-        let idx_out = assert_indexed(&env, &root, &["-l", "--sort", "path", pat, "."]);
-        let raw_out = env.cmd_in(&root).env("ZRG_WATCH", "0").args(["--no-index", "-l", "--sort", "path", pat, "."]).output().unwrap();
+        let idx_out =
+            assert_indexed(&env, &root, &["-l", "--sort", "path", pat, "."]);
+        let raw_out = env
+            .cmd_in(&root)
+            .env("ZRG_WATCH", "0")
+            .args(["--no-index", "-l", "--sort", "path", pat, "."])
+            .output()
+            .unwrap();
         assert_eq!(
             String::from_utf8_lossy(&idx_out.stdout),
             String::from_utf8_lossy(&raw_out.stdout),
             "shifted middle file dropped for {pat}"
         );
     }
+}
+
+/// A trigram in at least half of 512+ chunks keeps its table entry but loses its posting list.
+/// Searches through it must still match a cold walk after a full build and after incremental ones
+/// that push another trigram over the line, copy postings verbatim, and shrink below 512 chunks.
+#[cfg(unix)]
+#[test]
+fn elided_stop_trigrams_stay_sound_across_full_and_incremental_builds() {
+    let env = TestEnv::new("zidx_stop_trigrams");
+    let repo = env.path("repo");
+    init_git_stub(&repo);
+    // One file per folder makes one chunk per folder. Old mtimes keep files out of always-scan.
+    let write = |i: usize, extra: &str| {
+        let path = repo.join(format!("d{i:03}/f.txt"));
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let common = if i < 5 { "" } else { "the thing being indexed" };
+        fs::write(&path, format!("{common} {i}\n{extra}\n")).unwrap();
+        set_mtime(&path, 1_700_000_000 + i as u64);
+    };
+    let marker = |i: usize, below: usize| if i < below { "qzj" } else { "" };
+    for i in 0..640 {
+        write(i, marker(i, 288));
+    }
+    write(321, "the vexing wombat morning");
+
+    let check = |stage: &str| {
+        for args in [
+            &["-n", "the vexing wombat morning"][..],
+            &["-n", "the fencing heron evening"],
+            &["-n", "vexing wombat|fencing heron"],
+            &["-l", "the"],
+            &["-c", "ing"],
+            &["-l", "qzj"],
+            &["-l", "wombat|the thing being"],
+            &["-l", "the thing zxqabsent"],
+            &["-l", "-g", "d3*/**", "the"],
+            &["-l", "BOM_FILE_TOKEN"],
+        ] {
+            let args = [&["--sort", "path"], args].concat();
+            let hits = env.index_parity_in(&repo, &args);
+            assert_eq!(
+                hits.is_empty(),
+                args.iter().any(|a| a.contains("zxqabsent"))
+                    || (stage == "full" && args[3].starts_with("the fencing"))
+                    || (stage != "identity" && args[3].starts_with("BOM_")),
+                "{stage} {args:?}: {hits}"
+            );
+        }
+        assert_indexed(&env, &repo, &["--index", "vexing wombat morning"]);
+    };
+
+    let full = warm(&env, &repo);
+    assert_eq!(full.num_chunks(), 640);
+    // A full build stores the real count; an incremental one can only store the upper bound.
+    assert_eq!(full.tri(b"the"), Some([0, RawZidx::ELIDED, 635, 0]));
+    assert_ne!(full.tri(b"qzj").unwrap()[1], RawZidx::ELIDED);
+    assert_eq!(full.tri(b"wom").unwrap()[2], 1);
+    assert_eq!(full.tri(b"zxq"), None);
+    check("full");
+
+    for i in 288..360 {
+        write(i, marker(i, 360));
+    }
+    write(640, "the vexing wombat morning\nthe fencing heron evening");
+    let grown = warm(&env, &repo);
+    assert_eq!(grown.num_chunks(), 641);
+    assert_eq!(grown.tri(b"the"), Some([0, RawZidx::ELIDED, 641, 0]));
+    assert_eq!(grown.tri(b"qzj"), Some([0, RawZidx::ELIDED, 360, 0]));
+    check("grown");
+
+    for i in 100..300 {
+        fs::remove_dir_all(repo.join(format!("d{i:03}"))).unwrap();
+    }
+    let shrunk = warm(&env, &repo);
+    assert_eq!(shrunk.num_chunks(), 441);
+    for tri in [b"the", b"qzj"] {
+        assert_eq!(shrunk.tri(tri), Some([0, RawZidx::ELIDED, 441, 0]));
+    }
+    check("shrunk");
+
+    // A BOM file is always scanned and owns no chunk, so every old posting is copied verbatim.
+    fs::write(repo.join("d000/bom.txt"), "\u{feff}BOM_FILE_TOKEN\n").unwrap();
+    let identity = warm(&env, &repo);
+    assert_eq!(identity.num_chunks(), 441);
+    assert_eq!(identity.files_flagged(RawZidx::FILE_ALWAYS_SCAN), 1);
+    assert_eq!(identity.tri(b"the"), shrunk.tri(b"the"));
+    check("identity");
+}
+
+/// A file with more than 40,000 distinct trigrams in one chunk is scanned on every search instead
+/// of indexed, and stays that way across incremental builds until its content changes.
+#[cfg(unix)]
+#[test]
+fn high_entropy_bundle_is_scanned_instead_of_indexed() {
+    let env = TestEnv::new("zidx_bundle_guard");
+    let repo = env.path("repo");
+    init_git_stub(&repo);
+    for i in 0..80 {
+        let path = repo.join(format!("src/f{i:02}.rs"));
+        write_tree(&repo, &[(&format!("src/f{i:02}.rs"), "fn plain() {}\n")]);
+        set_mtime(&path, 1_700_000_000);
+    }
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let mut noise = |len: usize| -> String {
+        std::iter::repeat_with(|| {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            char::from(b'!' + (rng >> 32) as u8 % 94)
+        })
+        .take(len)
+        .collect()
+    };
+    let bundle = repo.join("dist/bundle.min.js");
+    let body = format!("{} BUNDLE_NEEDLE_551 {}\n", noise(90_000), noise(900));
+    write_tree(&repo, &[("dist/bundle.min.js", &body)]);
+    set_mtime(&bundle, 1_700_000_000);
+
+    let check = |zidx: &RawZidx, scanned: usize, needle: &str| {
+        assert_eq!(zidx.files_flagged(RawZidx::FILE_ALWAYS_SCAN), scanned);
+        assert_eq!(zidx.has_flag(RawZidx::NO_ALWAYS_SCAN), scanned == 0);
+        let hits = env.index_parity_in(&repo, &["-l", needle]);
+        assert_eq!(hits, "dist/bundle.min.js\n");
+        assert_eq!(env.index_parity_in(&repo, &["-l", "BUNDLE_ABSENT"]), "");
+    };
+    let full = warm(&env, &repo);
+    check(&full, 1, "BUNDLE_NEEDLE_551");
+    assert_eq!(full.tri(b"_55"), None);
+
+    fs::write(repo.join("src/f00.rs"), "fn edited() {}\n").unwrap();
+    set_mtime(&repo.join("src/f00.rs"), 1_700_000_001);
+    check(&warm(&env, &repo), 1, "BUNDLE_NEEDLE_551");
+
+    fs::write(&bundle, "var small = 'BUNDLE_NEEDLE_552';\n").unwrap();
+    set_mtime(&bundle, 1_700_000_002);
+    check(&warm(&env, &repo), 0, "BUNDLE_NEEDLE_552");
+}
+
+/// A few hard-linked files leave the watcher in use, and an edit through a link outside the
+/// repository, which raises no event in any watched folder, still shows up at once.
+#[cfg(target_os = "linux")]
+#[test]
+fn edits_through_external_hard_links_are_never_missed() {
+    let env = TestEnv::new("zidx_hard_links");
+    let (repo, outside) = (env.path("repo"), env.path("outside"));
+    init_git_stub(&repo);
+    fs::create_dir_all(&outside).unwrap();
+    for i in 0..300 {
+        let rel = format!("many/f{i:03}.txt");
+        write_tree(&repo, &[(&rel, "LINK_TOKEN_PLAIN\n")]);
+        set_mtime(&repo.join(&rel), 1_700_000_000);
+    }
+    write_tree(
+        &repo,
+        &[("src/ext.txt", "LINK_TOKEN_OLD\n"), ("src/a.txt", "LINK_PAIR\n")],
+    );
+    for rel in ["src/ext.txt", "src/a.txt"] {
+        set_mtime(&repo.join(rel), 1_700_000_000);
+    }
+    let ext = outside.join("ext.txt");
+    fs::hard_link(repo.join("src/ext.txt"), &ext).unwrap();
+    fs::hard_link(repo.join("src/a.txt"), repo.join("src/b.txt")).unwrap();
+
+    let watched = |args: &[&str]| {
+        env.cmd_in(&repo)
+            .env("ZRG_WATCH", "1")
+            .env("ZRG_WATCH_IDLE_SECS", "20")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(watched(&["--zrg-warm", "."]).status.success());
+    let active = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        String::from_utf8_lossy(&watched(&["--zrg-status", "."]).stdout)
+            .contains("Active ephemeral OS watchers: 1")
+    });
+    assert!(active, "the watcher refused a repository with hard links");
+    let zidx = RawZidx::read(&env.cache);
+    assert!(!zidx.has_flag(RawZidx::NO_MULTI_HARDLINK));
+    assert!(zidx.has_flag(RawZidx::BOUNDED_HARDLINKS));
+    assert_eq!(zidx.files_flagged(RawZidx::FILE_MULTI_HARDLINK), 3);
+
+    let check = |token: &str, want: &str| {
+        for args in [
+            &["-l", "--sort", "path", token][..],
+            &["--files", "--sort", "modified"],
+        ] {
+            let warm = watched(args);
+            let cold = env.run_in(&repo, &[&["--no-index"], args].concat());
+            assert_eq!(
+                (warm.status.code(), String::from_utf8_lossy(&warm.stdout)),
+                (cold.status.code(), String::from_utf8_lossy(&cold.stdout)),
+                "{args:?}"
+            );
+            if args[0] == "-l" {
+                assert_eq!(String::from_utf8_lossy(&warm.stdout), want);
+            }
+        }
+    };
+    check("LINK_TOKEN_OLD", "src/ext.txt\n");
+    check("LINK_PAIR", "src/a.txt\nsrc/b.txt\n");
+
+    fs::write(&ext, "LINK_TOKEN_NEW, edited from outside\n").unwrap();
+    check("LINK_TOKEN_NEW", "src/ext.txt\n");
+    check("LINK_TOKEN_OLD", "");
+    fs::write(repo.join("src/a.txt"), "LINK_TWIN\n").unwrap();
+    check("LINK_TWIN", "src/a.txt\nsrc/b.txt\n");
+    // A file that gains its first extra hard link after indexing inside a watched folder is still
+    // treated as outdated and kept in parity with `--no-index`.
+    fs::write(repo.join("src/solo.txt"), "POST_HL_BEFORE\n").unwrap();
+    let _ = env.run_in(&repo, &["--zrg-watch-internal", "--stop-all"]);
+    assert!(watched(&["--zrg-warm", "."]).status.success());
+    fs::hard_link(repo.join("src/solo.txt"), repo.join("src/solo_hl.txt"))
+        .unwrap();
+    fs::write(repo.join("src/solo_hl.txt"), "POST_HL_AFTER\n").unwrap();
+    check("POST_HL_AFTER", "src/solo.txt\nsrc/solo_hl.txt\n");
+    check("POST_HL_BEFORE", "");
+    fs::remove_file(repo.join("src/solo.txt")).unwrap();
+    fs::remove_file(repo.join("src/solo_hl.txt")).unwrap();
+    let _ = env.run_in(&repo, &["--zrg-watch-internal", "--stop-all"]);
+
+    // The flags follow the link counts through incremental builds.
+    fs::remove_file(&ext).unwrap();
+    fs::remove_file(repo.join("src/b.txt")).unwrap();
+    let none = warm(&env, &repo);
+    assert_eq!(none.files_flagged(RawZidx::FILE_MULTI_HARDLINK), 0);
+    assert!(none.has_flag(RawZidx::NO_MULTI_HARDLINK));
+    assert!(none.has_flag(RawZidx::BOUNDED_HARDLINKS));
+    for i in 0..257 {
+        let name = format!("f{i:03}.txt");
+        fs::hard_link(repo.join("many").join(&name), outside.join(&name))
+            .unwrap();
+    }
+    let many = warm(&env, &repo);
+    assert_eq!(many.files_flagged(RawZidx::FILE_MULTI_HARDLINK), 257);
+    assert!(!many.has_flag(RawZidx::NO_MULTI_HARDLINK));
+    assert!(!many.has_flag(RawZidx::BOUNDED_HARDLINKS));
+    check("LINK_TWIN", "src/a.txt\n");
 }

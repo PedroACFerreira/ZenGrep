@@ -878,9 +878,15 @@ impl Searcher {
                 }
                 let mut rdr = self
                     .decode_builder
-                    .build_with_buffer(file.take(max_bytes), &mut *decode_buffer)
+                    .build_with_buffer(
+                        file.take(max_bytes),
+                        &mut *decode_buffer,
+                    )
                     .map_err(S::Error::error_io)?;
-                self.fill_multi_line_buffer::<S>(&mut rdr, Some((file, max_bytes)))?;
+                self.fill_multi_line_buffer::<S>(
+                    &mut rdr,
+                    Some((file, max_bytes)),
+                )?;
             }
             log::trace!("{:?}: searching via multiline strategy", path);
             return self.run_multi_line_buffer(matcher, write_to);
@@ -1115,7 +1121,8 @@ impl Searcher {
                 .or_else(|| self.config.binary.quit_byte())
                 .is_some_and(|b| memchr::memchr(b, slice).is_some());
         if self.slice_needs_transcoding(slice)
-            || (has_gnu_block_binary && !self.multi_line_with_matcher(&matcher))
+            || (has_gnu_block_binary
+                && !self.multi_line_with_matcher(&matcher))
         {
             log::trace!(
                 "slice reader: needs transcoding or gnu block binary, using generic reader"
@@ -1127,7 +1134,8 @@ impl Searcher {
             MultiLine::new(self, matcher, slice, write_to).run()
         } else {
             log::trace!("slice reader: searching via slice-by-line strategy");
-            SliceByLine::new(self, matcher, slice, write_to, check_binary).run()
+            SliceByLine::new(self, matcher, slice, write_to, check_binary)
+                .run()
         }
     }
 
@@ -1350,11 +1358,14 @@ impl Searcher {
     }
 
     #[inline]
-    pub(crate) fn matcher_is_single_line<M: Matcher>(&self, matcher: M) -> bool {
+    pub(crate) fn matcher_is_single_line<M: Matcher>(
+        &self,
+        matcher: M,
+    ) -> bool {
         matcher.line_terminator() == Some(self.line_terminator())
-            || matcher
-                .non_matching_bytes()
-                .is_some_and(|nm| nm.contains(self.line_terminator().as_byte()))
+            || matcher.non_matching_bytes().is_some_and(|nm| {
+                nm.contains(self.line_terminator().as_byte())
+            })
     }
 
     /// Returns the number of "after" context lines to report. When context
@@ -1677,8 +1688,11 @@ mod tests {
             .heap_limit(Some(1024 * 1024))
             .binary_detection(BinaryDetection::quit(0))
             .build();
-        let mut stream_hl = GiantBinaryStream { emitted: 0, total: 64 * 1024 * 1024 };
-        searcher_hl.search_reader(&matcher, &mut stream_hl, &mut sink_hl).unwrap();
+        let mut stream_hl =
+            GiantBinaryStream { emitted: 0, total: 64 * 1024 * 1024 };
+        searcher_hl
+            .search_reader(&matcher, &mut stream_hl, &mut sink_hl)
+            .unwrap();
         assert!(stream_hl.emitted <= DEFAULT_BUFFER_CAPACITY + 8192);
         assert_eq!(
             String::from_utf8(sink_hl.as_bytes().to_vec()).unwrap(),
@@ -1691,29 +1705,48 @@ mod tests {
         long_line[1_500_000..1_500_006].copy_from_slice(b"needle");
         let mut sink_lb = KitchenSink::new();
         let mut searcher_lb = SearcherBuilder::new().build();
-        searcher_lb.search_reader(&matcher_line, long_line.as_slice(), &mut sink_lb).unwrap();
-        assert!(searcher_lb.line_buffer.borrow().capacity() <= MAX_RETAINED_BUFFER_CAPACITY);
+        searcher_lb
+            .search_reader(&matcher_line, long_line.as_slice(), &mut sink_lb)
+            .unwrap();
+        assert!(
+            searcher_lb.line_buffer.borrow().capacity()
+                <= MAX_RETAINED_BUFFER_CAPACITY
+        );
 
         let matcher_ml = RegexMatcher::new("needle\nworld");
         long_line[1_500_006..1_500_012].copy_from_slice(b"\nworld");
         let mut sink_ml = KitchenSink::new();
         let mut searcher_ml = SearcherBuilder::new().multi_line(true).build();
-        searcher_ml.search_reader(&matcher_ml, long_line.as_slice(), &mut sink_ml).unwrap();
-        assert!(searcher_ml.multi_line_buffer.borrow().capacity() <= MAX_RETAINED_BUFFER_CAPACITY);
+        searcher_ml
+            .search_reader(&matcher_ml, long_line.as_slice(), &mut sink_ml)
+            .unwrap();
+        assert!(
+            searcher_ml.multi_line_buffer.borrow().capacity()
+                <= MAX_RETAINED_BUFFER_CAPACITY
+        );
 
         let mut med_line = vec![b'x'; 150 * 1024];
         med_line.push(b'\n');
-        searcher_lb.search_reader(&matcher_line, med_line.as_slice(), &mut sink_lb).unwrap();
+        searcher_lb
+            .search_reader(&matcher_line, med_line.as_slice(), &mut sink_lb)
+            .unwrap();
         let retained_cap = searcher_lb.line_buffer.borrow().capacity();
-        assert!(retained_cap > 64 * 1024 && retained_cap <= MAX_RETAINED_BUFFER_CAPACITY);
-        searcher_lb.search_reader(&matcher_line, &b"short\n"[..], &mut sink_lb).unwrap();
+        assert!(
+            retained_cap > 64 * 1024
+                && retained_cap <= MAX_RETAINED_BUFFER_CAPACITY
+        );
+        searcher_lb
+            .search_reader(&matcher_line, &b"short\n"[..], &mut sink_lb)
+            .unwrap();
         assert_eq!(searcher_lb.line_buffer.borrow().capacity(), retained_cap);
 
         #[cfg(unix)]
         {
             let mut data = Vec::new();
             for i in 0..4_000 {
-                data.extend_from_slice(format!("line {i:05} filler text\n").as_bytes());
+                data.extend_from_slice(
+                    format!("line {i:05} filler text\n").as_bytes(),
+                );
             }
             for at in [30, 65_520, data.len() - 40] {
                 data[at..at + 6].copy_from_slice(b"needle");
@@ -1722,18 +1755,29 @@ mod tests {
                 .map(std::path::PathBuf::from)
                 .filter(|p| !p.starts_with("/tmp") && p.is_dir())
                 .unwrap_or_else(|| std::path::PathBuf::from("/var/tmp"));
-            let path = scratch_base.join(format!("grep-searcher-once-{}.txt", std::process::id()));
+            let path = scratch_base.join(format!(
+                "grep-searcher-once-{}.txt",
+                std::process::id()
+            ));
             std::fs::write(&path, &data).unwrap();
 
             let mut expected = KitchenSink::new();
-            SearcherBuilder::new().build().search_slice(&matcher_line, &data, &mut expected).unwrap();
+            SearcherBuilder::new()
+                .build()
+                .search_slice(&matcher_line, &data, &mut expected)
+                .unwrap();
             let rchar = || -> Option<u64> {
-                let io = std::fs::read_to_string("/proc/thread-self/io").ok()?;
-                io.lines().find_map(|l| l.strip_prefix("rchar: ")?.parse().ok())
+                let io =
+                    std::fs::read_to_string("/proc/thread-self/io").ok()?;
+                io.lines()
+                    .find_map(|l| l.strip_prefix("rchar: ")?.parse().ok())
             };
             let mut got = KitchenSink::new();
             let before = rchar();
-            SearcherBuilder::new().build().search_path(&matcher_line, &path, &mut got).unwrap();
+            SearcherBuilder::new()
+                .build()
+                .search_path(&matcher_line, &path, &mut got)
+                .unwrap();
             let after = rchar();
             std::fs::remove_file(&path).unwrap();
 

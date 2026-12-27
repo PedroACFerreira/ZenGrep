@@ -11,7 +11,8 @@ use std::{
 };
 
 pub(crate) fn which_all(bin_name: &str) -> Vec<PathBuf> {
-    env::var_os("PATH").map_or_else(Vec::new, |path_os| which_all_in(&path_os, bin_name))
+    env::var_os("PATH")
+        .map_or_else(Vec::new, |path_os| which_all_in(&path_os, bin_name))
 }
 
 fn is_executable_file(p: &Path) -> bool {
@@ -31,10 +32,13 @@ fn is_executable_file(p: &Path) -> bool {
 }
 
 /// Like [`which_all`], but searches the given `PATH`-style list.
-pub(crate) fn which_all_in(path_os: &std::ffi::OsStr, bin_name: &str) -> Vec<PathBuf> {
+pub(crate) fn which_all_in(
+    path_os: &std::ffi::OsStr,
+    bin_name: &str,
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let with_exe =
-        (cfg!(windows) && !bin_name.ends_with(".exe")).then(|| format!("{bin_name}.exe"));
+    let with_exe = (cfg!(windows) && !bin_name.ends_with(".exe"))
+        .then(|| format!("{bin_name}.exe"));
     for dir in env::split_paths(path_os).filter(|d| d.is_absolute()) {
         let cand = dir.join(bin_name);
         if is_executable_file(&cand) {
@@ -50,12 +54,20 @@ pub(crate) fn which_all_in(path_os: &std::ffi::OsStr, bin_name: &str) -> Vec<Pat
 }
 
 fn contains_any_marker(cand: &Path, needles: &[&[u8]]) -> bool {
-    crate::proc_shared::scan_file_markers(cand, needles, 64 << 20, Some(64 << 20), 0xff, 0) != 0
+    crate::proc_shared::scan_file_markers(
+        cand,
+        needles,
+        64 << 20,
+        Some(64 << 20),
+        0xff,
+        0,
+    ) != 0
 }
 
 fn contains_shim_marker(cand: &Path) -> bool {
     let mut needle = [0u8; 31];
-    needle[..20].copy_from_slice(std::hint::black_box(b"ZRG_GREP_SHIM_BINARY"));
+    needle[..20]
+        .copy_from_slice(std::hint::black_box(b"ZRG_GREP_SHIM_BINARY"));
     needle[20..].copy_from_slice(std::hint::black_box(b"_MARKER_V01"));
     contains_any_marker(cand, &[&needle])
 }
@@ -91,9 +103,13 @@ fn measure_4mib_probe_gib_s() -> f64 {
     let _ = matcher.find_candidate_line(&buf);
     let t0 = Instant::now();
     for _ in 0..8u32 {
-        let _ = std::hint::black_box(matcher.find_candidate_line(std::hint::black_box(&buf)));
+        let _ = std::hint::black_box(
+            matcher.find_candidate_line(std::hint::black_box(&buf)),
+        );
     }
-    ((buf.len() as f64) * 8.0) / t0.elapsed().as_secs_f64().max(1e-9) / ((1u64 << 30) as f64)
+    ((buf.len() as f64) * 8.0)
+        / t0.elapsed().as_secs_f64().max(1e-9)
+        / ((1u64 << 30) as f64)
 }
 
 #[cfg(unix)]
@@ -124,8 +140,14 @@ mod tests {
             Path::new("/nonexistent/zrg_missing_a_99182"),
             Path::new("/nonexistent/zrg_missing_b_99182"),
         ));
-        assert_eq!(redact_umbrella_str("/Users/alice/.cache/zrg"), "/Users/<user>/.cache/zrg");
-        assert_eq!(redact_umbrella_str(r"C:\Users\Alice\AppData\Local"), r"C:\Users\<user>\AppData\Local");
+        assert_eq!(
+            redact_umbrella_str("/Users/alice/.cache/zrg"),
+            "/Users/<user>/.cache/zrg"
+        );
+        assert_eq!(
+            redact_umbrella_str(r"C:\Users\Alice\AppData\Local"),
+            r"C:\Users\<user>\AppData\Local"
+        );
         assert_eq!(redact_umbrella_str(r"c:\users\bob"), r"c:\users\<user>");
 
         #[cfg(unix)]
@@ -137,9 +159,17 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let f = dir.join("rg");
             std::fs::write(&f, b"#!/bin/sh\n").unwrap();
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o644)).unwrap();
+            std::fs::set_permissions(
+                &f,
+                std::fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
             assert!(super::which_all_in(dir.as_os_str(), "rg").is_empty());
-            std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(
+                &f,
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
             assert_eq!(super::which_all_in(dir.as_os_str(), "rg").len(), 1);
             let _ = std::fs::remove_dir_all(&dir);
         }
@@ -152,7 +182,10 @@ pub(crate) fn redact_home_path(p: &Path) -> String {
 
 fn strip_path_prefix_os<'a>(s: &'a str, pfx: &str) -> Option<&'a str> {
     if cfg!(windows) {
-        if s.len() >= pfx.len() && s.is_char_boundary(pfx.len()) && s[..pfx.len()].eq_ignore_ascii_case(pfx) {
+        if s.len() >= pfx.len()
+            && s.is_char_boundary(pfx.len())
+            && s[..pfx.len()].eq_ignore_ascii_case(pfx)
+        {
             return Some(&s[pfx.len()..]);
         }
         None
@@ -162,17 +195,24 @@ fn strip_path_prefix_os<'a>(s: &'a str, pfx: &str) -> Option<&'a str> {
 }
 
 fn home_redact_prefixes() -> &'static [String] {
-    static PREFIXES: std::sync::OnceLock<Box<[String]>> = std::sync::OnceLock::new();
+    static PREFIXES: std::sync::OnceLock<Box<[String]>> =
+        std::sync::OnceLock::new();
     PREFIXES.get_or_init(|| {
         let mut out = Vec::with_capacity(2);
         if let Some(home) = crate::telemetry::user_home_dir() {
             if let Ok(canon) = std::fs::canonicalize(&home) {
-                let cs = canon.to_string_lossy().trim_end_matches(['/', '\\']).to_owned();
+                let cs = canon
+                    .to_string_lossy()
+                    .trim_end_matches(['/', '\\'])
+                    .to_owned();
                 if !cs.is_empty() {
                     out.push(cs);
                 }
             }
-            let hs = home.to_string_lossy().trim_end_matches(['/', '\\']).to_owned();
+            let hs = home
+                .to_string_lossy()
+                .trim_end_matches(['/', '\\'])
+                .to_owned();
             if !hs.is_empty() && !out.iter().any(|p| p == &hs) {
                 out.push(hs);
             }
@@ -185,11 +225,18 @@ fn home_redact_prefixes() -> &'static [String] {
 fn redact_home_str(s: &str) -> String {
     let s_trimmed = s.trim_end_matches(['/', '\\']);
     for hs in home_redact_prefixes() {
-        if (cfg!(windows) && s_trimmed.eq_ignore_ascii_case(hs)) || s_trimmed == hs {
+        if (cfg!(windows) && s_trimmed.eq_ignore_ascii_case(hs))
+            || s_trimmed == hs
+        {
             return "~".to_owned();
         }
-        if let Some(rest) = strip_path_prefix_os(s, hs).filter(|r| r.starts_with(['/', '\\'])) {
-            return format!("~{}", crate::messages::sanitize_display_str(rest));
+        if let Some(rest) =
+            strip_path_prefix_os(s, hs).filter(|r| r.starts_with(['/', '\\']))
+        {
+            return format!(
+                "~{}",
+                crate::messages::sanitize_display_str(rest)
+            );
         }
     }
     crate::messages::sanitize_display_str(s)
@@ -219,7 +266,9 @@ fn redact_umbrella_str(s: &str) -> String {
         }
     }
     for prefix in ["/Users/", "/home/"] {
-        if let Some(rest) = home_redacted.strip_prefix(prefix).filter(|r| !r.is_empty()) {
+        if let Some(rest) =
+            home_redacted.strip_prefix(prefix).filter(|r| !r.is_empty())
+        {
             let tail = rest.find('/').map_or("", |idx| &rest[idx..]);
             return format!("{prefix}<user>{tail}");
         }
@@ -241,7 +290,9 @@ pub(crate) fn render_doctor_report() -> anyhow::Result<String> {
     let sp = redact_home_path;
 
     let rg_status = match rg_hits.first() {
-        Some(p) if same_inode(p, &exe) => format!("wired to ZenGrep ({})", sp(p)),
+        Some(p) if same_inode(p, &exe) => {
+            format!("wired to ZenGrep ({})", sp(p))
+        }
         Some(p) if contains_zengrep_marker(p) => {
             format!("wired to ZenGrep ({}, distinct build)", sp(p))
         }
@@ -263,15 +314,23 @@ pub(crate) fn render_doctor_report() -> anyhow::Result<String> {
                     sp(sys_grep)
                 ),
                 None => {
-                    format!("shim={} (WARNING: no non-shim system grep found on PATH)", sp(first))
+                    format!(
+                        "shim={} (WARNING: no non-shim system grep found on PATH)",
+                        sp(first)
+                    )
                 }
             }
         }
-        Some(first) => format!("system binary ({}, shim not active on PATH)", sp(first)),
+        Some(first) => {
+            format!("system binary ({}, shim not active on PATH)", sp(first))
+        }
     };
 
     let telem_str = if crate::telemetry::is_telemetry_configured() {
-        format!("enabled (lockless local TSV: {})", sp(&crate::telemetry::telemetry_file_path()))
+        format!(
+            "enabled (lockless local TSV: {})",
+            sp(&crate::telemetry::telemetry_file_path())
+        )
     } else {
         "disabled by default (opt in via ZRG_TELEMETRY=1 or ~/.config/zrg/telemetry)".to_owned()
     };
@@ -285,8 +344,9 @@ pub(crate) fn render_doctor_report() -> anyhow::Result<String> {
         }
     }
 
-    let idx_summary =
-        crate::trigram_index::doctor_status_report(env::current_dir().ok().as_deref())?;
+    let idx_summary = crate::trigram_index::doctor_status_report(
+        env::current_dir().ok().as_deref(),
+    )?;
     let pcre2_str = if cfg!(feature = "pcre2") {
         "enabled (+pcre2 compiled in)"
     } else {
@@ -307,11 +367,14 @@ pub(crate) fn render_doctor_report() -> anyhow::Result<String> {
                 format!("0{:03o} ({own}, {disp})", md.mode() & 0o7777)
             }
             Ok(_) => format!("WARNING: non-directory at {disp}"),
-            Err(_) => format!("not yet initialized (creates 0700 on first index at {disp})"),
+            Err(_) => format!(
+                "not yet initialized (creates 0700 on first index at {disp})"
+            ),
         }
     };
     #[cfg(not(unix))]
-    let cache_perm_str = "n/a (.zidx catalog active on Unix targets)".to_owned();
+    let cache_perm_str =
+        "n/a (.zidx catalog active on Unix targets)".to_owned();
 
     let mut out = String::with_capacity(1024);
     let _ = write!(

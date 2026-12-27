@@ -14,17 +14,66 @@ use std::{
 
 use crate::proc_shared::lexical_clean;
 
-const STATIC_UMBRELLA_DIRS: &[&str] = &[
-    "/", "/home", "/Users", "/Volumes", "/media", "/mnt", "/run", "/run/media",
-    r"C:\", r"D:\", r"C:\Users", r"D:\Users",
+/// `statfs` types of network and FUSE filesystems. The kernel raises inotify events only for changes
+/// made through this machine's own mount, so a watcher here would miss edits made on the far side.
+#[cfg(target_os = "linux")]
+const REMOTE_FS_MAGICS: &[u32] = &[
+    0x0000_6969, // NFS
+    0x0000_517B, // SMB
+    0xFE53_4D42, // SMB2
+    0xFF53_4D42, // CIFS
+    0x6573_5546, // FUSE
+    0x6573_5543, // FUSE control
+    0x0102_1997, // 9P
+    0x00C3_6400, // Ceph
+    0x0BD0_0BD0, // Lustre
+    0x5346_414F, // AFS
+    0x7461_636F, // OCFS2
+    0x0116_1970, // GFS2
 ];
 
-const HOME_UMBRELLA_SUBDIRS: &[&str] = &[".cache", ".local/share", "Library", "AppData"];
+/// Whether files on the filesystem behind `fd` can change without inotify noticing. Also `true`
+/// when the filesystem cannot be identified.
+#[cfg(target_os = "linux")]
+pub(crate) fn hides_remote_changes(fd: libc::c_int) -> bool {
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `st` is only read once `fstatfs` has filled it.
+    unsafe {
+        libc::fstatfs(fd, st.as_mut_ptr()) != 0
+            || is_remote_fs_magic(st.assume_init_ref().f_type as u32)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn is_remote_fs_magic(magic: u32) -> bool {
+    REMOTE_FS_MAGICS.contains(&magic)
+}
+
+const STATIC_UMBRELLA_DIRS: &[&str] = &[
+    "/",
+    "/home",
+    "/Users",
+    "/Volumes",
+    "/media",
+    "/mnt",
+    "/run",
+    "/run/media",
+    r"C:\",
+    r"D:\",
+    r"C:\Users",
+    r"D:\Users",
+];
+
+const HOME_UMBRELLA_SUBDIRS: &[&str] =
+    &[".cache", ".local/share", "Library", "AppData"];
 
 #[inline]
 fn is_windows_drive_root(s: &str) -> bool {
     let b = s.strip_prefix(r"\\?\").unwrap_or(s).as_bytes();
-    b.len() == 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+    b.len() == 3
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && matches!(b[2], b'\\' | b'/')
 }
 
 #[inline]
@@ -87,12 +136,14 @@ fn finalize_sorted_keys(mut v: Vec<String>) -> Box<[String]> {
 fn lexical_umbrella_list() -> &'static [String] {
     static LEX: OnceLock<Box<[String]>> = OnceLock::new();
     LEX.get_or_init(|| {
-        let mut v: Vec<String> = Vec::with_capacity(STATIC_UMBRELLA_DIRS.len() + 14);
+        let mut v: Vec<String> =
+            Vec::with_capacity(STATIC_UMBRELLA_DIRS.len() + 14);
         v.extend(STATIC_UMBRELLA_DIRS.iter().map(|&d| d.to_owned()));
         if let Some(home) = crate::proc_shared::user_home_dir() {
             push_home_lexical(&mut v, &home);
         }
-        if let Some(up) = crate::proc_shared::env_non_empty_path("USERPROFILE") {
+        if let Some(up) = crate::proc_shared::env_non_empty_path("USERPROFILE")
+        {
             push_home_lexical(&mut v, &up);
         }
         if let Some(user) = std::env::var("USER")
@@ -103,7 +154,9 @@ fn lexical_umbrella_list() -> &'static [String] {
             v.push(format!("/media/{user}"));
         }
         if let Some(extra) = std::env::var_os("ZRG_EXTRA_UMBRELLA_DIRS") {
-            for part in std::env::split_paths(&extra).filter(|p| !p.as_os_str().is_empty()) {
+            for part in std::env::split_paths(&extra)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
                 v.push(lexical_dir_key(&part));
             }
         }
@@ -118,11 +171,14 @@ fn canon_umbrella_list() -> &'static [String] {
         if let Some(home) = crate::proc_shared::user_home_dir() {
             push_home_canon(&mut v, &home);
         }
-        if let Some(up) = crate::proc_shared::env_non_empty_path("USERPROFILE") {
+        if let Some(up) = crate::proc_shared::env_non_empty_path("USERPROFILE")
+        {
             push_home_canon(&mut v, &up);
         }
         if let Some(extra) = std::env::var_os("ZRG_EXTRA_UMBRELLA_DIRS") {
-            for part in std::env::split_paths(&extra).filter(|p| !p.as_os_str().is_empty()) {
+            for part in std::env::split_paths(&extra)
+                .filter(|p| !p.as_os_str().is_empty())
+            {
                 if let Ok(canon) = fs::canonicalize(&part) {
                     v.push(lexical_dir_key(&canon));
                 }
@@ -155,20 +211,24 @@ fn is_deep_project_under_home(key: &str) -> bool {
         return false;
     };
     let Some(rest) = key.strip_prefix(home_key) else { return false };
-    let Some(sub) = rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\')) else {
+    let Some(sub) = rest.strip_prefix('/').or_else(|| rest.strip_prefix('\\'))
+    else {
         return false;
     };
     !sub.is_empty()
-        && !HOME_UMBRELLA_SUBDIRS
-            .iter()
-            .any(|&u| sub == u || (cfg!(windows) && sub.eq_ignore_ascii_case(u)))
+        && !HOME_UMBRELLA_SUBDIRS.iter().any(|&u| {
+            sub == u || (cfg!(windows) && sub.eq_ignore_ascii_case(u))
+        })
 }
 
 #[inline]
 fn is_umbrella_key(key: &str) -> bool {
     is_windows_drive_root(key)
         || is_windows_users_root(key)
-        || matches!(key, "/private" | "/System/Volumes/Data" | "/System/Volumes/Data/Users")
+        || matches!(
+            key,
+            "/private" | "/System/Volumes/Data" | "/System/Volumes/Data/Users"
+        )
         || ["/run/media/", "/media/"].iter().any(|pref| {
             key.strip_prefix(pref).is_some_and(|rest| {
                 !rest.is_empty()
@@ -178,12 +238,15 @@ fn is_umbrella_key(key: &str) -> bool {
             })
         })
         || slice_contains_key(lexical_umbrella_list(), key)
-        || (!is_deep_project_under_home(key) && slice_contains_key(canon_umbrella_list(), key))
+        || (!is_deep_project_under_home(key)
+            && slice_contains_key(canon_umbrella_list(), key))
 }
 
 #[inline]
 fn canonical_is_umbrella(p: &Path) -> bool {
-    fs::canonicalize(p).ok().is_some_and(|c| is_umbrella_key(&lexical_dir_key(&c)))
+    fs::canonicalize(p)
+        .ok()
+        .is_some_and(|c| is_umbrella_key(&lexical_dir_key(&c)))
 }
 
 pub(crate) fn is_umbrella_dir(p: &Path) -> bool {
@@ -234,7 +297,9 @@ pub(crate) fn check_bounded_discovery(
         #[cfg(unix)]
         {
             let mut comps = p.components();
-            if let (Some(std::path::Component::Normal(child)), None) = (comps.next(), comps.next()) {
+            if let (Some(std::path::Component::Normal(child)), None) =
+                (comps.next(), comps.next())
+            {
                 let direct = cwd.join(child);
                 let Ok(sm) = fs::symlink_metadata(&direct) else { continue };
                 let ft = sm.file_type();
@@ -271,7 +336,8 @@ pub(crate) fn check_bounded_discovery(
 
 #[cold]
 fn bail_umbrella(key: &str, resolved: &Path) -> anyhow::Result<()> {
-    let safe_base = crate::messages::sanitize_display_str(key.trim_end_matches('/'));
+    let safe_base =
+        crate::messages::sanitize_display_str(key.trim_end_matches('/'));
     let suggestion = if safe_base.is_empty() {
         "e.g. '/path/to/project'".to_owned()
     } else {
@@ -290,10 +356,28 @@ mod tests {
     use super::{is_umbrella_key, lexical_clean, lexical_dir_key};
     use std::path::{Path, PathBuf};
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn network_and_fuse_filesystems_are_not_watched() {
+        for remote in [0x6969, 0xFF53_4D42, 0x6573_5546, 0x0102_1997] {
+            assert!(super::is_remote_fs_magic(remote), "{remote:#x}");
+        }
+        // ext4, XFS, Btrfs, tmpfs and overlayfs.
+        for local in
+            [0xEF53, 0x5846_5342, 0x9123_683E, 0x0102_1994, 0x794C_7630]
+        {
+            assert!(!super::is_remote_fs_magic(local), "{local:#x}");
+        }
+        assert!(super::hides_remote_changes(-1), "unidentified filesystem");
+    }
+
     #[test]
     fn umbrella_lexical_platform_and_symlink_escape_guards() {
         assert_eq!(lexical_clean(Path::new("../..")), PathBuf::from("../.."));
-        assert_eq!(lexical_clean(Path::new("../../foo/bar/..")), PathBuf::from("../../foo"));
+        assert_eq!(
+            lexical_clean(Path::new("../../foo/bar/..")),
+            PathBuf::from("../../foo")
+        );
         assert_eq!(lexical_clean(Path::new("a/b/../..")), PathBuf::from("."));
         assert_eq!(
             lexical_clean(Path::new("/..")),
@@ -315,15 +399,36 @@ mod tests {
             let _ = std::fs::remove_dir_all(&base);
             std::fs::create_dir_all(&base).unwrap();
             std::os::unix::fs::symlink("/usr", base.join("escape")).unwrap();
-            assert!(super::check_bounded_discovery(&[PathBuf::from("escape/..")], &base, None).is_err());
+            assert!(
+                super::check_bounded_discovery(
+                    &[PathBuf::from("escape/..")],
+                    &base,
+                    None
+                )
+                .is_err()
+            );
 
             std::os::unix::fs::symlink("/", base.join("root_link")).unwrap();
-            assert!(super::check_bounded_discovery(&[PathBuf::from("root_link")], &base, None).is_err());
+            assert!(
+                super::check_bounded_discovery(
+                    &[PathBuf::from("root_link")],
+                    &base,
+                    None
+                )
+                .is_err()
+            );
 
             std::fs::create_dir_all(base.join("sub")).unwrap();
             std::fs::write(base.join("a.rs"), b"fn main() {}\n").unwrap();
             let canon_base = std::fs::canonicalize(&base).unwrap();
-            assert!(super::check_bounded_discovery(&[PathBuf::from("sub"), PathBuf::from("a.rs")], &canon_base, None).is_ok());
+            assert!(
+                super::check_bounded_discovery(
+                    &[PathBuf::from("sub"), PathBuf::from("a.rs")],
+                    &canon_base,
+                    None
+                )
+                .is_ok()
+            );
             let _ = std::fs::remove_dir_all(&base);
         }
     }

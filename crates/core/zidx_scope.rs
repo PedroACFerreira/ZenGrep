@@ -8,29 +8,38 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
 
 use crate::flags::HiArgs;
 
 use super::{
-    DiskDirRec, DiskFileRec, FILE_FLAG_HIDDEN_DEFAULT, FILE_FLAG_IN_HIDDEN_DIR,
-    FILE_FLAG_SYMLINK, HDR_FLAG_FOLLOW_READY, HDR_FLAG_HAD_WALK_ERRORS,
-    HDR_FLAG_HAS_NESTED_GIT, HDR_FLAG_HAS_NON_UTF8, LoadedIndex, OwnedDirFd,
-    build_index_for_root, dir_rel_cptr, index_exec::build_repo_ignore_walk, index_file_path,
-    load_index, openat_indexed_dir, run_scoped_workers, should_retry_walk_error_index,
-    spawn_background_index_build, zidx_codec,
-    zidx_vfs::{DirEntryKind, for_each_dir_entry_fd, fstatat_entry, is_valid_basename, join_rel},
+    DiskDirRec, DiskFileRec, DiskStrSpan, FILE_FLAG_HIDDEN_DEFAULT,
+    FILE_FLAG_IN_HIDDEN_DIR, FILE_FLAG_SYMLINK, HDR_FLAG_FOLLOW_READY,
+    HDR_FLAG_HAD_WALK_ERRORS, HDR_FLAG_HAS_NESTED_GIT, HDR_FLAG_HAS_NON_UTF8,
+    LoadedIndex, OwnedDirFd, build_index_for_root, dir_rel_cptr,
+    index_exec::build_repo_ignore_walk,
+    index_file_path, load_index, openat_indexed_dir, run_scoped_workers,
+    should_retry_walk_error_index, spawn_background_index_build, zidx_codec,
+    zidx_vfs::{
+        DirEntryKind, for_each_dir_entry_fd, fstatat_entry, is_valid_basename,
+        join_rel,
+    },
 };
 
 #[inline]
 pub(super) fn is_rel_or_descendant(rel: &str, prefix: &str) -> bool {
-    rel == prefix || (rel.starts_with(prefix) && rel.as_bytes().get(prefix.len()) == Some(&b'/'))
+    rel == prefix
+        || (rel.starts_with(prefix)
+            && rel.as_bytes().get(prefix.len()) == Some(&b'/'))
 }
 
 #[inline]
-pub(super) fn rel_within_sub<'a>(rel: &'a str, sub_prefix: Option<&str>) -> Option<&'a str> {
+pub(super) fn rel_within_sub<'a>(
+    rel: &'a str,
+    sub_prefix: Option<&str>,
+) -> Option<&'a str> {
     match sub_prefix {
         None => Some(rel),
         Some(sp) if rel == sp => Some(""),
@@ -44,7 +53,11 @@ pub(super) fn rel_has_dot_component(rel: &str) -> bool {
 }
 
 #[inline]
-pub(super) fn format_display_path(user_root: &Path, has_implicit: bool, rel: &str) -> PathBuf {
+pub(super) fn format_display_path(
+    user_root: &Path,
+    has_implicit: bool,
+    rel: &str,
+) -> PathBuf {
     if has_implicit { PathBuf::from(rel) } else { user_root.join(rel) }
 }
 
@@ -59,8 +72,13 @@ pub(super) fn truncate_path(p: &mut PathBuf, len: usize) {
 }
 
 #[inline]
-pub(super) fn matches_any_basename_suffix(name: &str, suffixes: Option<&[Vec<u8>]>) -> bool {
-    suffixes.is_none_or(|list| list.iter().any(|suf| name.as_bytes().ends_with(suf)))
+pub(super) fn matches_any_basename_suffix(
+    name: &str,
+    suffixes: Option<&[Vec<u8>]>,
+) -> bool {
+    suffixes.is_none_or(|list| {
+        list.iter().any(|suf| name.as_bytes().ends_with(suf))
+    })
 }
 
 /// Evaluates ripgrep's file-level precedence: positive `-g` whitelist beats `-t`/`-T`,
@@ -81,11 +99,16 @@ pub(super) fn glob_or_type_allows_file(
             ignore::Match::None => {}
         }
     }
-    !(check_types && !types.is_empty() && types.matched(rel_path, false).is_ignore())
+    !(check_types
+        && !types.is_empty()
+        && types.matched(rel_path, false).is_ignore())
 }
 
-pub(super) const IGNORE_NAMES: [(&CStr, &str); 3] =
-    [(c".gitignore", ".gitignore"), (c".ignore", ".ignore"), (c".rgignore", ".rgignore")];
+pub(super) const IGNORE_NAMES: [(&CStr, &str); 3] = [
+    (c".gitignore", ".gitignore"),
+    (c".ignore", ".ignore"),
+    (c".rgignore", ".rgignore"),
+];
 
 #[inline]
 pub(super) fn is_ignore_name(name: &str) -> bool {
@@ -108,7 +131,8 @@ fn ancestors_pass(
         .map(|(i, _)| &rel[..i])
         .chain(include_self.then_some(rel));
     if has_implicit {
-        return iter.all(|anc| !globs.matched(Path::new(anc), true).is_ignore());
+        return iter
+            .all(|anc| !globs.matched(Path::new(anc), true).is_ignore());
     }
     let mut buf = user_root.to_path_buf();
     let base_len = buf.as_os_str().len();
@@ -129,7 +153,9 @@ pub(super) fn dir_allowed_by_globs(
     has_implicit: bool,
     local_dir_rel: &str,
 ) -> bool {
-    globs.is_empty() || local_dir_rel.is_empty() || ancestors_pass(globs, user_root, has_implicit, local_dir_rel, true)
+    globs.is_empty()
+        || local_dir_rel.is_empty()
+        || ancestors_pass(globs, user_root, has_implicit, local_dir_rel, true)
 }
 
 pub(super) fn passes_globs_and_types(
@@ -140,12 +166,25 @@ pub(super) fn passes_globs_and_types(
 ) -> bool {
     let p_rel = Path::new(rel_path);
     if !args.globs().is_empty() {
-        if !ancestors_pass(args.globs(), user_root, has_implicit, rel_path, false) {
+        if !ancestors_pass(
+            args.globs(),
+            user_root,
+            has_implicit,
+            rel_path,
+            false,
+        ) {
             return false;
         }
         let check_types = !args.types().is_empty();
         if has_implicit {
-            return glob_or_type_allows_file(p_rel, p_rel, true, args.globs(), check_types, args.types());
+            return glob_or_type_allows_file(
+                p_rel,
+                p_rel,
+                true,
+                args.globs(),
+                check_types,
+                args.types(),
+            );
         }
         return glob_or_type_allows_file(
             &user_root.join(rel_path),
@@ -160,17 +199,24 @@ pub(super) fn passes_globs_and_types(
 }
 
 #[inline]
-pub(super) fn local_dir_within_max_depth(local_dir_rel: &str, max_depth: Option<usize>) -> bool {
+pub(super) fn local_dir_within_max_depth(
+    local_dir_rel: &str,
+    max_depth: Option<usize>,
+) -> bool {
     let Some(max_d) = max_depth else { return true };
     if local_dir_rel.is_empty() {
         max_d >= 1
     } else {
-        2 + memchr::memchr_iter(b'/', local_dir_rel.as_bytes()).count() <= max_d
+        2 + memchr::memchr_iter(b'/', local_dir_rel.as_bytes()).count()
+            <= max_d
     }
 }
 
 #[inline]
-pub(super) fn local_file_within_max_depth(local_file_rel: &str, max_depth: Option<usize>) -> bool {
+pub(super) fn local_file_within_max_depth(
+    local_file_rel: &str,
+    max_depth: Option<usize>,
+) -> bool {
     let Some(max_d) = max_depth else { return true };
     memchr::memchr_iter(b'/', local_file_rel.as_bytes()).count() < max_d
 }
@@ -197,7 +243,12 @@ pub(super) fn indexed_dir_in_scope<'a>(
         .map(|local| (dir_rel, local)))
 }
 
-fn changed_dir_walk_root(args: &HiArgs, user_root: &Path, has_implicit: bool, local_dir_rel: &str) -> PathBuf {
+fn changed_dir_walk_root(
+    args: &HiArgs,
+    user_root: &Path,
+    has_implicit: bool,
+    local_dir_rel: &str,
+) -> PathBuf {
     let base: PathBuf = if has_implicit {
         args.cwd().components().collect()
     } else if user_root.is_absolute() {
@@ -218,55 +269,56 @@ pub(super) struct QueryScope<'a> {
     pub sub_prefix: Option<&'a str>,
 }
 
+#[derive(Default)]
 pub(super) struct DirtyDeltaStats {
     pub delta_files: usize,
+    /// A subdirectory the index has never seen exists, whether or not ignore rules hide it.
     pub saw_new_subdir: bool,
 }
 
-#[derive(Default)]
-struct LazyScopeSets<'a> {
-    indexed_dirs: Option<HashSet<&'a str>>,
-    skipped_dirs: Option<HashSet<&'a str>>,
-    skipped_files: Option<HashSet<&'a str>>,
-    shared_known_dirs: Option<Arc<HashSet<String>>>,
+/// Finds an indexed directory by path; `dirs` is written sorted by relative path.
+pub(super) fn find_dir<'a>(
+    idx: &'a LoadedIndex,
+    rel: &str,
+) -> Option<&'a DiskDirRec> {
+    let dirs = idx.dirs();
+    dirs.binary_search_by(|d| {
+        idx.str_at(d.rel_off, d.rel_len()).unwrap_or("").cmp(rel)
+    })
+    .ok()
+    .map(|i| &dirs[i])
 }
 
-impl<'a> LazyScopeSets<'a> {
-    fn indexed_dirs(&mut self, idx: &'a LoadedIndex, follow: bool) -> &HashSet<&'a str> {
-        self.indexed_dirs.get_or_insert_with(|| {
-            idx.dirs()
-                .iter()
-                .filter(|d| (follow || !d.is_follow_only()) && !(d.is_follow_only() && d.is_follow_unsafe()))
-                .filter_map(|d| idx.str_at(d.rel_off, d.rel_len()))
-                .collect()
+/// Membership in `skipped_dirs` / `skipped_files`, which are written sorted and deduplicated.
+fn sorted_spans_contain(
+    idx: &LoadedIndex,
+    spans: &[DiskStrSpan],
+    rel: &str,
+) -> bool {
+    spans
+        .binary_search_by(|sp| {
+            idx.str_at(sp.off, sp.len).unwrap_or("").cmp(rel)
         })
-    }
+        .is_ok()
+}
 
-    fn is_indexed_or_skipped_dir(&mut self, idx: &'a LoadedIndex, follow: bool, rel: &str) -> bool {
-        self.indexed_dirs(idx, follow).contains(rel)
-            || self
-                .skipped_dirs
-                .get_or_insert_with(|| {
-                    idx.skipped_dirs().iter().filter_map(|s| idx.str_at(s.off, s.len)).collect()
-                })
-                .contains(rel)
-    }
+/// `true` when the index was built knowing directory `rel`, either walked or skipped as ignored.
+pub(super) fn is_indexed_or_skipped_dir(
+    idx: &LoadedIndex,
+    follow: bool,
+    rel: &str,
+) -> bool {
+    find_dir(idx, rel).is_some_and(|d| {
+        !d.is_follow_only() || (follow && !d.is_follow_unsafe())
+    }) || sorted_spans_contain(idx, idx.skipped_dirs(), rel)
+}
 
-    fn is_skipped_file(&mut self, idx: &'a LoadedIndex, rel: &str) -> bool {
-        self.skipped_files
-            .get_or_insert_with(|| {
-                idx.skipped_files().iter().filter_map(|s| idx.str_at(s.off, s.len)).collect()
-            })
-            .contains(rel)
-    }
-
-    fn known_dirs_arc(&mut self, idx: &'a LoadedIndex, follow: bool) -> Arc<HashSet<String>> {
-        if let Some(ref arc) = self.shared_known_dirs {
-            return Arc::clone(arc);
-        }
-        let arc = Arc::new(self.indexed_dirs(idx, follow).iter().map(|s| (*s).to_owned()).collect());
-        self.shared_known_dirs = Some(Arc::clone(&arc));
-        arc
+#[inline]
+pub(super) fn child_rel<'b>(dir_rel: &str, name: &'b str) -> Cow<'b, str> {
+    if dir_rel.is_empty() {
+        Cow::Borrowed(name)
+    } else {
+        Cow::Owned(format!("{dir_rel}/{name}"))
     }
 }
 
@@ -279,7 +331,9 @@ impl<'a> QueryScope<'a> {
     #[inline]
     pub fn full_rel<'b>(&self, local_rel: &'b str) -> Cow<'b, str> {
         match self.sub_prefix {
-            Some(sp) if !sp.is_empty() => Cow::Owned(format!("{sp}/{local_rel}")),
+            Some(sp) if !sp.is_empty() => {
+                Cow::Owned(format!("{sp}/{local_rel}"))
+            }
             _ => Cow::Borrowed(local_rel),
         }
     }
@@ -318,7 +372,11 @@ impl<'a> QueryScope<'a> {
             return true;
         }
         if !check_globs {
-            return !self.args.types().matched(Path::new(name_str), false).is_ignore();
+            return !self
+                .args
+                .types()
+                .matched(Path::new(name_str), false)
+                .is_ignore();
         }
         disp_buf.push(name_str);
         let ok = glob_or_type_allows_file(
@@ -335,12 +393,22 @@ impl<'a> QueryScope<'a> {
 
     #[inline]
     pub fn passes_globs_and_types(&self, rel_path: &str) -> bool {
-        passes_globs_and_types(self.args, self.user_root, self.has_implicit, rel_path)
+        passes_globs_and_types(
+            self.args,
+            self.user_root,
+            self.has_implicit,
+            rel_path,
+        )
     }
 
     /// Checks whether any hidden-by-default ancestor of `full_rel` (and `local_rel` itself
     /// when `include_self` is `true`) lacks a positive `-g` whitelist override.
-    pub fn has_unwhitelisted_hidden(&self, full_rel: &str, local_rel: &str, include_self: bool) -> bool {
+    pub fn has_unwhitelisted_hidden(
+        &self,
+        full_rel: &str,
+        local_rel: &str,
+        include_self: bool,
+    ) -> bool {
         if local_rel.is_empty() {
             return false;
         }
@@ -353,11 +421,20 @@ impl<'a> QueryScope<'a> {
                 None => break,
             };
             let anc_local = &local_rel[..local_end];
-            if anc_local.rsplit_once('/').map_or(anc_local, |(_, b)| b).starts_with('.')
-                && self.idx.dir_is_hidden_default(&full_rel[..(prefix_offset + local_end)])
+            if anc_local
+                .rsplit_once('/')
+                .map_or(anc_local, |(_, b)| b)
+                .starts_with('.')
+                && self.idx.dir_is_hidden_default(
+                    &full_rel[..(prefix_offset + local_end)],
+                )
                 && (self.args.globs().is_empty()
                     || self.args.globs().num_whitelists() == 0
-                    || !self.args.globs().matched(&self.display_path(anc_local), true).is_whitelist())
+                    || !self
+                        .args
+                        .globs()
+                        .matched(&self.display_path(anc_local), true)
+                        .is_whitelist())
             {
                 return true;
             }
@@ -387,36 +464,51 @@ impl<'a> QueryScope<'a> {
         if (frec.flags & FILE_FLAG_IN_HIDDEN_DIR) != 0 && !has_glob_wl {
             return false;
         }
-        let Some(full_rel) = self.idx.reconstruct_file_rel(fid) else { return false };
-        let Some(local_rel) = rel_within_sub(&full_rel, self.sub_prefix) else { return false };
+        let Some(full_rel) = self.idx.reconstruct_file_rel(fid) else {
+            return false;
+        };
+        let Some(local_rel) = rel_within_sub(&full_rel, self.sub_prefix)
+        else {
+            return false;
+        };
         if self.has_unwhitelisted_hidden(&full_rel, local_rel, false) {
             return false;
         }
-        let Some(name_str) = self.idx.str_at(frec.name_off, frec.name_len) else { return false };
+        let Some(name_str) = self.idx.str_at(frec.name_off, frec.name_len)
+        else {
+            return false;
+        };
         if !name_str.starts_with('.') {
             return true;
         }
-        (has_glob_wl && self.args.globs().matched(&self.display_path(local_rel), false).is_whitelist())
-            || (has_types && self.args.types().matched(Path::new(local_rel), false).is_whitelist())
+        (has_glob_wl
+            && self
+                .args
+                .globs()
+                .matched(&self.display_path(local_rel), false)
+                .is_whitelist())
+            || (has_types
+                && self
+                    .args
+                    .types()
+                    .matched(Path::new(local_rel), false)
+                    .is_whitelist())
     }
 
     #[inline]
-    pub fn rec_visible_name<'b>(
+    pub fn rec_visible_name(
         &self,
         fid: usize,
         frec: &DiskFileRec,
-        win_base: Option<u32>,
-        pool_win: &'b [u8],
         req_suffixes: Option<&[Vec<u8>]>,
-    ) -> Option<&'b str>
-    where
-        'a: 'b,
-    {
+    ) -> Option<&'a str> {
         if !self.args.follow() && (frec.flags & FILE_FLAG_SYMLINK) != 0 {
             return None;
         }
-        let name = self.idx.rec_name_str(frec, win_base, pool_win)?;
-        if !is_valid_basename(name) || !matches_any_basename_suffix(name, req_suffixes) {
+        let name = self.idx.rec_name(frec)?;
+        if !is_valid_basename(name)
+            || !matches_any_basename_suffix(name, req_suffixes)
+        {
             return None;
         }
         if !self.args.hidden()
@@ -437,11 +529,20 @@ impl<'a> QueryScope<'a> {
             if !drec.is_follow_unsafe() {
                 continue;
             }
-            let Some(d_rel) = self.idx.str_at(drec.rel_off, drec.rel_len()) else { return false };
-            let Some(local_d) = rel_within_sub(d_rel, self.sub_prefix) else { continue };
+            let Some(d_rel) = self.idx.str_at(drec.rel_off, drec.rel_len())
+            else {
+                return false;
+            };
+            let Some(local_d) = rel_within_sub(d_rel, self.sub_prefix) else {
+                continue;
+            };
             if has_globs
                 && !local_d.is_empty()
-                && self.args.globs().matched(&self.display_path(local_d), true).is_ignore()
+                && self
+                    .args
+                    .globs()
+                    .matched(&self.display_path(local_d), true)
+                    .is_ignore()
             {
                 continue;
             }
@@ -450,25 +551,29 @@ impl<'a> QueryScope<'a> {
         true
     }
 
-    pub fn followed_file_symlinks_intact(&self, skip_hidden_dirs: bool) -> bool {
+    pub fn followed_file_symlinks_intact(
+        &self,
+        skip_hidden_dirs: bool,
+    ) -> bool {
         if !self.args.follow() {
             return true;
         }
-        let (mut dir_recs, mut pool_win) = (Vec::new(), Vec::new());
         for drec in self.idx.dirs() {
             if (skip_hidden_dirs && drec.is_hidden_default())
                 || (drec.is_follow_only() && drec.is_follow_unsafe())
             {
                 continue;
             }
-            let Some(dr) = self.idx.str_at(drec.rel_off, drec.rel_len()) else { return false };
+            let Some(dr) = self.idx.str_at(drec.rel_off, drec.rel_len())
+            else {
+                return false;
+            };
             if rel_within_sub(dr, self.sub_prefix).is_none() {
                 continue;
             }
-            if !self.idx.read_dir_files(drec, &mut dir_recs) {
+            let Some(dir_recs) = self.idx.dir_files(drec) else {
                 return false;
-            }
-            let win_base = self.idx.load_recs_pool_window(&dir_recs, &mut pool_win);
+            };
             let start = drec.first_file as usize;
             for (off_i, frec) in dir_recs.iter().enumerate() {
                 if (frec.flags & FILE_FLAG_SYMLINK) == 0 {
@@ -480,14 +585,16 @@ impl<'a> QueryScope<'a> {
                 {
                     continue;
                 }
-                let Some(nm) = self.idx.rec_name_str(frec, win_base, &pool_win) else { return false };
+                let Some(nm) = self.idx.rec_name(frec) else { return false };
                 if !is_valid_basename(nm) {
                     return false;
                 }
                 let full = join_rel(self.idx_root, dr).join(nm);
                 match fs::metadata(&full) {
                     Ok(tm) if !tm.is_file() => return false,
-                    Err(_) if fs::symlink_metadata(&full).is_ok() => return false,
+                    Err(_) if fs::symlink_metadata(&full).is_ok() => {
+                        return false;
+                    }
                     _ => {}
                 }
             }
@@ -506,14 +613,28 @@ impl<'a> QueryScope<'a> {
         let globs = self.args.globs();
         let git_dir_ignored = |rel_git: &str| -> bool {
             globs.matched(&self.display_path(rel_git), true).is_ignore()
-                || (globs.matched(&self.display_path(&format!("{rel_git}/HEAD")), false).is_ignore()
-                    && globs.matched(&self.display_path(&format!("{rel_git}/objects")), true).is_ignore())
+                || (globs
+                    .matched(
+                        &self.display_path(&format!("{rel_git}/HEAD")),
+                        false,
+                    )
+                    .is_ignore()
+                    && globs
+                        .matched(
+                            &self.display_path(&format!("{rel_git}/objects")),
+                            true,
+                        )
+                        .is_ignore())
         };
         if self.sub_prefix.is_none() {
             if globs.is_empty() {
                 return false;
             }
-            let is_file = self.idx_root.join(".git").symlink_metadata().is_ok_and(|m| m.is_file());
+            let is_file = self
+                .idx_root
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|m| m.is_file());
             let ok = if is_file {
                 globs.matched(&self.display_path(".git"), false).is_ignore()
             } else {
@@ -528,7 +649,9 @@ impl<'a> QueryScope<'a> {
                 return false;
             }
             let base = self.nested_git_probe_path();
-            if !git_dir_ignored(&base) || !globs.matched(&self.display_path(&base), false).is_ignore() {
+            if !git_dir_ignored(&base)
+                || !globs.matched(&self.display_path(&base), false).is_ignore()
+            {
                 return false;
             }
         }
@@ -548,7 +671,13 @@ impl<'a> QueryScope<'a> {
             return false;
         }
         if (self.idx.hdr.flags & HDR_FLAG_HAS_NESTED_GIT) != 0 {
-            if globs.matched(&self.display_path(&self.nested_git_probe_path()), true).is_whitelist() {
+            if globs
+                .matched(
+                    &self.display_path(&self.nested_git_probe_path()),
+                    true,
+                )
+                .is_whitelist()
+            {
                 return false;
             }
             let nested_git_recorded = self
@@ -556,19 +685,24 @@ impl<'a> QueryScope<'a> {
                 .skipped_dirs()
                 .iter()
                 .chain(self.idx.skipped_files().iter())
-                .any(|sp| self.idx.str_at(sp.off, sp.len).is_some_and(|s| s.ends_with("/.git")));
+                .any(|sp| {
+                    self.idx
+                        .str_at(sp.off, sp.len)
+                        .is_some_and(|s| s.ends_with("/.git"))
+                });
             if !nested_git_recorded
-                && self
-                    .args
-                    .required_basename_suffixes()
-                    .is_none_or(|sufs| sufs.iter().any(|s| b".git".ends_with(s.as_slice())))
+                && self.args.required_basename_suffixes().is_none_or(|sufs| {
+                    sufs.iter().any(|s| b".git".ends_with(s.as_slice()))
+                })
             {
                 return false;
             }
         }
         let mut has_whitelisted_sd = false;
         for sd_sp in self.idx.skipped_dirs() {
-            let Some(sd_full) = self.idx.str_at(sd_sp.off, sd_sp.len) else { return false };
+            let Some(sd_full) = self.idx.str_at(sd_sp.off, sd_sp.len) else {
+                return false;
+            };
             if let Some(sd) = rel_within_sub(sd_full, self.sub_prefix)
                 && globs.matched(&self.display_path(sd), true).is_whitelist()
             {
@@ -576,7 +710,9 @@ impl<'a> QueryScope<'a> {
                 break;
             }
         }
-        if has_whitelisted_sd && self.try_whitelisted_skipped_dir_entries().is_none() {
+        if has_whitelisted_sd
+            && self.try_whitelisted_skipped_dir_entries().is_none()
+        {
             return false;
         }
         for g in self.args.raw_positive_globs() {
@@ -607,20 +743,35 @@ impl<'a> QueryScope<'a> {
                     .map_or(trimmed, |p| &trimmed[..p])
                     .trim_end_matches('/');
                 let has_clean_dirs =
-                    crate::flags::expand_clean_rel_dir_prefixes(lead, 2048, &mut expanded_dirs);
+                    crate::flags::expand_clean_rel_dir_prefixes(
+                        lead,
+                        2048,
+                        &mut expanded_dirs,
+                    );
                 for sd_sp in self.idx.skipped_dirs() {
-                    let Some(sd_full) = self.idx.str_at(sd_sp.off, sd_sp.len) else { return false };
-                    if let Some(sd) = rel_within_sub(sd_full, self.sub_prefix).filter(|s| !s.is_empty()) {
+                    let Some(sd_full) = self.idx.str_at(sd_sp.off, sd_sp.len)
+                    else {
+                        return false;
+                    };
+                    if let Some(sd) = rel_within_sub(sd_full, self.sub_prefix)
+                        .filter(|s| !s.is_empty())
+                    {
                         let overlaps = if has_clean_dirs {
                             expanded_dirs.iter().any(|p| {
                                 std::str::from_utf8(p).is_ok_and(|ps| {
-                                    ps == sd || ps.strip_prefix(sd).is_some_and(|r| r.starts_with('/'))
+                                    ps == sd
+                                        || ps.strip_prefix(sd).is_some_and(
+                                            |r| r.starts_with('/'),
+                                        )
                                 })
                             })
                         } else {
                             trimmed.starts_with(sd)
                                 || trimmed.contains('{')
-                                || matches!(trimmed.as_bytes().first(), Some(b'*' | b'?' | b'['))
+                                || matches!(
+                                    trimmed.as_bytes().first(),
+                                    Some(b'*' | b'?' | b'[')
+                                )
                         };
                         if overlaps {
                             return false;
@@ -632,11 +783,21 @@ impl<'a> QueryScope<'a> {
         true
     }
 
-    pub fn verify_ancestors_and_symlinks(&self, known_ig_rels: &HashSet<String>, skip_hidden_dirs: bool) -> bool {
-        if ancestor_scope_has_stale_ignore_or_nested_git(self.idx, self.idx_root, self.sub_prefix, known_ig_rels)
-            || !self.followed_file_symlinks_intact(skip_hidden_dirs)
+    pub fn verify_ancestors_and_symlinks(
+        &self,
+        known_ig_rels: &HashSet<String>,
+        skip_hidden_dirs: bool,
+    ) -> bool {
+        if ancestor_scope_has_stale_ignore_or_nested_git(
+            self.idx,
+            self.idx_root,
+            self.sub_prefix,
+            known_ig_rels,
+        ) || !self.followed_file_symlinks_intact(skip_hidden_dirs)
         {
-            crate::telemetry::record_index_miss(crate::telemetry::MISS_STALE_ZIDX);
+            crate::telemetry::record_index_miss(
+                crate::telemetry::MISS_STALE_ZIDX,
+            );
             spawn_background_index_build(self.idx_root);
             return false;
         }
@@ -655,9 +816,11 @@ impl<'a> QueryScope<'a> {
         use std::os::unix::ffi::OsStrExt;
         const SLICE_FILES: u32 = 1_024;
         let dirs = self.idx.dirs();
-        let exact_suffix = check_visibility && self.args.exact_watcher_wildcard_suffixes().is_some();
+        let exact_suffix = check_visibility
+            && self.args.exact_watcher_wildcard_suffixes().is_some();
         let max_w = if exact_suffix { 4 } else { 16 };
-        let n_workers = max_w.min(self.args.intra_file_threads().max(1)).max(1);
+        let n_workers =
+            max_w.min(self.args.intra_file_threads().max(1)).max(1);
         let check_globs = !self.args.effective_globs_empty() && !exact_suffix;
         let check_types = !self.args.types().is_empty() && !exact_suffix;
         let need_disp = check_globs || want_disp_base || want_full_disp;
@@ -670,7 +833,8 @@ impl<'a> QueryScope<'a> {
                 continue;
             }
             scoped_files += drec.num_files as usize;
-            let (mut cur, end_all) = (drec.first_file, drec.first_file + drec.num_files);
+            let (mut cur, end_all) =
+                (drec.first_file, drec.first_file + drec.num_files);
             while cur < end_all {
                 let step_end = (cur + SLICE_FILES).min(end_all);
                 slices.push((di as u32, cur, step_end));
@@ -685,8 +849,6 @@ impl<'a> QueryScope<'a> {
                           globs: &ignore::overrides::Override,
                           types: &ignore::types::Types,
                           cached_dir: &mut (u32, bool),
-                          frec_buf: &mut Vec<DiskFileRec>,
-                          pool_win: &mut Vec<u8>,
                           disp_buf: &mut PathBuf,
                           out: &mut Vec<T>| {
             let (di, f_start, f_end) = sl;
@@ -699,7 +861,13 @@ impl<'a> QueryScope<'a> {
                 return;
             };
             if cached_dir.0 != di {
-                let ok = !check_globs || dir_allowed_by_globs(globs, self.user_root, self.has_implicit, ldr);
+                let ok = !check_globs
+                    || dir_allowed_by_globs(
+                        globs,
+                        self.user_root,
+                        self.has_implicit,
+                        ldr,
+                    );
                 if ok && need_disp {
                     self.push_dir_base(ldr, disp_buf);
                 }
@@ -708,72 +876,89 @@ impl<'a> QueryScope<'a> {
             if !cached_dir.1 {
                 return;
             }
-            let recs: &[DiskFileRec] = if let Some(s) = self.idx.cached_slice_files(f_start, f_end) {
-                s
-            } else if self.idx.read_slice_files(f_start, f_end, frec_buf) {
-                frec_buf.as_slice()
-            } else {
+            let Some(recs) = self.idx.files_range(f_start, f_end) else {
                 return;
             };
-            let win_base = self.idx.load_recs_pool_window(recs, pool_win);
             let sl_base = f_start as usize;
             for (off_i, frec) in recs.iter().enumerate() {
                 let fid = sl_base + off_i;
                 let Some(name_str) = (if check_visibility {
-                    self.rec_visible_name(fid, frec, win_base, pool_win, req_suffixes)
+                    self.rec_visible_name(fid, frec, req_suffixes)
                 } else {
-                    self.idx
-                        .rec_name_str(frec, win_base, pool_win)
-                        .filter(|s| matches_any_basename_suffix(s, req_suffixes))
+                    self.idx.rec_name(frec).filter(|s| {
+                        matches_any_basename_suffix(s, req_suffixes)
+                    })
                 }) else {
                     continue;
                 };
                 if check_globs {
                     let base_len = disp_buf.as_os_str().len();
                     disp_buf.push(name_str);
-                    if glob_or_type_allows_file(disp_buf, Path::new(name_str), true, globs, check_types, types) {
+                    if glob_or_type_allows_file(
+                        disp_buf,
+                        Path::new(name_str),
+                        true,
+                        globs,
+                        check_types,
+                        types,
+                    ) {
                         emit_hit(fid, &[], name_str, disp_buf, out);
                     }
                     truncate_path(disp_buf, base_len);
-                } else if !check_types || !types.matched(Path::new(name_str), false).is_ignore() {
+                } else if !check_types
+                    || !types.matched(Path::new(name_str), false).is_ignore()
+                {
                     if want_full_disp {
                         let base_len = disp_buf.as_os_str().len();
                         disp_buf.push(name_str);
                         emit_hit(fid, &[], name_str, disp_buf, out);
                         truncate_path(disp_buf, base_len);
                     } else {
-                        emit_hit(fid, disp_buf.as_os_str().as_bytes(), name_str, Path::new(""), out);
+                        emit_hit(
+                            fid,
+                            disp_buf.as_os_str().as_bytes(),
+                            name_str,
+                            Path::new(""),
+                            out,
+                        );
                     }
                 }
             }
         };
 
         let (globs, types) = (self.args.globs(), self.args.types());
-        let n_workers = if scoped_files < min_parallel_files || slices.len() <= 2 { 1 } else { n_workers.min(slices.len()) };
+        let n_workers =
+            if scoped_files < min_parallel_files || slices.len() <= 2 {
+                1
+            } else {
+                n_workers.min(slices.len())
+            };
         if n_workers == 1 {
-            let (mut cached_dir, mut frec_buf, mut pool_win) = (
-                (u32::MAX, false),
-                Vec::new(),
-                Vec::new(),
-            );
-            let mut disp_buf = PathBuf::with_capacity(if need_disp { 192 } else { 0 });
+            let mut cached_dir = (u32::MAX, false);
+            let mut disp_buf =
+                PathBuf::with_capacity(if need_disp { 192 } else { 0 });
             let mut out = Vec::new();
             for &sl in &slices {
-                eval_slice(sl, globs, types, &mut cached_dir, &mut frec_buf, &mut pool_win, &mut disp_buf, &mut out);
+                eval_slice(
+                    sl,
+                    globs,
+                    types,
+                    &mut cached_dir,
+                    &mut disp_buf,
+                    &mut out,
+                );
             }
             return if out.is_empty() { Vec::new() } else { vec![out] };
         }
         let batch_sz = slices.len().div_ceil(n_workers * 4).max(1);
         let num_batches = slices.len().div_ceil(batch_sz);
-        let slots: Vec<Mutex<Vec<T>>> = (0..num_batches).map(|_| Mutex::new(Vec::new())).collect();
+        let slots: Vec<Mutex<Vec<T>>> =
+            (0..num_batches).map(|_| Mutex::new(Vec::new())).collect();
         let next_b = AtomicUsize::new(0);
         run_scoped_workers(n_workers, 256 * 1024, || {
-            let (mut cached_dir, mut frec_buf, mut pool_win) = (
-                (u32::MAX, false),
-                Vec::new(),
-                Vec::new(),
-            );
-            let mut disp_buf = PathBuf::with_capacity(if need_disp { 192 } else { 0 });
+            let mut cached_dir = (u32::MAX, false);
+            let mut disp_buf =
+                PathBuf::with_capacity(if need_disp { 192 } else { 0 });
             loop {
                 let bi = next_b.fetch_add(1, Ordering::Relaxed);
                 let b_start = bi * batch_sz;
@@ -783,7 +968,14 @@ impl<'a> QueryScope<'a> {
                 let b_end = (b_start + batch_sz).min(slices.len());
                 let mut local_out = Vec::new();
                 for &sl in &slices[b_start..b_end] {
-                    eval_slice(sl, globs, types, &mut cached_dir, &mut frec_buf, &mut pool_win, &mut disp_buf, &mut local_out);
+                    eval_slice(
+                        sl,
+                        globs,
+                        types,
+                        &mut cached_dir,
+                        &mut disp_buf,
+                        &mut local_out,
+                    );
                 }
                 if !local_out.is_empty() {
                     *slots[bi].lock().unwrap() = local_out;
@@ -794,7 +986,11 @@ impl<'a> QueryScope<'a> {
     }
 
     #[inline]
-    pub fn scoped_dir_rels(&self, drec: &DiskDirRec, skip_hidden_dirs: bool) -> Result<Option<(&'a str, &'a str)>, ()> {
+    pub fn scoped_dir_rels(
+        &self,
+        drec: &DiskDirRec,
+        skip_hidden_dirs: bool,
+    ) -> Result<Option<(&'a str, &'a str)>, ()> {
         indexed_dir_in_scope(
             self.idx,
             drec,
@@ -807,13 +1003,23 @@ impl<'a> QueryScope<'a> {
 
     /// [`Self::scoped_dir_rels`] plus the `-g`-whitelist check on hidden directories.
     #[inline]
-    pub fn scoped_dir_local_rel(&self, drec: &DiskDirRec, skip_hidden_dirs: bool) -> Result<Option<&'a str>, ()> {
-        Ok(self.scoped_dir_rels(drec, skip_hidden_dirs)?.and_then(|(dir_rel, local_dir_rel)| {
-            (self.args.hidden()
-                || !drec.is_hidden_default()
-                || !self.has_unwhitelisted_hidden(dir_rel, local_dir_rel, true))
-            .then_some(local_dir_rel)
-        }))
+    pub fn scoped_dir_local_rel(
+        &self,
+        drec: &DiskDirRec,
+        skip_hidden_dirs: bool,
+    ) -> Result<Option<&'a str>, ()> {
+        Ok(self.scoped_dir_rels(drec, skip_hidden_dirs)?.and_then(
+            |(dir_rel, local_dir_rel)| {
+                (self.args.hidden()
+                    || !drec.is_hidden_default()
+                    || !self.has_unwhitelisted_hidden(
+                        dir_rel,
+                        local_dir_rel,
+                        true,
+                    ))
+                .then_some(local_dir_rel)
+            },
+        ))
     }
 
     /// Shared live dirty-directory resolver (`getdents64` fast-skip + scoped `WalkBuilder` delta).
@@ -825,24 +1031,37 @@ impl<'a> QueryScope<'a> {
         mut on_local_rel: impl FnMut(&str, bool) -> bool,
     ) -> Option<DirtyDeltaStats> {
         let dirs = self.idx.dirs();
-        let mut lazy = LazyScopeSets::default();
-        let (mut ch_recs, mut ch_pool_win) = (Vec::new(), Vec::new());
-        let (mut delta_files, mut saw_new_subdir) = (0usize, false);
+        let mut stats = DirtyDeltaStats::default();
 
         for &di in sorted_changed_dirs {
             let drec = &dirs[di as usize];
-            let Some(ch_dir) = self.idx.str_at(drec.rel_off, drec.rel_len()) else { continue };
-            let Some(local_dir_rel) = rel_within_sub(ch_dir, self.sub_prefix) else { continue };
-            if !self.args.hidden() && self.has_unwhitelisted_hidden(ch_dir, local_dir_rel, true) {
+            let Some(ch_dir) = self.idx.str_at(drec.rel_off, drec.rel_len())
+            else {
+                continue;
+            };
+            let Some(local_dir_rel) = rel_within_sub(ch_dir, self.sub_prefix)
+            else {
+                continue;
+            };
+            if !self.args.hidden()
+                && self.has_unwhitelisted_hidden(ch_dir, local_dir_rel, true)
+            {
                 continue;
             }
             let Some(dir_cptr) = dir_rel_cptr(self.idx, drec) else {
                 spawn_background_index_build(self.idx_root);
                 return None;
             };
-            let raw_dfd = openat_indexed_dir(root_fd, dir_cptr, ch_dir, self.args.follow());
+            let raw_dfd = openat_indexed_dir(
+                root_fd,
+                dir_cptr,
+                ch_dir,
+                self.args.follow(),
+            );
             if raw_dfd < 0 {
-                if io::Error::last_os_error().raw_os_error() == Some(libc::ENOENT) {
+                if io::Error::last_os_error().raw_os_error()
+                    == Some(libc::ENOENT)
+                {
                     continue;
                 }
                 spawn_background_index_build(self.idx_root);
@@ -851,31 +1070,47 @@ impl<'a> QueryScope<'a> {
             let dfd = OwnedDirFd::from_raw(raw_dfd);
 
             let ch_start = drec.first_file as usize;
-            if !self.idx.read_dir_files(drec, &mut ch_recs) {
+            let Some(ch_recs) = self.idx.dir_files(drec) else {
                 spawn_background_index_build(self.idx_root);
                 return None;
-            }
-            let ch_win_base = self.idx.load_recs_pool_window(&ch_recs, &mut ch_pool_win);
+            };
             let known_map: HashMap<&str, (usize, bool)> = ch_recs
                 .iter()
                 .enumerate()
                 .filter_map(|(off_i, frec)| {
-                    self.idx.rec_name_str(frec, ch_win_base, &ch_pool_win).map(|s| {
-                        (s, (ch_start + off_i, (frec.flags & FILE_FLAG_SYMLINK) != 0))
+                    self.idx.rec_name(frec).map(|s| {
+                        (
+                            s,
+                            (
+                                ch_start + off_i,
+                                (frec.flags & FILE_FLAG_SYMLINK) != 0,
+                            ),
+                        )
                     })
                 })
                 .collect();
 
             let mut live_known_fids = Vec::new();
-            let Some(need_walk) = self.scan_dirty_dir_entries(
-                dfd.raw(),
-                ch_dir,
-                &known_map,
-                &mut lazy,
-                include_surviving_indexed,
-                &mut live_known_fids,
-                &mut delta_files,
-            ) else {
+            let Some(need_walk) = self
+                .scan_dirty_dir_entries(
+                    dfd.raw(),
+                    ch_dir,
+                    &known_map,
+                    include_surviving_indexed,
+                    &mut live_known_fids,
+                    &mut stats,
+                )
+                // Inside nested repositories only a full walk decides what a new entry's ignore rules are.
+                .filter(|&walk| {
+                    !walk
+                        || !changed_nonroot_dir_has_nested_git_mutation(
+                            self.idx,
+                            self.idx_root,
+                            ch_dir,
+                            Some(dfd.raw()),
+                        )
+                })
+            else {
                 spawn_background_index_build(self.idx_root);
                 return None;
             };
@@ -884,27 +1119,48 @@ impl<'a> QueryScope<'a> {
                 if include_surviving_indexed && !live_known_fids.is_empty() {
                     let check_globs = !self.args.effective_globs_empty();
                     if check_globs
-                        && !dir_allowed_by_globs(self.args.globs(), self.user_root, self.has_implicit, local_dir_rel)
+                        && !dir_allowed_by_globs(
+                            self.args.globs(),
+                            self.user_root,
+                            self.has_implicit,
+                            local_dir_rel,
+                        )
                     {
                         continue;
                     }
                     let check_types = !self.args.types().is_empty();
                     let req_suf = self.args.required_basename_suffixes();
-                    let mut disp_buf = PathBuf::with_capacity(if check_globs { 192 } else { 0 });
+                    let mut disp_buf =
+                        PathBuf::with_capacity(if check_globs {
+                            192
+                        } else {
+                            0
+                        });
                     if check_globs {
                         self.push_dir_base(local_dir_rel, &mut disp_buf);
                     }
                     let base_len = disp_buf.as_os_str().len();
-                    let mut rel_buf = String::with_capacity(if local_dir_rel.is_empty() { 0 } else { 128 });
+                    let mut rel_buf =
+                        String::with_capacity(if local_dir_rel.is_empty() {
+                            0
+                        } else {
+                            128
+                        });
                     live_known_fids.sort_unstable();
                     for fid in live_known_fids {
                         let frec = &ch_recs[fid - ch_start];
                         let Some(name_str) =
-                            self.rec_visible_name(fid, frec, ch_win_base, &ch_pool_win, req_suf)
+                            self.rec_visible_name(fid, frec, req_suf)
                         else {
                             continue;
                         };
-                        if self.file_passes_prechecked_dir(name_str, check_globs, check_types, base_len, &mut disp_buf) {
+                        if self.file_passes_prechecked_dir(
+                            name_str,
+                            check_globs,
+                            check_types,
+                            base_len,
+                            &mut disp_buf,
+                        ) {
                             if local_dir_rel.is_empty() {
                                 let _ = on_local_rel(name_str, false);
                             } else {
@@ -926,10 +1182,8 @@ impl<'a> QueryScope<'a> {
                 ch_dir,
                 local_dir_rel,
                 &known_map,
-                &mut lazy,
                 include_surviving_indexed,
-                &mut saw_new_subdir,
-                &mut delta_files,
+                &mut stats,
                 &mut on_local_rel,
             ) {
                 spawn_background_index_build(self.idx_root);
@@ -937,7 +1191,7 @@ impl<'a> QueryScope<'a> {
             }
         }
 
-        Some(DirtyDeltaStats { delta_files, saw_new_subdir })
+        Some(stats)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -946,102 +1200,129 @@ impl<'a> QueryScope<'a> {
         dir_fd: libc::c_int,
         ch_dir: &str,
         known_map: &HashMap<&str, (usize, bool)>,
-        lazy: &mut LazyScopeSets<'a>,
         include_surviving: bool,
         live_known_fids: &mut Vec<usize>,
-        delta_files: &mut usize,
+        stats: &mut DirtyDeltaStats,
     ) -> Option<bool> {
         use std::ops::ControlFlow::{Break, Continue};
         let max_fs = self.args.max_filesize();
         let check_globs = !self.args.effective_globs_empty();
         let check_types = !self.args.types().is_empty();
         let follow = self.args.follow();
-        let outcome = for_each_dir_entry_fd(dir_fd, |cname, kind| -> std::ops::ControlFlow<Option<bool>> {
-            let Ok(name_str) = cname.to_str() else { return Break(None) };
-            if name_str == ".git" {
-                return Continue(());
-            }
-            let full_child = || -> Cow<'_, str> {
-                if ch_dir.is_empty() { Cow::Borrowed(name_str) } else { Cow::Owned(format!("{ch_dir}/{name_str}")) }
-            };
-            match kind {
-                DirEntryKind::Regular => {
-                    if let Some(&(fid, was_sym)) = known_map.get(name_str) {
-                        if !was_sym {
-                            if include_surviving
-                                && max_fs.is_none_or(|lim| {
-                                    fstatat_entry(dir_fd, cname, false).is_some_and(|st| {
-                                        (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                                            && (st.st_size.max(0) as u64) <= lim
+        let outcome = for_each_dir_entry_fd(
+            dir_fd,
+            |cname, kind| -> std::ops::ControlFlow<Option<bool>> {
+                let Ok(name_str) = cname.to_str() else { return Break(None) };
+                if name_str == ".git" {
+                    return Continue(());
+                }
+                let full_child = || child_rel(ch_dir, name_str);
+                match kind {
+                    DirEntryKind::Regular => {
+                        if let Some(&(fid, was_sym)) = known_map.get(name_str)
+                        {
+                            if !was_sym {
+                                if include_surviving
+                                    && max_fs.is_none_or(|lim| {
+                                        fstatat_entry(dir_fd, cname, false)
+                                            .is_some_and(|st| {
+                                                (st.st_mode & libc::S_IFMT)
+                                                    == libc::S_IFREG
+                                                    && (st.st_size.max(0)
+                                                        as u64)
+                                                        <= lim
+                                            })
                                     })
-                                })
-                            {
-                                live_known_fids.push(fid);
-                            }
-                            return Continue(());
-                        }
-                        if include_surviving {
-                            return Break(Some(true));
-                        }
-                    }
-                    let fc = full_child();
-                    if lazy.is_skipped_file(self.idx, fc.as_ref()) {
-                        return Continue(());
-                    }
-                    let Some(lc) = rel_within_sub(fc.as_ref(), self.sub_prefix) else {
-                        return Continue(());
-                    };
-                    if (check_globs || check_types)
-                        && !glob_or_type_allows_file(
-                            &self.display_path(lc),
-                            Path::new(lc),
-                            check_globs,
-                            self.args.globs(),
-                            check_types,
-                            self.args.types(),
-                        )
-                    {
-                        *delta_files += 1;
-                        return Continue(());
-                    }
-                    Break(Some(true))
-                }
-                DirEntryKind::Dir => {
-                    if !lazy.is_indexed_or_skipped_dir(self.idx, follow, full_child().as_ref()) {
-                        Break(Some(true))
-                    } else {
-                        Continue(())
-                    }
-                }
-                DirEntryKind::Symlink if follow => {
-                    if let Some(&(fid, was_sym)) = known_map.get(name_str) {
-                        if was_sym {
-                            if !include_surviving {
-                                return Continue(());
-                            }
-                            if let Some(st) = fstatat_entry(dir_fd, cname, true)
-                                && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                            {
-                                if max_fs.is_none_or(|l| (st.st_size.max(0) as u64) <= l) {
+                                {
                                     live_known_fids.push(fid);
                                 }
                                 return Continue(());
                             }
+                            if include_surviving {
+                                return Break(Some(true));
+                            }
                         }
-                        return Break(Some(true));
-                    }
-                    let fc = full_child();
-                    if !lazy.is_indexed_or_skipped_dir(self.idx, follow, fc.as_ref())
-                        && !lazy.is_skipped_file(self.idx, fc.as_ref())
-                    {
+                        let fc = full_child();
+                        if sorted_spans_contain(
+                            self.idx,
+                            self.idx.skipped_files(),
+                            fc.as_ref(),
+                        ) {
+                            return Continue(());
+                        }
+                        let Some(lc) =
+                            rel_within_sub(fc.as_ref(), self.sub_prefix)
+                        else {
+                            return Continue(());
+                        };
+                        if (check_globs || check_types)
+                            && !glob_or_type_allows_file(
+                                &self.display_path(lc),
+                                Path::new(lc),
+                                check_globs,
+                                self.args.globs(),
+                                check_types,
+                                self.args.types(),
+                            )
+                        {
+                            stats.delta_files += 1;
+                            return Continue(());
+                        }
                         Break(Some(true))
-                    } else {
-                        Continue(())
                     }
+                    DirEntryKind::Dir => {
+                        if !is_indexed_or_skipped_dir(
+                            self.idx,
+                            follow,
+                            full_child().as_ref(),
+                        ) {
+                            stats.saw_new_subdir = true;
+                            Break(Some(true))
+                        } else {
+                            Continue(())
+                        }
+                    }
+                    DirEntryKind::Symlink if follow => {
+                        if let Some(&(fid, was_sym)) = known_map.get(name_str)
+                        {
+                            if was_sym {
+                                if !include_surviving {
+                                    return Continue(());
+                                }
+                                if let Some(st) =
+                                    fstatat_entry(dir_fd, cname, true)
+                                    && (st.st_mode & libc::S_IFMT)
+                                        == libc::S_IFREG
+                                {
+                                    if max_fs.is_none_or(|l| {
+                                        (st.st_size.max(0) as u64) <= l
+                                    }) {
+                                        live_known_fids.push(fid);
+                                    }
+                                    return Continue(());
+                                }
+                            }
+                            return Break(Some(true));
+                        }
+                        let fc = full_child();
+                        if !is_indexed_or_skipped_dir(
+                            self.idx,
+                            follow,
+                            fc.as_ref(),
+                        ) && !sorted_spans_contain(
+                            self.idx,
+                            self.idx.skipped_files(),
+                            fc.as_ref(),
+                        ) {
+                            Break(Some(true))
+                        } else {
+                            Continue(())
+                        }
+                    }
+                    _ => Continue(()),
                 }
-                _ => Continue(()),
-            }
-        });
+            },
+        );
         match outcome {
             Ok(Some(res)) => res,
             Ok(None) => Some(false),
@@ -1056,22 +1337,56 @@ impl<'a> QueryScope<'a> {
         ch_dir: &str,
         local_dir_rel: &str,
         known_map: &HashMap<&str, (usize, bool)>,
-        lazy: &mut LazyScopeSets<'a>,
         include_surviving: bool,
-        saw_new_subdir: &mut bool,
-        delta_files: &mut usize,
+        stats: &mut DirtyDeltaStats,
         on_local_rel: &mut impl FnMut(&str, bool) -> bool,
     ) -> bool {
         let follow = self.args.follow();
-        let known_dirs = lazy.known_dirs_arc(self.idx, follow);
-        let known_basenames: Option<Arc<HashMap<String, bool>>> = (!include_surviving)
-            .then(|| Arc::new(known_map.iter().map(|(&s, &(_, sym))| (s.to_owned(), sym)).collect()));
+        // Indexed subfolders are other folders' business; only `ch_dir`'s own children can be indexed,
+        // because everything below a new folder is new too.
+        let prefix = if ch_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{ch_dir}/")
+        };
+        let rel_of = |d: &DiskDirRec| {
+            self.idx.str_at(d.rel_off, d.rel_len()).unwrap_or("")
+        };
+        let dirs = self.idx.dirs();
+        let first = dirs.partition_point(|d| rel_of(d) < prefix.as_str());
+        let known_subdirs: HashSet<String> = dirs[first..]
+            .iter()
+            .take_while(|d| rel_of(d).starts_with(&prefix))
+            .filter(|d| {
+                !d.is_follow_only() || (follow && !d.is_follow_unsafe())
+            })
+            .map(|d| &rel_of(d)[prefix.len()..])
+            .filter(|name| !name.contains('/'))
+            .map(str::to_owned)
+            .collect();
+        let saw_nested_git = Arc::new(AtomicBool::new(false));
+        let saw_nested_git_flt = Arc::clone(&saw_nested_git);
+        let known_basenames: Option<Arc<HashMap<String, bool>>> =
+            (!include_surviving).then(|| {
+                Arc::new(
+                    known_map
+                        .iter()
+                        .map(|(&s, &(_, sym))| (s.to_owned(), sym))
+                        .collect(),
+                )
+            });
         let kb_flt = known_basenames.clone();
-        let walk_ch = changed_dir_walk_root(self.args, self.user_root, self.has_implicit, local_dir_rel);
+        let walk_ch = changed_dir_walk_root(
+            self.args,
+            self.user_root,
+            self.has_implicit,
+            local_dir_rel,
+        );
         if follow && walk_ch.canonicalize().ok().as_deref() != Some(abs_ch) {
             return false;
         }
-        let mut wb = build_repo_ignore_walk(&walk_ch, !self.args.hidden(), follow);
+        let mut wb =
+            build_repo_ignore_walk(&walk_ch, !self.args.hidden(), follow);
         wb.max_filesize(self.args.max_filesize()).current_dir(self.args.cwd());
         if !self.args.globs().is_empty() {
             wb.overrides(self.args.globs().clone());
@@ -1080,43 +1395,34 @@ impl<'a> QueryScope<'a> {
             wb.types(self.args.types().clone());
         }
 
-        let walk_ch_flt = walk_ch.clone();
-        let ch_dir_owned = ch_dir.to_owned();
-
         wb.filter_entry(move |dent| {
             if dent.depth() == 0 {
                 return true;
             }
             if dent.file_name() == OsStr::new(".git") {
+                saw_nested_git_flt
+                    .fetch_or(dent.depth() > 1, Ordering::Relaxed);
                 return false;
             }
             if let Some(ref kb) = kb_flt
                 && dent.depth() == 1
                 && !dent.path_is_symlink()
                 && dent.file_type().is_some_and(|ft| ft.is_file())
-                && dent.file_name().to_str().is_some_and(|bn| kb.get(bn) == Some(&false))
+                && dent
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|bn| kb.get(bn) == Some(&false))
             {
                 return false;
             }
-            if dent.file_type().is_some_and(|ft| ft.is_dir()) && !(follow && dent.path_is_symlink()) {
-                if let Some(inside_s) = dent
-                    .path()
-                    .strip_prefix(&walk_ch_flt)
-                    .ok()
-                    .and_then(Path::to_str)
-                    .filter(|s| !s.is_empty())
-                {
-                    let repo_rel: Cow<'_, str> = if ch_dir_owned.is_empty() {
-                        Cow::Borrowed(inside_s)
-                    } else {
-                        Cow::Owned(format!("{ch_dir_owned}/{inside_s}"))
-                    };
-                    if known_dirs.contains(repo_rel.as_ref()) {
-                        return false;
-                    }
-                }
-            }
-            true
+            let is_known_subdir = dent.depth() == 1
+                && dent.file_type().is_some_and(|ft| ft.is_dir())
+                && !(follow && dent.path_is_symlink())
+                && dent
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| known_subdirs.contains(name));
+            !is_known_subdir
         });
 
         for res in wb.build() {
@@ -1126,14 +1432,16 @@ impl<'a> QueryScope<'a> {
                     if follow && dent.path_is_symlink() {
                         return false;
                     }
-                    *saw_new_subdir = true;
+                    stats.saw_new_subdir = true;
                 }
                 continue;
             }
             if !dent.file_type().is_some_and(|ft| ft.is_file()) {
                 continue;
             }
-            let Ok(inside) = dent.path().strip_prefix(&walk_ch) else { continue };
+            let Ok(inside) = dent.path().strip_prefix(&walk_ch) else {
+                continue;
+            };
             let Some(inside_s) = inside.to_str() else { return false };
             if inside_s.is_empty() {
                 continue;
@@ -1144,7 +1452,9 @@ impl<'a> QueryScope<'a> {
                     .file_name()
                     .to_str()
                     .and_then(|bn| kb.get(bn))
-                    .is_some_and(|&sym| sym == dent.path_is_symlink() && (!sym || follow))
+                    .is_some_and(|&sym| {
+                        sym == dent.path_is_symlink() && (!sym || follow)
+                    })
             {
                 continue;
             }
@@ -1154,7 +1464,7 @@ impl<'a> QueryScope<'a> {
                 Cow::Owned(format!("{local_dir_rel}/{inside_s}"))
             };
             if include_surviving {
-                *delta_files += 1;
+                stats.delta_files += 1;
             }
             let hidden_blocked = !self.args.hidden()
                 && self.has_unwhitelisted_hidden(
@@ -1162,17 +1472,22 @@ impl<'a> QueryScope<'a> {
                     local_rel.as_ref(),
                     false,
                 );
-            if !hidden_blocked && self.passes_globs_and_types(local_rel.as_ref()) {
+            if !hidden_blocked
+                && self.passes_globs_and_types(local_rel.as_ref())
+            {
                 let added = on_local_rel(local_rel.as_ref(), true);
                 if !include_surviving && added {
-                    *delta_files += 1;
+                    stats.delta_files += 1;
                 }
             }
         }
-        true
+        // `--hidden` also searches a new nested repository's `.git`, which this walk leaves out.
+        !(self.args.hidden() && saw_nested_git.load(Ordering::Relaxed))
     }
 
-    fn try_whitelisted_skipped_dir_entries(&self) -> Option<Vec<(String, String, u64)>> {
+    fn try_whitelisted_skipped_dir_entries(
+        &self,
+    ) -> Option<Vec<(String, String, u64)>> {
         if self.args.follow() || !self.has_whitelist_globs() {
             return None;
         }
@@ -1184,7 +1499,9 @@ impl<'a> QueryScope<'a> {
         let mut sd_matches = Vec::new();
         for sd_sp in self.idx.skipped_dirs() {
             let sd_full = self.idx.str_at(sd_sp.off, sd_sp.len)?;
-            let Some(sd) = rel_within_sub(sd_full, self.sub_prefix).filter(|s| !s.is_empty()) else {
+            let Some(sd) = rel_within_sub(sd_full, self.sub_prefix)
+                .filter(|s| !s.is_empty())
+            else {
                 continue;
             };
             if !globs.matched(&self.display_path(sd), true).is_whitelist() {
@@ -1194,10 +1511,14 @@ impl<'a> QueryScope<'a> {
                 Some(crate::flags::PosDirSpec::Single(p)) => {
                     sd.strip_prefix(p).is_some_and(|r| r.starts_with('/'))
                 }
-                Some(crate::flags::PosDirSpec::Multi(ref ps)) => ps.iter().any(|p| {
-                    std::str::from_utf8(p)
-                        .is_ok_and(|s| sd.strip_prefix(s).is_some_and(|r| r.starts_with('/')))
-                }),
+                Some(crate::flags::PosDirSpec::Multi(ref ps)) => {
+                    ps.iter().any(|p| {
+                        std::str::from_utf8(p).is_ok_and(|s| {
+                            sd.strip_prefix(s)
+                                .is_some_and(|r| r.starts_with('/'))
+                        })
+                    })
+                }
                 None => false,
             };
             if !strict_desc || sd_matches.len() >= 8 {
@@ -1233,15 +1554,20 @@ impl<'a> QueryScope<'a> {
 
     pub fn has_any_whitelisted_skipped_file(&self) -> bool {
         if !self.has_whitelist_globs()
-            || (self.idx.skipped_files().is_empty() && self.idx.skipped_dirs().is_empty())
+            || (self.idx.skipped_files().is_empty()
+                && self.idx.skipped_dirs().is_empty())
         {
             return false;
         }
         let req_suffixes = self.args.required_basename_suffixes();
         let mut sf_disp_buf = PathBuf::with_capacity(192);
         for sf_sp in self.idx.skipped_files() {
-            let Some(sf_full) = self.idx.str_at(sf_sp.off, sf_sp.len) else { continue };
-            let Some(sf) = rel_within_sub(sf_full, self.sub_prefix) else { continue };
+            let Some(sf_full) = self.idx.str_at(sf_sp.off, sf_sp.len) else {
+                continue;
+            };
+            let Some(sf) = rel_within_sub(sf_full, self.sub_prefix) else {
+                continue;
+            };
             if !local_file_within_max_depth(sf, self.args.max_depth())
                 || !matches_any_basename_suffix(sf, req_suffixes)
             {
@@ -1260,7 +1586,12 @@ impl<'a> QueryScope<'a> {
                     continue;
                 }
                 self.push_dir_base(&sf, &mut sf_disp_buf);
-                if self.args.globs().matched(&sf_disp_buf, false).is_whitelist() {
+                if self
+                    .args
+                    .globs()
+                    .matched(&sf_disp_buf, false)
+                    .is_whitelist()
+                {
                     return true;
                 }
             }
@@ -1269,8 +1600,13 @@ impl<'a> QueryScope<'a> {
     }
 
     /// Recovers `skipped_files` (and bounded whitelisted `skipped_dirs`) explicitly whitelisted by positive `-g` globs.
-    pub fn collect_whitelisted_skipped_files(&self, mut on_match: impl FnMut(&str, &Path)) {
-        if self.args.globs().is_empty() || self.args.globs().num_whitelists() == 0 {
+    pub fn collect_whitelisted_skipped_files(
+        &self,
+        mut on_match: impl FnMut(&str, &Path),
+    ) {
+        if self.args.globs().is_empty()
+            || self.args.globs().num_whitelists() == 0
+        {
             return;
         }
         let follow_only_dirs: HashSet<&str> = if self.args.follow() {
@@ -1288,8 +1624,12 @@ impl<'a> QueryScope<'a> {
         let max_fs = self.args.max_filesize();
 
         for sf_sp in self.idx.skipped_files() {
-            let Some(sf_full) = self.idx.str_at(sf_sp.off, sf_sp.len) else { continue };
-            let Some(sf) = rel_within_sub(sf_full, self.sub_prefix) else { continue };
+            let Some(sf_full) = self.idx.str_at(sf_sp.off, sf_sp.len) else {
+                continue;
+            };
+            let Some(sf) = rel_within_sub(sf_full, self.sub_prefix) else {
+                continue;
+            };
             if !local_file_within_max_depth(sf, self.args.max_depth())
                 || !matches_any_basename_suffix(sf, req_suffixes)
             {
@@ -1297,12 +1637,19 @@ impl<'a> QueryScope<'a> {
             }
             self.push_dir_base(sf, &mut sf_disp_buf);
             if !self.args.globs().matched(&sf_disp_buf, false).is_whitelist()
-                || (!self.args.hidden() && self.has_unwhitelisted_hidden(sf_full, sf, false))
+                || (!self.args.hidden()
+                    && self.has_unwhitelisted_hidden(sf_full, sf, false))
                 || !self.passes_globs_and_types(sf)
             {
                 continue;
             }
-            if skipped_file_reachable(self.idx_root, sf_full, self.args.follow(), &follow_only_dirs, max_fs) {
+            if skipped_file_reachable(
+                self.idx_root,
+                sf_full,
+                self.args.follow(),
+                &follow_only_dirs,
+                max_fs,
+            ) {
                 on_match(sf, &sf_disp_buf);
             }
         }
@@ -1316,7 +1663,11 @@ impl<'a> QueryScope<'a> {
                     continue;
                 }
                 self.push_dir_base(&sf, &mut sf_disp_buf);
-                if self.args.globs().matched(&sf_disp_buf, false).is_whitelist()
+                if self
+                    .args
+                    .globs()
+                    .matched(&sf_disp_buf, false)
+                    .is_whitelist()
                     && self.passes_globs_and_types(&sf)
                 {
                     on_match(&sf, &sf_disp_buf);
@@ -1341,19 +1692,14 @@ pub(super) fn walk_whitelisted_skipped_dir_files(
 ) -> bool {
     if sd_full.is_empty()
         || sd_local.is_empty()
-        || sd_full
-            .split('/')
-            .any(|seg| seg == ".git" || !super::zidx_vfs::is_valid_basename(seg))
+        || sd_full.split('/').any(|seg| {
+            seg == ".git" || !super::zidx_vfs::is_valid_basename(seg)
+        })
     {
         return false;
     }
     let sd_parent = sd_full.rsplit_once('/').map_or("", |(d, _)| d);
-    let dirs = idx.dirs();
-    let Ok(p_di) = dirs.binary_search_by(|d| idx.str_at(d.rel_off, d.rel_len()).unwrap_or("").cmp(sd_parent))
-    else {
-        return false;
-    };
-    if dirs[p_di].is_follow_only() {
+    if find_dir(idx, sd_parent).is_none_or(DiskDirRec::is_follow_only) {
         return false;
     }
     match fs::symlink_metadata(super::zidx_vfs::join_rel(idx_root, sd_full)) {
@@ -1362,7 +1708,9 @@ pub(super) fn walk_whitelisted_skipped_dir_files(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
         Err(_) => return false,
     }
-    if !local_dir_within_max_depth(sd_local, max_depth) || !dir_allowed(sd_local) {
+    if !local_dir_within_max_depth(sd_local, max_depth)
+        || !dir_allowed(sd_local)
+    {
         return true;
     }
     let mut stack = vec![(sd_full.to_owned(), sd_local.to_owned(), 0usize)];
@@ -1370,18 +1718,19 @@ pub(super) fn walk_whitelisted_skipped_dir_files(
         if rel_depth > 16 {
             return false;
         }
-        let rd = match fs::read_dir(super::zidx_vfs::join_rel(idx_root, &cur_full)) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(_) => return false,
-        };
+        let rd =
+            match fs::read_dir(super::zidx_vfs::join_rel(idx_root, &cur_full))
+            {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return false,
+            };
         for ent_res in rd {
             let Ok(ent) = ent_res else { return false };
             let os_name = ent.file_name();
-            let Some(name) = os_name
-                .to_str()
-                .filter(|s| *s != ".git" && super::zidx_vfs::is_valid_basename(s))
-            else {
+            let Some(name) = os_name.to_str().filter(|s| {
+                *s != ".git" && super::zidx_vfs::is_valid_basename(s)
+            }) else {
                 return false;
             };
             let Ok(ft) = ent.file_type() else { return false };
@@ -1391,7 +1740,8 @@ pub(super) fn walk_whitelisted_skipped_dir_files(
             let child_full = format!("{cur_full}/{name}");
             let child_local = format!("{cur_local}/{name}");
             if ft.is_dir() {
-                if local_dir_within_max_depth(&child_local, max_depth) && dir_allowed(&child_local)
+                if local_dir_within_max_depth(&child_local, max_depth)
+                    && dir_allowed(&child_local)
                 {
                     stack.push((child_full, child_local, rel_depth + 1));
                 }
@@ -1405,10 +1755,14 @@ pub(super) fn walk_whitelisted_skipped_dir_files(
                 *file_budget -= 1;
                 let len = match ent.metadata() {
                     Ok(m) => m.len(),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        continue;
+                    }
                     Err(_) => return false,
                 };
-                let Some(rem) = byte_budget.checked_sub(len) else { return false };
+                let Some(rem) = byte_budget.checked_sub(len) else {
+                    return false;
+                };
                 *byte_budget = rem;
                 out.push((child_full, child_local, len));
             } else {
@@ -1428,7 +1782,15 @@ pub(super) fn ancestor_scope_has_stale_ignore_or_nested_git(
     let Some(sp) = sub_prefix.filter(|s| !s.is_empty()) else { return false };
     std::iter::once("")
         .chain(sp.match_indices('/').map(|(i, _)| &sp[..i]))
-        .any(|anc| dir_has_untracked_ignore_or_nested_git(idx, idx_root, anc, None, known_ig_rels))
+        .any(|anc| {
+            dir_has_untracked_ignore_or_nested_git(
+                idx,
+                idx_root,
+                anc,
+                None,
+                known_ig_rels,
+            )
+        })
 }
 
 #[inline]
@@ -1445,7 +1807,9 @@ pub(super) fn changed_nonroot_dir_has_nested_git_mutation(
         return true;
     }
     match dir_fd_opt {
-        Some(dir_fd) => super::zidx_vfs::fstatat_entry(dir_fd, c".git", false).is_some(),
+        Some(dir_fd) => {
+            super::zidx_vfs::fstatat_entry(dir_fd, c".git", false).is_some()
+        }
         None => idx_root.join(drel).join(".git").symlink_metadata().is_ok(),
     }
 }
@@ -1457,16 +1821,34 @@ pub(super) fn dir_has_untracked_ignore_or_nested_git(
     dir_fd_opt: Option<libc::c_int>,
     known_ig_rels: &HashSet<String>,
 ) -> bool {
+    dir_has_untracked_ignore(idx_root, drel, dir_fd_opt, known_ig_rels)
+        || changed_nonroot_dir_has_nested_git_mutation(
+            idx, idx_root, drel, dir_fd_opt,
+        )
+}
+
+pub(super) fn dir_has_untracked_ignore(
+    idx_root: &Path,
+    drel: &str,
+    dir_fd_opt: Option<libc::c_int>,
+    known_ig_rels: &HashSet<String>,
+) -> bool {
     let mut ig_st = std::mem::MaybeUninit::<libc::stat>::uninit();
     for (ign_cstr, ign_name) in IGNORE_NAMES {
-        let full_ig = if drel.is_empty() { ign_name.to_owned() } else { format!("{drel}/{ign_name}") };
+        let full_ig = if drel.is_empty() {
+            ign_name.to_owned()
+        } else {
+            format!("{drel}/{ign_name}")
+        };
         if known_ig_rels.contains(full_ig.as_str()) {
             continue;
         }
         let exists = if let Some(dir_fd) = dir_fd_opt {
             unsafe {
-                libc::fstatat(dir_fd, ign_cstr.as_ptr(), ig_st.as_mut_ptr(), 0) == 0
-                    && (ig_st.assume_init_ref().st_mode & libc::S_IFMT) == libc::S_IFREG
+                libc::fstatat(dir_fd, ign_cstr.as_ptr(), ig_st.as_mut_ptr(), 0)
+                    == 0
+                    && (ig_st.assume_init_ref().st_mode & libc::S_IFMT)
+                        == libc::S_IFREG
             }
         } else {
             idx_root.join(&full_ig).metadata().is_ok_and(|m| m.is_file())
@@ -1475,7 +1857,24 @@ pub(super) fn dir_has_untracked_ignore_or_nested_git(
             return true;
         }
     }
-    changed_nonroot_dir_has_nested_git_mutation(idx, idx_root, drel, dir_fd_opt)
+    false
+}
+
+/// `true` when folder `drel`, open as `dir_fd`, holds an ignore file or a repository that the index was
+/// built without. `known_ig_rels` comes from [`ignore_stamps_match`].
+pub(super) fn dir_gained_ignore_or_git(
+    idx_root: &Path,
+    drel: &str,
+    dir_fd: libc::c_int,
+    known_ig_rels: &HashSet<String>,
+) -> bool {
+    dir_has_untracked_ignore(idx_root, drel, Some(dir_fd), known_ig_rels)
+        || (!drel.is_empty()
+            && super::zidx_vfs::fstatat_entry(dir_fd, c".git", false)
+                .is_some()
+            && ![".git", ".git/HEAD"]
+                .iter()
+                .any(|git| known_ig_rels.contains(&format!("{drel}/{git}"))))
 }
 
 fn skipped_file_reachable(
@@ -1487,7 +1886,9 @@ fn skipped_file_reachable(
 ) -> bool {
     let sf_path = idx_root.join(sf_full);
     if follow {
-        return sf_path.metadata().is_ok_and(|m| m.is_file() && max_fs.is_none_or(|l| m.len() <= l));
+        return sf_path.metadata().is_ok_and(|m| {
+            m.is_file() && max_fs.is_none_or(|l| m.len() <= l)
+        });
     }
     for (idx_slash, b) in sf_full.bytes().enumerate() {
         if b == b'/' {
@@ -1502,9 +1903,11 @@ fn skipped_file_reachable(
             }
         }
     }
-    sf_path
-        .symlink_metadata()
-        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file() && max_fs.is_none_or(|l| m.len() <= l))
+    sf_path.symlink_metadata().is_ok_and(|m| {
+        !m.file_type().is_symlink()
+            && m.is_file()
+            && max_fs.is_none_or(|l| m.len() <= l)
+    })
 }
 
 /// Streams the `--hidden` `.git` entries (display form, walk order) a stock walk would emit,
@@ -1518,7 +1921,11 @@ pub(super) fn for_each_dot_git_supplement(
     mut emit: impl FnMut(&Path) -> anyhow::Result<bool>,
 ) -> anyhow::Result<bool> {
     let git_fs = idx_root.join(".git");
-    let Ok(m) = (if args.follow() { fs::metadata(&git_fs) } else { fs::symlink_metadata(&git_fs) }) else {
+    let Ok(m) = (if args.follow() {
+        fs::metadata(&git_fs)
+    } else {
+        fs::symlink_metadata(&git_fs)
+    }) else {
         return Ok(true);
     };
     if !m.is_dir() && !m.is_file() {
@@ -1526,8 +1933,11 @@ pub(super) fn for_each_dot_git_supplement(
     }
     let root_walk = changed_dir_walk_root(args, user_root, has_implicit, "");
     let mut wb = args.walk_builder_for_root(&root_walk);
-    wb.filter_entry(|dent| dent.depth() != 1 || dent.file_name() == OsStr::new(".git"));
-    let (hb, req_suffixes) = (args.haystack_builder(), args.required_basename_suffixes());
+    wb.filter_entry(|dent| {
+        dent.depth() != 1 || dent.file_name() == OsStr::new(".git")
+    });
+    let (hb, req_suffixes) =
+        (args.haystack_builder(), args.required_basename_suffixes());
     let mut disp = PathBuf::with_capacity(192);
     for dent in wb.build().flatten() {
         let depth = dent.depth();
@@ -1537,12 +1947,19 @@ pub(super) fn for_each_dot_git_supplement(
         if depth > 1
             && let Some(sufs) = req_suffixes
             && dent.file_type().is_some_and(|ft| !ft.is_dir())
-            && !sufs.iter().any(|s| dent.file_name().as_encoded_bytes().ends_with(s))
+            && !sufs
+                .iter()
+                .any(|s| dent.file_name().as_encoded_bytes().ends_with(s))
         {
             continue;
         }
         let Some(hs) = hb.build_from_result(Ok(dent)) else { continue };
-        let Some(rel) = hs.path().strip_prefix(&root_walk).ok().filter(|r| r.to_str().is_some()) else {
+        let Some(rel) = hs
+            .path()
+            .strip_prefix(&root_walk)
+            .ok()
+            .filter(|r| r.to_str().is_some())
+        else {
             continue;
         };
         disp.clear();
@@ -1564,10 +1981,16 @@ pub(super) fn push_dot_git_supplement(
     user_root: &Path,
     has_implicit: bool,
 ) {
-    let _ = for_each_dot_git_supplement(args, idx_root, user_root, has_implicit, |p| {
-        out.push((p.to_path_buf(), None));
-        Ok(true)
-    });
+    let _ = for_each_dot_git_supplement(
+        args,
+        idx_root,
+        user_root,
+        has_implicit,
+        |p| {
+            out.push((p.to_path_buf(), None));
+            Ok(true)
+        },
+    );
 }
 
 fn check_sub_indexed_in_loaded(
@@ -1588,17 +2011,15 @@ fn check_sub_indexed_in_loaded(
         return None;
     }
     let sub_rel = parts.join("/");
-    let sub_indexed = idx.dirs().iter().any(|d| {
-        !d.is_follow_only()
-            && (allow_hidden_sub || !d.is_hidden_default())
-            && idx.str_at(d.rel_off, d.rel_len()) == Some(sub_rel.as_str())
-    });
-    if sub_indexed {
+    if find_dir(idx, &sub_rel).is_some_and(|d| {
+        !d.is_follow_only() && (allow_hidden_sub || !d.is_hidden_default())
+    }) {
         return Some(sub_rel);
     }
     if !rel_has_dot_component(&sub_rel)
         && !idx.skipped_dirs().iter().any(|sd| {
-            idx.str_at(sd.off, sd.len).is_some_and(|s| is_rel_or_descendant(&sub_rel, s))
+            idx.str_at(sd.off, sd.len)
+                .is_some_and(|s| is_rel_or_descendant(&sub_rel, s))
         })
     {
         crate::telemetry::record_index_miss(crate::telemetry::MISS_STALE_ZIDX);
@@ -1608,7 +2029,8 @@ fn check_sub_indexed_in_loaded(
 }
 
 fn try_seed_linked_worktree_index(wt_root: &Path) -> Option<LoadedIndex> {
-    const DISQUALIFYING: u32 = HDR_FLAG_HAS_NON_UTF8 | HDR_FLAG_HAD_WALK_ERRORS;
+    const DISQUALIFYING: u32 =
+        HDR_FLAG_HAS_NON_UTF8 | HDR_FLAG_HAD_WALK_ERRORS;
     let wt_paths = zidx_codec::resolve_linked_worktree(wt_root)?;
     let main_idx = load_index(&wt_paths.main_root)?;
     if (main_idx.hdr.flags & DISQUALIFYING) != 0 {
@@ -1619,7 +2041,11 @@ fn try_seed_linked_worktree_index(wt_root: &Path) -> Option<LoadedIndex> {
     drop(main_idx);
     if small {
         let _ = build_index_for_root(wt_root, 8);
-        load_index(wt_root).filter(|i| (i.hdr.flags & DISQUALIFYING) == 0)
+        // While another process builds, this can still be the index that was just found outdated.
+        load_index(wt_root).filter(|i| {
+            (i.hdr.flags & DISQUALIFYING) == 0
+                && i.matches_live_external_ignores(wt_root)
+        })
     } else {
         spawn_background_index_build(wt_root);
         None
@@ -1658,13 +2084,22 @@ fn resolve_index_for_target(
     if let Some(idx) = load_or_seed(canon_target) {
         return Some((idx, canon_target.to_path_buf(), None));
     }
+    // A nested repository answers to its own ignore rules, never to an index of the tree around it.
+    if canon_target.join(".git").exists() {
+        return None;
+    }
     let mut cur = canon_target.parent()?;
     for _ in 0..8 {
         if crate::safety_guard::is_umbrella_dir(cur) {
             break;
         }
         if let Some(idx) = load_or_seed(cur)
-            && let Some(sub_rel) = check_sub_indexed_in_loaded(&idx, cur, canon_target, allow_hidden_sub)
+            && let Some(sub_rel) = check_sub_indexed_in_loaded(
+                &idx,
+                cur,
+                canon_target,
+                allow_hidden_sub,
+            )
         {
             return Some((idx, cur.to_path_buf(), Some(sub_rel)));
         }
@@ -1686,8 +2121,12 @@ pub(super) fn resolve_index_for_target_cached(
         if canon_target == cached_root {
             return Some((Arc::clone(cached_arc), cached_root.clone(), None));
         }
-        if canon_target.starts_with(cached_root) && !index_file_path(canon_target).exists() {
-            let (mut clean_chain, mut cur_anc, mut steps) = (true, canon_target.parent(), 0usize);
+        if canon_target.starts_with(cached_root)
+            && !canon_target.join(".git").exists()
+            && !index_file_path(canon_target).exists()
+        {
+            let (mut clean_chain, mut cur_anc, mut steps) =
+                (true, canon_target.parent(), 0usize);
             while let Some(anc) = cur_anc {
                 if anc == cached_root {
                     break;
@@ -1705,14 +2144,23 @@ pub(super) fn resolve_index_for_target_cached(
             }
             if clean_chain
                 && cur_anc == Some(cached_root.as_path())
-                && let Some(sub_rel) =
-                    check_sub_indexed_in_loaded(cached_arc, cached_root, canon_target, allow_hidden_sub)
+                && let Some(sub_rel) = check_sub_indexed_in_loaded(
+                    cached_arc,
+                    cached_root,
+                    canon_target,
+                    allow_hidden_sub,
+                )
             {
-                return Some((Arc::clone(cached_arc), cached_root.clone(), Some(sub_rel)));
+                return Some((
+                    Arc::clone(cached_arc),
+                    cached_root.clone(),
+                    Some(sub_rel),
+                ));
             }
         }
     }
-    let (idx, idx_root, sub_prefix) = resolve_index_for_target(canon_target, allow_hidden_sub)?;
+    let (idx, idx_root, sub_prefix) =
+        resolve_index_for_target(canon_target, allow_hidden_sub)?;
     let arc = Arc::new(idx);
     *cached = Some((idx_root.clone(), Arc::clone(&arc)));
     Some((arc, idx_root, sub_prefix))
@@ -1727,7 +2175,11 @@ pub(super) struct ScopedTargetIndex {
 
 impl ScopedTargetIndex {
     #[inline]
-    pub fn query_scope<'a>(&'a self, args: &'a HiArgs, user_root: &'a Path) -> QueryScope<'a> {
+    pub fn query_scope<'a>(
+        &'a self,
+        args: &'a HiArgs,
+        user_root: &'a Path,
+    ) -> QueryScope<'a> {
         QueryScope {
             args,
             idx: &self.idx,
@@ -1750,10 +2202,17 @@ pub(super) fn resolve_and_gate_root_scope(
     let Some((idx, idx_root, sub_prefix)) =
         resolve_index_for_target_cached(canon_root, args.hidden(), cached_idx)
     else {
-        crate::telemetry::record_index_miss(crate::telemetry::MISS_COLD_NO_ZIDX);
+        crate::telemetry::record_index_miss(
+            crate::telemetry::MISS_COLD_NO_ZIDX,
+        );
         return None;
     };
-    let scoped = ScopedTargetIndex { idx, idx_root, sub_prefix, supplement_dot_git: false };
+    let scoped = ScopedTargetIndex {
+        idx,
+        idx_root,
+        sub_prefix,
+        supplement_dot_git: false,
+    };
     let qsc = scoped.query_scope(args, user_root);
     if args.follow() && !qsc.follow_is_safe() {
         crate::telemetry::record_index_miss(crate::telemetry::MISS_FOLLOW);
@@ -1768,12 +2227,16 @@ pub(super) fn resolve_and_gate_root_scope(
         if qsc.can_supplement_dot_git() {
             supplement_dot_git = true;
         } else {
-            crate::telemetry::record_index_miss(crate::telemetry::MISS_HIDDEN_DOTGIT);
+            crate::telemetry::record_index_miss(
+                crate::telemetry::MISS_HIDDEN_DOTGIT,
+            );
             return None;
         }
     }
     if !qsc.globs_compatible_with_skipped_dirs() {
-        crate::telemetry::record_index_miss(crate::telemetry::MISS_GLOB_SKIP_DIR);
+        crate::telemetry::record_index_miss(
+            crate::telemetry::MISS_GLOB_SKIP_DIR,
+        );
         return None;
     }
     Some(ScopedTargetIndex { supplement_dot_git, ..scoped })
@@ -1781,12 +2244,17 @@ pub(super) fn resolve_and_gate_root_scope(
 
 /// Verifies nanosecond stamps of every recorded ignore file under `root_fd`, returning the
 /// relative paths of those that existed at build time.
-pub(super) fn ignore_stamps_match(idx: &LoadedIndex, root_fd: libc::c_int) -> Option<HashSet<String>> {
+pub(super) fn ignore_stamps_match(
+    idx: &LoadedIndex,
+    root_fd: libc::c_int,
+) -> Option<HashSet<String>> {
     let mut known_ig_rels = HashSet::with_capacity(idx.ignore_files().len());
     let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     for ig in idx.ignore_files() {
         let (rel_s, cptr) = idx.pool_span(ig.rel_off, ig.rel_len)?;
-        let ok = if unsafe { libc::fstatat(root_fd, cptr, st.as_mut_ptr(), 0) } == 0 {
+        let ok = if unsafe { libc::fstatat(root_fd, cptr, st.as_mut_ptr(), 0) }
+            == 0
+        {
             let st_ref = unsafe { st.assume_init_ref() };
             ig.existed != 0
                 && (st_ref.st_mode & libc::S_IFMT) == libc::S_IFREG
@@ -1825,8 +2293,12 @@ impl CachedRepoState {
     ) -> Option<&'c Self> {
         if !cached.as_ref().is_some_and(|st| st.idx_root == idx_root) {
             let root_dir_file = File::open(idx_root).ok()?;
-            let Some(known_ig_rels) = ignore_stamps_match(idx, root_dir_file.as_raw_fd()) else {
-                crate::telemetry::record_index_miss(crate::telemetry::MISS_STALE_ZIDX);
+            let Some(known_ig_rels) =
+                ignore_stamps_match(idx, root_dir_file.as_raw_fd())
+            else {
+                crate::telemetry::record_index_miss(
+                    crate::telemetry::MISS_STALE_ZIDX,
+                );
                 spawn_background_index_build(idx_root);
                 return None;
             };

@@ -59,7 +59,8 @@ fn gnu_file_globs() -> Option<&'static GnuFileGlobs> {
             let raw = std::env::var_os("ZRG_GNU_FILE_GLOBS")?;
             let mut rules = Vec::new();
             for line in raw.to_str()?.split('\n').filter(|l| !l.is_empty()) {
-                let (is_inc, pat) = if let Some(rest) = line.strip_prefix('+') {
+                let (is_inc, pat) = if let Some(rest) = line.strip_prefix('+')
+                {
                     (true, rest)
                 } else if let Some(rest) = line.strip_prefix('-') {
                     (false, rest)
@@ -94,7 +95,8 @@ fn gnu_file_globs_allow(path: &Path) -> bool {
         let matched = if !pat.has_qmark || name_bytes.is_ascii() {
             wildcard_match(pat.raw.as_bytes(), name_bytes, b'?', b'*')
         } else if let Some(fname_str) = fname.to_str() {
-            let chars = name_chars.get_or_insert_with(|| fname_str.chars().collect());
+            let chars =
+                name_chars.get_or_insert_with(|| fname_str.chars().collect());
             wildcard_match(&pat.chars, chars, '?', '*')
         } else {
             wildcard_match(pat.raw.as_bytes(), name_bytes, b'?', b'*')
@@ -163,7 +165,10 @@ impl HaystackBuilder {
 
     /// When enabled, if the haystack's file path starts with `./` then it is
     /// stripped.
-    pub(crate) fn strip_dot_prefix(&mut self, yes: bool) -> &mut HaystackBuilder {
+    pub(crate) fn strip_dot_prefix(
+        &mut self,
+        yes: bool,
+    ) -> &mut HaystackBuilder {
         self.strip_dot_prefix = yes;
         self
     }
@@ -226,7 +231,8 @@ impl Haystack {
     /// following symbolic links.
     fn is_dir(&self) -> bool {
         let Some(ft) = self.dent.file_type() else { return false };
-        ft.is_dir() || (self.dent.path_is_symlink() && self.dent.path().is_dir())
+        ft.is_dir()
+            || (self.dent.path_is_symlink() && self.dent.path().is_dir())
     }
 
     /// Returns true if and only if this haystack points to a file.

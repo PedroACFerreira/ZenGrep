@@ -4,7 +4,7 @@ use std::{
     ffi::OsStr,
     fs::{self, File},
     io,
-    os::{fd::AsRawFd, unix::fs::MetadataExt},
+    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -16,18 +16,20 @@ use ignore::WalkState;
 
 use super::{
     BUILD_BATCH_FILES, CHUNK_OVERLAP, CHUNK_WINDOW, DIR_LEN_FLAG_FOLLOW_ONLY,
-    DIR_LEN_FLAG_FOLLOW_UNSAFE, DIR_LEN_FLAG_HIDDEN_DEFAULT, DiskDirRec, DiskFileRec,
-    DiskTriEntry, FILE_FLAG_ALWAYS_SCAN, FILE_FLAG_BINARY_NUL, FILE_FLAG_HIDDEN_DEFAULT,
-    FILE_FLAG_IN_HIDDEN_DIR, FILE_FLAG_SYMLINK, FxBuildHasher, FxHashMap, LoadedIndex,
-    MAX_INDEXED_FILE_SIZE, POST_FLAG_BITMAP, StatStamp,
-    ascii_lowercase_in_place, cache_dir, collect_whitelisted_dot_entries,
-    compute_posting_csum32, hash_root, index_exec, index_file_path, inspect_repo_symlinks,
-    is_ignore_name, load_index, lock_file_path, push_cstr, rel_has_dot_component,
-    zidx_codec,
+    DIR_LEN_FLAG_FOLLOW_UNSAFE, DIR_LEN_FLAG_HIDDEN_DEFAULT, DiskDirRec,
+    DiskFileRec, DiskTriEntry, FILE_FLAG_ALWAYS_SCAN, FILE_FLAG_BINARY_NUL,
+    FILE_FLAG_HIDDEN_DEFAULT, FILE_FLAG_IN_HIDDEN_DIR,
+    FILE_FLAG_MULTI_HARDLINK, FILE_FLAG_SYMLINK, FxBuildHasher, FxHashMap,
+    LoadedIndex, MAX_INDEXED_FILE_SIZE, StatStamp, ascii_lowercase_in_place,
+    cache_dir, collect_whitelisted_dot_entries, compute_posting_csum32,
+    hash_root, index_exec, index_file_path, inspect_repo_symlinks,
+    is_ignore_name, load_index, lock_file_path, push_cstr,
+    rel_has_dot_component, zidx_codec,
     zidx_vfs::{
-        self, BuildFlags, BuildMetaCtx, CachedIndexedDirFd, PostingsWriter, SeqPostingsReader,
-        append_aux_pools, current_vfs_coarse_time, finalize_published_index, join_rel,
-        openat_regular_file, push_bounded_err_path, read_at_full, record_ignore_err_path,
+        self, BuildFlags, BuildMetaCtx, CachedIndexedDirFd, PostingsWriter,
+        SeqPostingsReader, append_aux_pools, current_vfs_coarse_time,
+        finalize_published_index, join_rel, openat_regular_file,
+        push_bounded_err_path, read_at_full, record_ignore_err_path,
         run_scoped_workers, tmp_artifact_path, write_identity_incremental,
     },
 };
@@ -44,7 +46,8 @@ impl RawFileItem {
     #[inline]
     fn basename<'a>(&self, raw_names: &'a [u8]) -> &'a str {
         let s = self.name_off as usize;
-        std::str::from_utf8(&raw_names[s..s + (self.name_len as usize)]).unwrap_or("")
+        std::str::from_utf8(&raw_names[s..s + (self.name_len as usize)])
+            .unwrap_or("")
     }
 }
 
@@ -113,10 +116,14 @@ impl Drop for LocalWalkCollector<'_> {
     }
 }
 
-#[inline]
-fn for_each_line_tri(mut rem: &[u8], mut on_tri: impl FnMut(u32)) {
+#[inline(always)]
+fn scan_line_tris(
+    mut rem: &[u8],
+    mut next_sep: impl FnMut(&[u8]) -> Option<usize>,
+    mut on_tri: impl FnMut(u32) -> bool,
+) {
     while rem.len() >= 3 {
-        let (line, rest) = match memchr::memchr2(b'\n', b'\r', rem) {
+        let (line, rest) = match next_sep(rem) {
             Some(pos) => (&rem[..pos], &rem[pos + 1..]),
             None => (rem, &[][..]),
         };
@@ -125,23 +132,41 @@ fn for_each_line_tri(mut rem: &[u8], mut on_tri: impl FnMut(u32)) {
             let mut roll = (u32::from(line[0]) << 8) | u32::from(line[1]);
             for &b in &line[2..] {
                 roll = ((roll << 8) | u32::from(b)) & 0x00ff_ffff;
-                on_tri(roll);
+                if !on_tri(roll) {
+                    return;
+                }
             }
         }
     }
 }
 
+#[inline]
+fn for_each_line_tri(win: &[u8], on_tri: impl FnMut(u32) -> bool) {
+    if memchr::memchr(b'\r', win).is_none() {
+        scan_line_tris(win, |s| memchr::memchr(b'\n', s), on_tri);
+    } else {
+        scan_line_tris(win, |s| memchr::memchr2(b'\n', b'\r', s), on_tri);
+    }
+}
+
+/// Text with more distinct trigrams per chunk than this is minified or encoded, not prose or code.
+/// Indexing it would lengthen tens of thousands of posting lists to describe one file.
+const MAX_CHUNK_TRIGRAMS: usize = 40_000;
+
+/// Collects the distinct trigrams of one chunk. Returns `false`, leaving `out` incomplete, when
+/// there are more than [`MAX_CHUNK_TRIGRAMS`].
 fn extract_window_tris_into(
     win: &[u8],
     out: &mut [Vec<u32>; MERGE_SHARDS],
     seen_slots: &mut Vec<u32>,
     seen_gen: &mut u8,
-) {
+) -> bool {
     if win.len() <= 96 {
-        let (mut small, mut n) = ([0u32; 96], 0usize);
+        let (mut small, mut n) = ([0u32; 94], 0usize);
         for_each_line_tri(win, |tri| {
             small[n] = tri;
             n += 1;
+            true
         });
         small[..n].sort_unstable();
         let mut prev = u32::MAX;
@@ -151,11 +176,12 @@ fn extract_window_tris_into(
                 prev = tri;
             }
         }
-        return;
+        return true;
     }
     const TABLE_LEN: usize = 65_536;
     const TABLE_MASK: usize = TABLE_LEN - 1;
-    debug_assert!(win.len() <= (TABLE_LEN * 3) / 4);
+    // The distinct-trigram cap is what keeps free slots in the table, so probing always ends.
+    const { assert!(MAX_CHUNK_TRIGRAMS < TABLE_LEN * 3 / 4) };
     if seen_slots.is_empty() {
         seen_slots.resize(TABLE_LEN, 0);
     }
@@ -164,26 +190,35 @@ fn extract_window_tris_into(
         seen_slots.fill(0);
         *seen_gen = 1;
     }
+    let slots: &mut [u32; TABLE_LEN] =
+        seen_slots.as_mut_slice().try_into().unwrap();
     let tag = u32::from(*seen_gen) << 24;
     for bucket in out.iter_mut() {
         bucket.reserve((win.len() / MERGE_SHARDS).min(1024));
     }
+    let mut distinct = 0usize;
     for_each_line_tri(win, |roll| {
         let stamped = tag | roll;
-        let mut idx = ((roll.wrapping_mul(0x9E37_79B9)) >> 16) as usize & TABLE_MASK;
+        let h = roll.wrapping_mul(0x9E37_79B9);
+        let mut idx = (h >> 16) as usize & TABLE_MASK;
         loop {
-            let cur = seen_slots[idx];
+            let cur = slots[idx];
             if cur == stamped {
-                break;
+                return true;
             }
             if (cur & 0xFF00_0000) != tag {
-                seen_slots[idx] = stamped;
-                out[shard_of(roll)].push(roll);
-                break;
+                slots[idx] = stamped;
+                distinct += 1;
+                if distinct > MAX_CHUNK_TRIGRAMS {
+                    return false;
+                }
+                out[(h >> 30) as usize].push(roll);
+                return true;
             }
             idx = (idx + 1) & TABLE_MASK;
         }
     });
+    distinct <= MAX_CHUNK_TRIGRAMS
 }
 
 struct ExtractWorkerState {
@@ -232,9 +267,15 @@ impl ExtractWorkerState {
         }
         let drel = &ectx.dirs[item.dir_idx as usize].0;
         self.cstr_scratch.clear();
-        self.cstr_scratch.extend_from_slice(if drel.is_empty() { b"." } else { drel.as_bytes() });
+        self.cstr_scratch.extend_from_slice(if drel.is_empty() {
+            b"."
+        } else {
+            drel.as_bytes()
+        });
         self.cstr_scratch.push(0);
-        let follow_only = (ectx.dir_flags[item.dir_idx as usize] & DIR_LEN_FLAG_FOLLOW_ONLY) != 0;
+        let follow_only = (ectx.dir_flags[item.dir_idx as usize]
+            & DIR_LEN_FLAG_FOLLOW_ONLY)
+            != 0;
         let dir_fd = match self.dir_cache.open_dir(
             root_fd,
             item.dir_idx,
@@ -252,7 +293,8 @@ impl ExtractWorkerState {
         };
 
         self.cstr_scratch.clear();
-        self.cstr_scratch.extend_from_slice(item.basename(ectx.raw_names).as_bytes());
+        self.cstr_scratch
+            .extend_from_slice(item.basename(ectx.raw_names).as_bytes());
         self.cstr_scratch.push(0);
         let (f, _) = match openat_regular_file(
             dir_fd,
@@ -271,12 +313,17 @@ impl ExtractWorkerState {
 
         let target_len = item.stamp.size as usize;
         self.file_buf.resize(target_len, 0);
-        let n_read = read_at_full(&f, &mut self.file_buf[..target_len], 0).ok();
-        let post_ok = f.metadata().ok().is_some_and(|pm| StatStamp::from_meta(&pm) == item.stamp);
+        let n_read =
+            read_at_full(&f, &mut self.file_buf[..target_len], 0).ok();
+        let post_ok = f
+            .metadata()
+            .ok()
+            .is_some_and(|pm| StatStamp::from_meta(&pm) == item.stamp);
         drop(f);
         let racy = current_vfs_coarse_time().is_some_and(|(now_s, now_ns)| {
             (item.stamp.mtime_sec, item.stamp.mtime_nsec) >= (now_s, now_ns)
-                || (item.stamp.mtime_nsec == 0 && item.stamp.mtime_sec >= now_s)
+                || (item.stamp.mtime_nsec == 0
+                    && item.stamp.mtime_sec >= now_s)
         });
         if n_read != Some(target_len) || !post_ok || racy {
             out.set_always_scan();
@@ -294,7 +341,9 @@ impl ExtractWorkerState {
         // A NUL inside the searcher's first full read rejects the file unseen. Its BOM probe reads
         // 3 bytes first, though, so a line ending there is searched before any NUL is noticed.
         if let Some(nul_pos) = memchr::memchr(0, &self.file_buf) {
-            let line_in_bom_probe = memchr::memchr(b'\n', &self.file_buf[..target_len.min(3)]).is_some();
+            let line_in_bom_probe =
+                memchr::memchr(b'\n', &self.file_buf[..target_len.min(3)])
+                    .is_some();
             if nul_pos < 64 * 1024 && !line_in_bom_probe {
                 out.set_empty_single_chunk(FILE_FLAG_BINARY_NUL);
             } else {
@@ -307,16 +356,21 @@ impl ExtractWorkerState {
         out.include_file = true;
         let (mut start, mut chunk_count) = (0usize, 0u32);
         while start < self.file_buf.len() {
-            let end = (start + CHUNK_WINDOW + CHUNK_OVERLAP).min(self.file_buf.len());
+            let end = (start + CHUNK_WINDOW + CHUNK_OVERLAP)
+                .min(self.file_buf.len());
             if end - start >= 3 {
-                extract_window_tris_into(
+                if !extract_window_tris_into(
                     &self.file_buf[start..end],
                     &mut out.tris,
                     &mut self.seen_slots,
                     &mut self.seen_gen,
-                );
+                ) {
+                    out.set_always_scan();
+                    return;
+                }
                 chunk_count += 1;
-                out.chunk_ends.push(std::array::from_fn(|s| out.tris[s].len() as u32));
+                out.chunk_ends
+                    .push(std::array::from_fn(|s| out.tris[s].len() as u32));
             }
             if start + CHUNK_WINDOW >= self.file_buf.len() {
                 break;
@@ -340,15 +394,21 @@ fn run_batched_extraction<'a>(
     let root_dir = File::open(ectx.canon_root)?;
     let root_fd = root_dir.as_raw_fd();
     let cap = BUILD_BATCH_FILES.min(total);
-    let mut slots: Vec<PerFileExtracted> = (0..cap).map(|_| PerFileExtracted::default()).collect();
+    let mut slots: Vec<PerFileExtracted> =
+        (0..cap).map(|_| PerFileExtracted::default()).collect();
     let mut refs: Vec<&'a RawFileItem> = Vec::with_capacity(cap);
     let mut states: Vec<Mutex<ExtractWorkerState>> =
-        (0..ectx.worker_threads.max(1)).map(|_| Mutex::new(ExtractWorkerState::new())).collect();
+        (0..ectx.worker_threads.max(1))
+            .map(|_| Mutex::new(ExtractWorkerState::new()))
+            .collect();
     let mut base = 0usize;
     while base < total {
         refs.clear();
         let mut batch_bytes = 0u64;
-        while base + refs.len() < total && refs.len() < BUILD_BATCH_FILES && batch_bytes < 128 << 20 {
+        while base + refs.len() < total
+            && refs.len() < BUILD_BATCH_FILES
+            && batch_bytes < 128 << 20
+        {
             let it = item_at(base + refs.len());
             if it.stamp.size <= MAX_INDEXED_FILE_SIZE {
                 batch_bytes += it.stamp.size;
@@ -358,19 +418,29 @@ fn run_batched_extraction<'a>(
         let end = base + refs.len();
         let batch_len = refs.len();
         let next_in_batch = AtomicUsize::new(0);
-        let slot_refs: Vec<Mutex<&mut PerFileExtracted>> = slots[..batch_len].iter_mut().map(Mutex::new).collect();
-        let claim = if batch_bytes > (batch_len as u64) << 16 { 1 } else { 16 };
-        let n_workers = ectx.worker_threads.min(batch_len.div_ceil(claim).max(1));
+        let slot_refs: Vec<Mutex<&mut PerFileExtracted>> =
+            slots[..batch_len].iter_mut().map(Mutex::new).collect();
+        let claim =
+            if batch_bytes > (batch_len as u64) << 16 { 1 } else { 16 };
+        let n_workers =
+            ectx.worker_threads.min(batch_len.div_ceil(claim).max(1));
         let next_state = AtomicUsize::new(0);
         run_scoped_workers(n_workers, 256 * 1024, || {
-            let mut st = states[next_state.fetch_add(1, Ordering::Relaxed)].lock().unwrap();
+            let mut st = states[next_state.fetch_add(1, Ordering::Relaxed)]
+                .lock()
+                .unwrap();
             loop {
                 let off = next_in_batch.fetch_add(claim, Ordering::Relaxed);
                 if off >= batch_len {
                     break;
                 }
                 for rel_i in off..(off + claim).min(batch_len) {
-                    st.extract_item(root_fd, ectx, refs[rel_i], &mut slot_refs[rel_i].lock().unwrap());
+                    st.extract_item(
+                        root_fd,
+                        ectx,
+                        refs[rel_i],
+                        &mut slot_refs[rel_i].lock().unwrap(),
+                    );
                 }
             }
         });
@@ -393,11 +463,6 @@ fn run_batched_extraction<'a>(
         base = end;
     }
     Ok(())
-}
-
-#[inline]
-fn set_bit(bits: &mut [u64], cid: u32) {
-    bits[(cid as usize) >> 6] |= 1u64 << (cid & 63);
 }
 
 #[derive(Clone, Copy)]
@@ -425,7 +490,9 @@ struct SuperchunkPacker {
 
 impl SuperchunkPacker {
     #[inline]
-    fn flush(&mut self) { self.open_cid = None; }
+    fn flush(&mut self) {
+        self.open_cid = None;
+    }
 
     #[inline]
     fn assign_file_chunks(
@@ -446,11 +513,15 @@ impl SuperchunkPacker {
                 && self.open_dir_idx == dir_idx
                 && file_id == self.open_first_fid + self.open_count
                 && self.open_count < zidx_codec::SUPERCHUNK_MAX_FILES
-                && self.open_bytes + file_size <= zidx_codec::SUPERCHUNK_MAX_BYTES
+                && self.open_bytes + file_size
+                    <= zidx_codec::SUPERCHUNK_MAX_BYTES
             {
                 self.open_count += 1;
                 self.open_bytes += file_size;
-                chunk_to_file[cid as usize] = zidx_codec::pack_chunk_span(self.open_first_fid, self.open_count);
+                chunk_to_file[cid as usize] = zidx_codec::pack_chunk_span(
+                    self.open_first_fid,
+                    self.open_count,
+                );
                 on_chunk(cid, 0);
                 return;
             }
@@ -483,7 +554,8 @@ impl SuperchunkPacker {
 impl PerFileExtracted {
     #[inline]
     fn chunk_tris(&self, k: usize, shard: usize) -> &[u32] {
-        let start = if k == 0 { 0 } else { self.chunk_ends[k - 1][shard] as usize };
+        let start =
+            if k == 0 { 0 } else { self.chunk_ends[k - 1][shard] as usize };
         &self.tris[shard][start..self.chunk_ends[k][shard] as usize]
     }
 }
@@ -547,7 +619,8 @@ fn visit_paired_old_new_files(
             return None;
         }
         let item = &grouped_raw[ni];
-        let new_key = (dirs[item.dir_idx as usize].0.as_str(), item.basename(raw_names));
+        let new_key =
+            (dirs[item.dir_idx as usize].0.as_str(), item.basename(raw_names));
         match new_key.cmp(&old_key) {
             std::cmp::Ordering::Less => ni += 1,
             std::cmp::Ordering::Greater => {
@@ -589,7 +662,8 @@ fn visit_unique_dirc_entries(
     find_raw_idx: impl Fn(&str) -> Option<usize>,
     mut on_entry: impl FnMut(usize, bool, (u32, u32), zidx_codec::GitDircEntry),
 ) -> Option<()> {
-    let (bytes, st) = zidx_codec::read_bounded_owner_regular_bytes(git_index, 256 << 20)?;
+    let (bytes, st) =
+        zidx_codec::read_bounded_owner_regular_bytes(git_index, 256 << 20)?;
     let ts = (st.mtime_sec as u32, st.mtime_nsec as u32);
     let mut seen = vec![false; num_raw];
     zidx_codec::visit_git_dirc_entries(&bytes, |rel, ent| {
@@ -609,71 +683,98 @@ fn compute_worktree_dirc_reusable(
     wt_paths: &zidx_codec::WorktreeGitPaths,
 ) -> Option<Vec<bool>> {
     let mut pair_old_fid = vec![u32::MAX; grouped_raw.len()];
-    visit_paired_old_new_files(old_idx, dirs, grouped_raw, raw_names, false, |ni, oi, of, item| {
-        if (of.flags & (FILE_FLAG_SYMLINK | FILE_FLAG_ALWAYS_SCAN)) == 0
-            && (item.extra_flags & FILE_FLAG_SYMLINK) == 0
-            && of.size == item.stamp.size
-            && of.size < (u32::MAX as u64)
-        {
-            pair_old_fid[ni] = oi as u32;
-        }
-    })?;
+    visit_paired_old_new_files(
+        old_idx,
+        dirs,
+        grouped_raw,
+        raw_names,
+        false,
+        |ni, oi, of, item| {
+            if (of.flags & (FILE_FLAG_SYMLINK | FILE_FLAG_ALWAYS_SCAN)) == 0
+                && (item.extra_flags & FILE_FLAG_SYMLINK) == 0
+                && of.size == item.stamp.size
+                && of.size < (u32::MAX as u64)
+            {
+                pair_old_fid[ni] = oi as u32;
+            }
+        },
+    )?;
     let old_files = old_idx.try_files()?;
     let find_raw_idx = |rel: &str| -> Option<usize> {
         let (drel, bname) = rel.rsplit_once('/').unwrap_or(("", rel));
-        let di = dirs.binary_search_by(|(d, _)| d.as_str().cmp(drel)).ok()? as u32;
-        grouped_raw.binary_search_by(|it| it.dir_idx.cmp(&di).then_with(|| it.basename(raw_names).cmp(bname))).ok()
+        let di =
+            dirs.binary_search_by(|(d, _)| d.as_str().cmp(drel)).ok()? as u32;
+        grouped_raw
+            .binary_search_by(|it| {
+                it.dir_idx
+                    .cmp(&di)
+                    .then_with(|| it.basename(raw_names).cmp(bname))
+            })
+            .ok()
     };
 
     let mut main_oids = vec![[0u8; 20]; grouped_raw.len()];
-    visit_unique_dirc_entries(&wt_paths.main_git_index, grouped_raw.len(), find_raw_idx, |ni, dup, ts, me| {
-        if dup {
-            main_oids[ni] = [0u8; 20];
-            return;
-        }
-        let oi = pair_old_fid[ni];
-        if oi != u32::MAX && me.oid != [0u8; 20] {
-            let of = &old_files[oi as usize];
-            if dirc_entry_matches(
-                &me,
-                ts,
-                (of.mtime_sec as u32, of.mtime_nsec),
-                (of.ctime_sec as u32, of.ctime_nsec),
-                of.size as u32,
-                of.ino as u32,
-            ) {
-                main_oids[ni] = me.oid;
+    visit_unique_dirc_entries(
+        &wt_paths.main_git_index,
+        grouped_raw.len(),
+        find_raw_idx,
+        |ni, dup, ts, me| {
+            if dup {
+                main_oids[ni] = [0u8; 20];
+                return;
             }
-        }
-    })?;
+            let oi = pair_old_fid[ni];
+            if oi != u32::MAX && me.oid != [0u8; 20] {
+                let of = &old_files[oi as usize];
+                if dirc_entry_matches(
+                    &me,
+                    ts,
+                    (of.mtime_sec as u32, of.mtime_nsec),
+                    (of.ctime_sec as u32, of.ctime_nsec),
+                    of.size as u32,
+                    of.ino as u32,
+                ) {
+                    main_oids[ni] = me.oid;
+                }
+            }
+        },
+    )?;
     drop(pair_old_fid);
 
     let mut dirc_reusable = vec![false; grouped_raw.len()];
-    visit_unique_dirc_entries(&wt_paths.wt_git_index, grouped_raw.len(), find_raw_idx, |ni, dup, ts, we| {
-        if dup {
-            dirc_reusable[ni] = false;
-            return;
-        }
-        let want_oid = main_oids[ni];
-        let st = &grouped_raw[ni].stamp;
-        if want_oid != [0u8; 20]
-            && we.oid == want_oid
-            && dirc_entry_matches(
-                &we,
-                ts,
-                (st.mtime_sec as u32, st.mtime_nsec as u32),
-                (st.ctime_sec as u32, st.ctime_nsec as u32),
-                st.size as u32,
-                st.ino as u32,
-            )
-        {
-            dirc_reusable[ni] = true;
-        }
-    })?;
+    visit_unique_dirc_entries(
+        &wt_paths.wt_git_index,
+        grouped_raw.len(),
+        find_raw_idx,
+        |ni, dup, ts, we| {
+            if dup {
+                dirc_reusable[ni] = false;
+                return;
+            }
+            let want_oid = main_oids[ni];
+            let st = &grouped_raw[ni].stamp;
+            if want_oid != [0u8; 20]
+                && we.oid == want_oid
+                && dirc_entry_matches(
+                    &we,
+                    ts,
+                    (st.mtime_sec as u32, st.mtime_nsec as u32),
+                    (st.ctime_sec as u32, st.ctime_nsec as u32),
+                    st.size as u32,
+                    st.ino as u32,
+                )
+            {
+                dirc_reusable[ni] = true;
+            }
+        },
+    )?;
     Some(dirc_reusable)
 }
 
-#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.unlikely.zrg_idx_build"))]
+#[cfg_attr(
+    target_os = "linux",
+    unsafe(link_section = ".text.unlikely.zrg_idx_build")
+)]
 #[inline(never)]
 fn try_match_incremental(
     old_idx: &LoadedIndex,
@@ -686,13 +787,23 @@ fn try_match_incremental(
     let mut reused_old_fid = vec![u32::MAX; grouped_raw.len()];
     let mut old_to_new_raw = vec![u32::MAX; old_files_len];
     let mut matched_files = 0usize;
-    visit_paired_old_new_files(old_idx, dirs, grouped_raw, raw_names, true, |ni, oi, of, item| {
-        if dirc_reusable.map_or_else(|| of.matches_stamp(&item.stamp, item.extra_flags), |dirc| dirc[ni]) {
-            reused_old_fid[ni] = oi as u32;
-            old_to_new_raw[oi] = ni as u32;
-            matched_files += 1;
-        }
-    })?;
+    visit_paired_old_new_files(
+        old_idx,
+        dirs,
+        grouped_raw,
+        raw_names,
+        true,
+        |ni, oi, of, item| {
+            if dirc_reusable.map_or_else(
+                || of.matches_stamp(&item.stamp, item.extra_flags),
+                |dirc| dirc[ni],
+            ) {
+                reused_old_fid[ni] = oi as u32;
+                old_to_new_raw[oi] = ni as u32;
+                matched_files += 1;
+            }
+        },
+    )?;
     let old_files = old_idx.try_files()?;
     if matched_files < old_files.len() / 2 {
         return None;
@@ -703,22 +814,28 @@ fn try_match_incremental(
     let (mut ci, mut prev_fid) = (0usize, 0usize);
     while ci < old_c2f.len() {
         let (fid, count) = zidx_codec::unpack_chunk_span(old_c2f[ci]);
-        if fid >= old_files.len() || fid + count > old_files.len() || fid < prev_fid {
+        if fid >= old_files.len()
+            || fid + count > old_files.len()
+            || fid < prev_fid
+        {
             return None;
         }
         prev_fid = fid;
         if count == 1 {
             let start_ci = ci as u32;
-            while ci < old_c2f.len() && zidx_codec::unpack_chunk_span(old_c2f[ci]) == (fid, 1) {
+            while ci < old_c2f.len()
+                && zidx_codec::unpack_chunk_span(old_c2f[ci]) == (fid, 1)
+            {
                 ci += 1;
             }
             let raw_idx = old_to_new_raw[fid];
             if raw_idx != u32::MAX {
-                raw_plans[raw_idx as usize] = ReusedRawPlan::ReusedSingleOrMulti {
-                    old_fid: fid as u32,
-                    old_c0: start_ci,
-                    old_cn: (ci as u32) - start_ci,
-                };
+                raw_plans[raw_idx as usize] =
+                    ReusedRawPlan::ReusedSingleOrMulti {
+                        old_fid: fid as u32,
+                        old_c0: start_ci,
+                        old_cn: (ci as u32) - start_ci,
+                    };
             }
         } else {
             let ni0 = old_to_new_raw[fid];
@@ -727,7 +844,8 @@ fn try_match_incremental(
                 && ni0_u + count <= grouped_raw.len()
                 && (1..count).all(|k| {
                     old_to_new_raw[fid + k] == ni0 + (k as u32)
-                        && grouped_raw[ni0_u + k].dir_idx == grouped_raw[ni0_u].dir_idx
+                        && grouped_raw[ni0_u + k].dir_idx
+                            == grouped_raw[ni0_u].dir_idx
                         && reused_old_fid[ni0_u + k] == (fid + k) as u32
                 });
             if intact {
@@ -737,7 +855,9 @@ fn try_match_incremental(
                     count: count as u32,
                 };
                 for k in 1..count {
-                    raw_plans[ni0_u + k] = ReusedRawPlan::ReusedSuperTail { old_fid: (fid + k) as u32 };
+                    raw_plans[ni0_u + k] = ReusedRawPlan::ReusedSuperTail {
+                        old_fid: (fid + k) as u32,
+                    };
                 }
             }
             ci += 1;
@@ -749,14 +869,17 @@ fn try_match_incremental(
             && matches!(raw_plans[ni_idx], ReusedRawPlan::ExtractFresh)
             && (old_files[ofid as usize].flags & FILE_FLAG_ALWAYS_SCAN) != 0
         {
-            raw_plans[ni_idx] = ReusedRawPlan::ReusedNoChunks { old_fid: ofid };
+            raw_plans[ni_idx] =
+                ReusedRawPlan::ReusedNoChunks { old_fid: ofid };
         }
     }
 
     let changed_raw_indices: Vec<usize> = raw_plans
         .iter()
         .enumerate()
-        .filter_map(|(i, p)| matches!(p, ReusedRawPlan::ExtractFresh).then_some(i))
+        .filter_map(|(i, p)| {
+            matches!(p, ReusedRawPlan::ExtractFresh).then_some(i)
+        })
         .collect();
     (changed_raw_indices.len() <= grouped_raw.len() / 2)
         .then_some(IncrementalMatch { raw_plans, changed_raw_indices })
@@ -794,14 +917,21 @@ fn scan_dir_slice(
             let mut oo = fs::OpenOptions::new();
             oo.read(true).custom_flags(
                 libc::O_DIRECTORY
-                    | if !follow_dir_meta && !drel.is_empty() { libc::O_NOFOLLOW } else { 0 },
+                    | if !follow_dir_meta && !drel.is_empty() {
+                        libc::O_NOFOLLOW
+                    } else {
+                        0
+                    },
             );
             match oo.open(&abs_dir) {
                 Ok(f) => f,
                 Err(e)
                     if e.kind() == io::ErrorKind::NotFound
                         || (!follow_dir_meta
-                            && matches!(e.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP))) =>
+                            && matches!(
+                                e.raw_os_error(),
+                                Some(libc::ENOTDIR | libc::ELOOP)
+                            )) =>
                 {
                     out.mut_dirs.insert(drel.clone());
                     continue;
@@ -817,57 +947,80 @@ fn scan_dir_slice(
         };
         let (mut dir_has_symlink, mut dir_had_err) = (false, false);
         let (mut dir_sd, mut dir_cand) = (Vec::new(), Vec::new());
-        let iter_res = zidx_vfs::for_each_dir_entry_fd(dir_file.as_raw_fd(), |cname, kind| {
-            let Ok(name_str) = cname.to_str() else {
-                out.non_utf8 = true;
-                return std::ops::ControlFlow::Continue::<()>(());
-            };
-            if name_str == ".git" {
-                if drel.is_empty() {
-                    return std::ops::ControlFlow::Continue(());
+        let iter_res = zidx_vfs::for_each_dir_entry_fd(
+            dir_file.as_raw_fd(),
+            |cname, kind| {
+                let Ok(name_str) = cname.to_str() else {
+                    out.non_utf8 = true;
+                    return std::ops::ControlFlow::Continue::<()>(());
+                };
+                if name_str == ".git" {
+                    if drel.is_empty() {
+                        return std::ops::ControlFlow::Continue(());
+                    }
+                    zidx_codec::collect_nested_git_rel_ignores(
+                        canon_root,
+                        &abs_dir,
+                        drel,
+                        &mut out.ig,
+                    );
                 }
-                zidx_codec::collect_nested_git_rel_ignores(canon_root, &abs_dir, drel, &mut out.ig);
-            }
-            child_rel.clear();
-            if !drel.is_empty() {
-                child_rel.push_str(drel);
-                child_rel.push('/');
-            }
-            child_rel.push_str(name_str);
-            if is_ignore_name(name_str)
-                && matches!(kind, zidx_vfs::DirEntryKind::Regular | zidx_vfs::DirEntryKind::Symlink)
-                && zidx_codec::is_clean_zidx_rel(&child_rel)
-            {
-                let child_abs = abs_dir.join(name_str);
-                if let Some(tm) = fs::metadata(&child_abs).ok().filter(|m| m.is_file()) {
-                    let applied = follow_dir_meta || matches!(observed_ignores.get(&child_abs), Some(Some(_)));
-                    let st = if applied || ignore::gitignore::open_safe_ignore_file(&child_abs).is_err() {
-                        StatStamp::from_meta(&tm)
-                    } else {
-                        StatStamp::STALE
-                    };
-                    out.ig.push((child_rel.clone(), true, st));
+                child_rel.clear();
+                if !drel.is_empty() {
+                    child_rel.push_str(drel);
+                    child_rel.push('/');
                 }
-            }
-            match kind {
-                zidx_vfs::DirEntryKind::Symlink => {
-                    dir_has_symlink = true;
-                    dir_cand.push((child_rel.clone(), true));
-                }
-                zidx_vfs::DirEntryKind::Dir => {
-                    if !visited_dirs_set.contains(child_rel.as_str()) {
-                        dir_sd.push(child_rel.clone());
+                child_rel.push_str(name_str);
+                if is_ignore_name(name_str)
+                    && matches!(
+                        kind,
+                        zidx_vfs::DirEntryKind::Regular
+                            | zidx_vfs::DirEntryKind::Symlink
+                    )
+                    && zidx_codec::is_clean_zidx_rel(&child_rel)
+                {
+                    let child_abs = abs_dir.join(name_str);
+                    if let Some(tm) =
+                        fs::metadata(&child_abs).ok().filter(|m| m.is_file())
+                    {
+                        let applied = follow_dir_meta
+                            || matches!(
+                                observed_ignores.get(&child_abs),
+                                Some(Some(_))
+                            );
+                        let st = if applied
+                            || ignore::gitignore::open_safe_ignore_file(
+                                &child_abs,
+                            )
+                            .is_err()
+                        {
+                            StatStamp::from_meta(&tm)
+                        } else {
+                            StatStamp::STALE
+                        };
+                        out.ig.push((child_rel.clone(), true, st));
                     }
                 }
-                zidx_vfs::DirEntryKind::Regular => {
-                    if !walked_files.contains(child_rel.as_str()) {
-                        dir_cand.push((child_rel.clone(), false));
+                match kind {
+                    zidx_vfs::DirEntryKind::Symlink => {
+                        dir_has_symlink = true;
+                        dir_cand.push((child_rel.clone(), true));
                     }
+                    zidx_vfs::DirEntryKind::Dir => {
+                        if !visited_dirs_set.contains(child_rel.as_str()) {
+                            dir_sd.push(child_rel.clone());
+                        }
+                    }
+                    zidx_vfs::DirEntryKind::Regular => {
+                        if !walked_files.contains(child_rel.as_str()) {
+                            dir_cand.push((child_rel.clone(), false));
+                        }
+                    }
+                    zidx_vfs::DirEntryKind::Other => {}
                 }
-                zidx_vfs::DirEntryKind::Other => {}
-            }
-            std::ops::ControlFlow::Continue(())
-        });
+                std::ops::ControlFlow::Continue(())
+            },
+        );
         if let Err(e) = iter_res {
             if e.kind() == io::ErrorKind::NotFound {
                 out.mut_dirs.insert(drel.clone());
@@ -877,14 +1030,16 @@ fn scan_dir_slice(
             }
         }
         if dir_had_err && out.err_paths.len() < 64 {
-            out.err_paths.push(abs_dir.clone());
+            out.err_paths.push(abs_dir);
         }
         if dir_has_symlink {
             out.sym_parents.push(drel.clone());
         }
         if walk_stamp.ino != 0
             && !dir_had_err
-            && dir_file.metadata().is_ok_and(|pm| StatStamp::from_meta(&pm) == *walk_stamp)
+            && dir_file
+                .metadata()
+                .is_ok_and(|pm| StatStamp::from_meta(&pm) == *walk_stamp)
         {
             out.sd.extend(dir_sd);
             out.cand.extend(dir_cand);
@@ -896,7 +1051,12 @@ fn scan_dir_slice(
 }
 
 impl DirScan {
-    fn absorb(&mut self, part: DirScan, include_sym_parents: bool, keep_sd: impl Fn(&str) -> bool) {
+    fn absorb(
+        &mut self,
+        part: DirScan,
+        include_sym_parents: bool,
+        keep_sd: impl Fn(&str) -> bool,
+    ) {
         self.ig.extend(part.ig);
         self.sd.extend(part.sd.into_iter().filter(|d| keep_sd(d)));
         self.cand.extend(part.cand);
@@ -914,7 +1074,8 @@ impl DirScan {
     }
 
     fn sort_dedup_ignores(&mut self) {
-        self.ig.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.ino.cmp(&a.2.ino)));
+        self.ig
+            .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.2.ino.cmp(&a.2.ino)));
         self.ig.dedup_by(|a, b| a.0 == b.0);
     }
 
@@ -934,13 +1095,22 @@ fn run_dir_scan(
     scan: &mut DirScan,
 ) {
     if dirs.len() < 128 || worker_threads <= 1 {
-        let part = scan_dir_slice(canon_root, dirs, false, visited_dirs_set, walked_files, observed_ignores);
+        let part = scan_dir_slice(
+            canon_root,
+            dirs,
+            false,
+            visited_dirs_set,
+            walked_files,
+            observed_ignores,
+        );
         scan.absorb(part, true, |_| true);
         return;
     }
     let d_workers = worker_threads.min(8).min(dirs.len().div_ceil(32).max(1));
-    let chunks: Vec<&[(String, StatStamp)]> = dirs.chunks(dirs.len().div_ceil(d_workers)).collect();
-    let slots: Vec<Mutex<DirScan>> = (0..chunks.len()).map(|_| Mutex::new(DirScan::default())).collect();
+    let chunks: Vec<&[(String, StatStamp)]> =
+        dirs.chunks(dirs.len().div_ceil(d_workers)).collect();
+    let slots: Vec<Mutex<DirScan>> =
+        (0..chunks.len()).map(|_| Mutex::new(DirScan::default())).collect();
     let next_c = AtomicUsize::new(0);
     run_scoped_workers(chunks.len(), 256 * 1024, || {
         loop {
@@ -948,8 +1118,14 @@ fn run_dir_scan(
             if ci >= chunks.len() {
                 break;
             }
-            *slots[ci].lock().unwrap() =
-                scan_dir_slice(canon_root, chunks[ci], false, visited_dirs_set, walked_files, observed_ignores);
+            *slots[ci].lock().unwrap() = scan_dir_slice(
+                canon_root,
+                chunks[ci],
+                false,
+                visited_dirs_set,
+                walked_files,
+                observed_ignores,
+            );
         }
     });
     for sl in slots {
@@ -966,15 +1142,16 @@ struct WalkedRepoEntries {
     saw_nested_git: bool,
     saw_non_utf8: bool,
     saw_walk_errors: bool,
-    saw_multi_hardlink: bool,
 }
 
-fn walk_repo_entries(canon_root: &Path, worker_threads: usize) -> WalkedRepoEntries {
+fn walk_repo_entries(
+    canon_root: &Path,
+    worker_threads: usize,
+) -> WalkedRepoEntries {
     let saw_nested_git = Arc::new(AtomicBool::new(false));
     let saw_nested_flt = Arc::clone(&saw_nested_git);
     let saw_non_utf8 = AtomicBool::new(false);
     let saw_walk_errors = AtomicBool::new(false);
-    let saw_multi_hardlink = AtomicBool::new(false);
 
     let mut wb = index_exec::build_repo_ignore_walk(canon_root, false, false);
     wb.threads(worker_threads);
@@ -991,11 +1168,12 @@ fn walk_repo_entries(canon_root: &Path, worker_threads: usize) -> WalkedRepoEntr
     let dirs_mu: Mutex<Vec<(String, StatStamp)>> = Mutex::new(Vec::new());
     let files_mu: Mutex<Vec<(String, StatStamp)>> = Mutex::new(Vec::new());
     let err_paths_mu: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-    let (err_ref, non_utf8_ref, walk_err_ref, link_ref) =
-        (&err_paths_mu, &saw_non_utf8, &saw_walk_errors, &saw_multi_hardlink);
+    let (err_ref, non_utf8_ref, walk_err_ref) =
+        (&err_paths_mu, &saw_non_utf8, &saw_walk_errors);
 
-    let root_git_before =
-        fs::symlink_metadata(canon_root.join(".git")).ok().map(|m| StatStamp::from_meta(&m));
+    let root_git_before = fs::symlink_metadata(canon_root.join(".git"))
+        .ok()
+        .map(|m| StatStamp::from_meta(&m));
     let ig_obs_guard = ignore::gitignore::WalkIgnoreObserverGuard::start();
     wb.build_parallel().run(|| {
         let mut local = LocalWalkCollector {
@@ -1013,9 +1191,13 @@ fn walk_repo_entries(canon_root: &Path, worker_threads: usize) -> WalkedRepoEntr
                     return WalkState::Continue;
                 }
             };
-            let Some(ft) = dent.file_type() else { return WalkState::Continue };
+            let Some(ft) = dent.file_type() else {
+                return WalkState::Continue;
+            };
             let path = dent.path();
-            let Ok(rel) = path.strip_prefix(canon_root) else { return WalkState::Continue };
+            let Ok(rel) = path.strip_prefix(canon_root) else {
+                return WalkState::Continue;
+            };
             let Some(rel_str) = rel.to_str() else {
                 non_utf8_ref.store(true, Ordering::Relaxed);
                 return WalkState::Continue;
@@ -1037,9 +1219,6 @@ fn walk_repo_entries(canon_root: &Path, worker_threads: usize) -> WalkedRepoEntr
             if ft.is_dir() {
                 local.dirs.push((rel_str.to_owned(), stamp));
             } else if ft.is_file() {
-                if meta.nlink() > 1 {
-                    link_ref.store(true, Ordering::Relaxed);
-                }
                 local.files.push((rel_str.to_owned(), stamp));
             }
             WalkState::Continue
@@ -1055,7 +1234,8 @@ fn walk_repo_entries(canon_root: &Path, worker_threads: usize) -> WalkedRepoEntr
 
     let mut dirs = dirs_mu.into_inner().unwrap();
     let raw_files = files_mu.into_inner().unwrap();
-    let mut known_dir_names: HashSet<String> = dirs.iter().map(|(d, _)| d.clone()).collect();
+    let mut known_dir_names: HashSet<String> =
+        dirs.iter().map(|(d, _)| d.clone()).collect();
     for (rel_path, _) in &raw_files {
         let par = rel_path.rsplit_once('/').map_or("", |(p, _)| p);
         if known_dir_names.insert(par.to_owned()) {
@@ -1074,7 +1254,6 @@ fn walk_repo_entries(canon_root: &Path, worker_threads: usize) -> WalkedRepoEntr
         saw_nested_git: saw_nested_git.load(Ordering::Relaxed),
         saw_non_utf8: saw_non_utf8.load(Ordering::Relaxed),
         saw_walk_errors: saw_walk_errors.load(Ordering::Relaxed),
-        saw_multi_hardlink: saw_multi_hardlink.load(Ordering::Relaxed),
     }
 }
 
@@ -1090,22 +1269,36 @@ struct PreparedRepoScan {
     flags: BuildFlags,
 }
 
-fn prepare_repo_scan(canon_root: &Path, worker_threads: usize) -> PreparedRepoScan {
-    let pre_walk_root_ext_hash = zidx_codec::compute_external_ignore_hash(canon_root);
+fn prepare_repo_scan(
+    canon_root: &Path,
+    worker_threads: usize,
+) -> PreparedRepoScan {
+    let pre_walk_root_ext_hash =
+        zidx_codec::compute_external_ignore_hash(canon_root);
     let mut ext_ignore_hash = pre_walk_root_ext_hash;
     let mut walked = walk_repo_entries(canon_root, worker_threads);
 
-    let visited_dirs_set: HashSet<String> = walked.dirs.iter().map(|(d, _)| d.clone()).collect();
+    let visited_dirs_set: HashSet<String> =
+        walked.dirs.iter().map(|(d, _)| d.clone()).collect();
     let mut scan = DirScan::default();
     match fs::metadata(canon_root.join(".git/info/exclude")) {
-        Ok(m) if m.is_file() => scan.ig.push((".git/info/exclude".to_owned(), true, StatStamp::from_meta(&m))),
-        _ => scan.ig.push((".git/info/exclude".to_owned(), false, StatStamp::ZERO)),
+        Ok(m) if m.is_file() => scan.ig.push((
+            ".git/info/exclude".to_owned(),
+            true,
+            StatStamp::from_meta(&m),
+        )),
+        _ => scan.ig.push((
+            ".git/info/exclude".to_owned(),
+            false,
+            StatStamp::ZERO,
+        )),
     }
     if walked.root_git_changed {
         scan.mut_dirs.insert(String::new());
     }
 
-    let walked_files: HashSet<&str, FxBuildHasher> = walked.raw_files.iter().map(|(p, _)| p.as_str()).collect();
+    let walked_files: HashSet<&str, FxBuildHasher> =
+        walked.raw_files.iter().map(|(p, _)| p.as_str()).collect();
     run_dir_scan(
         canon_root,
         &walked.dirs,
@@ -1115,7 +1308,9 @@ fn prepare_repo_scan(canon_root: &Path, worker_threads: usize) -> PreparedRepoSc
         &walked.observed_ignores,
         &mut scan,
     );
-    if walked.root_git_changed || zidx_codec::did_observed_ignores_race(&walked.observed_ignores) {
+    if walked.root_git_changed
+        || zidx_codec::did_observed_ignores_race(&walked.observed_ignores)
+    {
         scan.poison_git_exclude();
     } else {
         scan.sort_dedup_ignores();
@@ -1123,11 +1318,12 @@ fn prepare_repo_scan(canon_root: &Path, worker_threads: usize) -> PreparedRepoSc
 
     let sym_outcome = inspect_repo_symlinks(canon_root, &scan.sym_parents);
     walked.saw_nested_git |= sym_outcome.saw_nested_git;
-    let follow_ready =
-        sym_outcome.unsafe_parent_dirs.is_empty() && sym_outcome.unsafe_symlink_dirs.is_empty();
+    let follow_ready = sym_outcome.unsafe_parent_dirs.is_empty()
+        && sym_outcome.unsafe_symlink_dirs.is_empty();
 
     let mut follow_only_dir_set: HashSet<String> = HashSet::new();
-    let mut follow_unsafe_dir_set: HashSet<String> = sym_outcome.unsafe_parent_dirs;
+    let mut follow_unsafe_dir_set: HashSet<String> =
+        sym_outcome.unsafe_parent_dirs;
     let mut extra_sym_dirs: Vec<(String, StatStamp)> = Vec::new();
     for (sd_rel, sd_st) in sym_outcome.sym_dirs {
         if !visited_dirs_set.contains(sd_rel.as_str()) {
@@ -1137,25 +1333,39 @@ fn prepare_repo_scan(canon_root: &Path, worker_threads: usize) -> PreparedRepoSc
         }
     }
     if !extra_sym_dirs.is_empty() {
-        let part =
-            scan_dir_slice(canon_root, &extra_sym_dirs, true, &visited_dirs_set, &walked_files, &walked.observed_ignores);
+        let part = scan_dir_slice(
+            canon_root,
+            &extra_sym_dirs,
+            true,
+            &visited_dirs_set,
+            &walked_files,
+            &walked.observed_ignores,
+        );
         scan.absorb(part, false, |d| !follow_only_dir_set.contains(d));
         scan.sort_dedup_ignores();
     }
 
-    let nested_drels = zidx_codec::extract_nested_git_drels(scan.ig.iter().map(|(s, _, _)| s.as_str()));
+    let nested_drels = zidx_codec::extract_nested_git_drels(
+        scan.ig.iter().map(|(s, _, _)| s.as_str()),
+    );
     if !nested_drels.is_empty() {
         walked.saw_nested_git = true;
-        ext_ignore_hash = zidx_codec::mix_nested_external_ignores(ext_ignore_hash, canon_root, &nested_drels);
+        ext_ignore_hash = zidx_codec::mix_nested_external_ignores(
+            ext_ignore_hash,
+            canon_root,
+            &nested_drels,
+        );
     }
-    if zidx_codec::compute_external_ignore_hash(canon_root) != pre_walk_root_ext_hash
+    if zidx_codec::compute_external_ignore_hash(canon_root)
+        != pre_walk_root_ext_hash
         || zidx_codec::did_observed_ignores_race(&walked.observed_ignores)
     {
         scan.poison_git_exclude();
     }
 
     drop(walked_files);
-    let (mut dirs, raw_files, mut sym_files) = (walked.dirs, walked.raw_files, Vec::new());
+    let (mut dirs, raw_files, mut sym_files) =
+        (walked.dirs, walked.raw_files, Vec::new());
     for (usd_rel, usd_st) in sym_outcome.unsafe_symlink_dirs {
         follow_unsafe_dir_set.insert(usd_rel.clone());
         if !visited_dirs_set.contains(usd_rel.as_str()) {
@@ -1177,53 +1387,97 @@ fn prepare_repo_scan(canon_root: &Path, worker_threads: usize) -> PreparedRepoSc
     dirs.sort_by(|a, b| a.0.cmp(&b.0));
     dirs.dedup_by(|a, b| a.0 == b.0);
 
-    let (wl_dot_dirs, wl_dot_files) =
-        collect_whitelisted_dot_entries(
-            canon_root,
-            &dirs,
-            raw_files.iter().chain(&sym_files).map(|(p, _)| p.as_str()),
-            !scan.sym_parents.is_empty(),
-        );
+    let (wl_dot_dirs, wl_dot_files) = collect_whitelisted_dot_entries(
+        canon_root,
+        &dirs,
+        raw_files.iter().chain(&sym_files).map(|(p, _)| p.as_str()),
+        !scan.sym_parents.is_empty(),
+    );
     let dir_flags: Vec<u32> = dirs
         .iter()
         .map(|(drel, _)| {
-            let hid = rel_has_dot_component(drel) && !wl_dot_dirs.contains(drel.as_str());
+            let hid = rel_has_dot_component(drel)
+                && !wl_dot_dirs.contains(drel.as_str());
             (if hid { DIR_LEN_FLAG_HIDDEN_DEFAULT } else { 0 })
-                | (if follow_only_dir_set.contains(drel.as_str()) { DIR_LEN_FLAG_FOLLOW_ONLY } else { 0 })
-                | (if follow_unsafe_dir_set.contains(drel.as_str()) { DIR_LEN_FLAG_FOLLOW_UNSAFE } else { 0 })
+                | (if follow_only_dir_set.contains(drel.as_str()) {
+                    DIR_LEN_FLAG_FOLLOW_ONLY
+                } else {
+                    0
+                })
+                | (if follow_unsafe_dir_set.contains(drel.as_str()) {
+                    DIR_LEN_FLAG_FOLLOW_UNSAFE
+                } else {
+                    0
+                })
         })
         .collect();
-    let dir_index_map: HashMap<&str, u32> =
-        dirs.iter().enumerate().map(|(i, (drel, _))| (drel.as_str(), i as u32)).collect();
+    let dir_index_map: HashMap<&str, u32> = dirs
+        .iter()
+        .enumerate()
+        .map(|(i, (drel, _))| (drel.as_str(), i as u32))
+        .collect();
 
     let num_files = raw_files.len() + sym_files.len();
-    let mut raw_names: Vec<u8> = Vec::with_capacity(num_files.saturating_mul(16));
+    let mut raw_names: Vec<u8> =
+        Vec::with_capacity(num_files.saturating_mul(16));
     let mut grouped_raw: Vec<RawFileItem> = Vec::with_capacity(num_files);
-    let tagged = |sym: bool| move |(rel, st): (String, StatStamp)| (rel, st, sym);
-    for (rel_path, stamp, is_symlink) in raw_files.into_iter().map(tagged(false)).chain(sym_files.into_iter().map(tagged(true))) {
-        let (parent_str, base_str) = rel_path.rsplit_once('/').unwrap_or(("", rel_path.as_str()));
+    let tagged =
+        |sym: bool| move |(rel, st): (String, StatStamp)| (rel, st, sym);
+    for (rel_path, stamp, is_symlink) in raw_files
+        .into_iter()
+        .map(tagged(false))
+        .chain(sym_files.into_iter().map(tagged(true)))
+    {
+        let (parent_str, base_str) =
+            rel_path.rsplit_once('/').unwrap_or(("", rel_path.as_str()));
         let Some(&dir_idx) = dir_index_map.get(parent_str) else { continue };
-        let file_hidden = rel_has_dot_component(&rel_path) && !wl_dot_files.contains(rel_path.as_str());
-        let dir_hid = (dir_flags[dir_idx as usize] & DIR_LEN_FLAG_HIDDEN_DEFAULT) != 0;
-        let extra_flags = (if file_hidden { FILE_FLAG_HIDDEN_DEFAULT } else { 0 })
-            | (if dir_hid { FILE_FLAG_IN_HIDDEN_DIR } else { 0 })
-            | (if is_symlink { FILE_FLAG_SYMLINK } else { 0 });
+        let file_hidden = rel_has_dot_component(&rel_path)
+            && !wl_dot_files.contains(rel_path.as_str());
+        let dir_hid =
+            (dir_flags[dir_idx as usize] & DIR_LEN_FLAG_HIDDEN_DEFAULT) != 0;
+        let extra_flags =
+            (if file_hidden { FILE_FLAG_HIDDEN_DEFAULT } else { 0 })
+                | (if dir_hid { FILE_FLAG_IN_HIDDEN_DIR } else { 0 })
+                | match (is_symlink, stamp.multi_hardlink) {
+                    (true, _) => FILE_FLAG_SYMLINK,
+                    (false, true) => FILE_FLAG_MULTI_HARDLINK,
+                    (false, false) => 0,
+                };
         let name_off = raw_names.len() as u32;
         raw_names.extend_from_slice(base_str.as_bytes());
-        grouped_raw.push(RawFileItem { dir_idx, name_off, name_len: base_str.len() as u32, extra_flags, stamp });
+        grouped_raw.push(RawFileItem {
+            dir_idx,
+            name_off,
+            name_len: base_str.len() as u32,
+            extra_flags,
+            stamp,
+        });
     }
-    grouped_raw.sort_by(|a, b| a.dir_idx.cmp(&b.dir_idx).then_with(|| a.basename(&raw_names).cmp(b.basename(&raw_names))));
-    grouped_raw.dedup_by(|a, b| a.dir_idx == b.dir_idx && a.basename(&raw_names) == b.basename(&raw_names));
+    grouped_raw.sort_by(|a, b| {
+        a.dir_idx
+            .cmp(&b.dir_idx)
+            .then_with(|| a.basename(&raw_names).cmp(b.basename(&raw_names)))
+    });
+    grouped_raw.dedup_by(|a, b| {
+        a.dir_idx == b.dir_idx
+            && a.basename(&raw_names) == b.basename(&raw_names)
+    });
 
-    let (mut cand_sf, mut sym_sf, mut sym_sd) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut cand_sf, mut sym_sf, mut sym_sd) =
+        (Vec::new(), Vec::new(), Vec::new());
     for (crel, is_sym) in scan.cand {
         if dir_index_map.contains_key(crel.as_str()) {
             continue;
         }
-        let (cpar, cbase) = crel.rsplit_once('/').unwrap_or(("", crel.as_str()));
+        let (cpar, cbase) =
+            crel.rsplit_once('/').unwrap_or(("", crel.as_str()));
         if let Some(&cdi) = dir_index_map.get(cpar)
             && grouped_raw
-                .binary_search_by(|it| it.dir_idx.cmp(&cdi).then_with(|| it.basename(&raw_names).cmp(cbase)))
+                .binary_search_by(|it| {
+                    it.dir_idx
+                        .cmp(&cdi)
+                        .then_with(|| it.basename(&raw_names).cmp(cbase))
+                })
                 .is_ok()
         {
             continue;
@@ -1256,7 +1510,12 @@ fn prepare_repo_scan(canon_root: &Path, worker_threads: usize) -> PreparedRepoSc
     drop(dir_index_map);
 
     let (mut skipped_dirs, mut skipped_files, late_parents) =
-        index_exec::verify_genuinely_ignored_candidates(canon_root, scan.sd, cand_sf, &follow_only_dir_set);
+        index_exec::verify_genuinely_ignored_candidates(
+            canon_root,
+            scan.sd,
+            cand_sf,
+            &follow_only_dir_set,
+        );
     skipped_dirs.extend(sym_sd);
     skipped_files.extend(sym_sf);
     scan.mut_dirs.extend(late_parents);
@@ -1291,17 +1550,22 @@ fn prepare_repo_scan(canon_root: &Path, worker_threads: usize) -> PreparedRepoSc
             saw_nested_git: walked.saw_nested_git,
             saw_non_utf8: walked.saw_non_utf8 || scan.non_utf8,
             saw_walk_errors: walked.saw_walk_errors || scan.walk_err,
-            no_multi_hardlink: !walked.saw_multi_hardlink,
             ext_ignore_hash,
         },
     }
 }
 
-pub(crate) fn build_index_for_root(canon_root: &Path, threads: usize) -> anyhow::Result<()> {
+pub(crate) fn build_index_for_root(
+    canon_root: &Path,
+    threads: usize,
+) -> anyhow::Result<()> {
     build_index_for_root_opts(canon_root, threads, false)
 }
 
-#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.unlikely.zrg_idx_build"))]
+#[cfg_attr(
+    target_os = "linux",
+    unsafe(link_section = ".text.unlikely.zrg_idx_build")
+)]
 #[inline(never)]
 pub(crate) fn build_index_for_root_opts(
     canon_root: &Path,
@@ -1311,7 +1575,11 @@ pub(crate) fn build_index_for_root_opts(
     let dir = cache_dir();
     super::ensure_private_cache_dir(&dir)?;
 
-    let Some(_lock_file) = zidx_vfs::acquire_or_adopt_flock(&lock_file_path(canon_root), wait_lock)? else {
+    let Some(_lock_file) = zidx_vfs::acquire_or_adopt_flock(
+        &lock_file_path(canon_root),
+        wait_lock,
+    )?
+    else {
         return Ok(());
     };
 
@@ -1320,7 +1588,9 @@ pub(crate) fn build_index_for_root_opts(
 
     let num_raw = prep.grouped_raw.len();
     let mut str_pool: Vec<u8> = Vec::with_capacity(num_raw * 18 + 4096);
-    let canon_str = canon_root.to_str().ok_or_else(|| anyhow::anyhow!("non-UTF8 root path"))?;
+    let canon_str = canon_root
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("non-UTF8 root path"))?;
     let (root_off, root_len) = push_cstr(&mut str_pool, canon_str);
 
     let mut disk_dirs: Vec<DiskDirRec> = prep
@@ -1343,11 +1613,15 @@ pub(crate) fn build_index_for_root_opts(
         })
         .collect();
 
-    // Front-pack `ignore_files`, `skipped_dirs`, and `skipped_files` into `core_pool`
-    // ahead of file basenames so warm queries read ~8 KiB instead of 50k+ basenames.
-    let (disk_ig, disk_sd, disk_sf) =
-        append_aux_pools(&mut str_pool, &prep.ignore_files, &prep.skipped_dirs, &prep.skipped_files);
-    let core_pool_end = str_pool.len();
+    // Front-pack `ignore_files`, `skipped_dirs`, and `skipped_files` ahead of file basenames so
+    // warm queries fault ~8 KiB of strings instead of 50k+ basenames.
+    let (disk_ig, disk_sd, disk_sf) = append_aux_pools(
+        &mut str_pool,
+        &prep.ignore_files,
+        &prep.skipped_dirs,
+        &prep.skipped_files,
+    );
+    let aux_pool_end = str_pool.len();
 
     let final_path = index_file_path(canon_root);
     let tmp_path = tmp_artifact_path(&dir, &hash_root(canon_root), "zidx");
@@ -1377,22 +1651,41 @@ pub(crate) fn build_index_for_root_opts(
     } else {
         zidx_codec::resolve_linked_worktree(canon_root).and_then(|wt_paths| {
             let main_idx = load_index(&wt_paths.main_root)?;
-            let dirc = compute_worktree_dirc_reusable(&main_idx, &prep.dirs, &prep.grouped_raw, &prep.raw_names, &wt_paths)?;
+            let dirc = compute_worktree_dirc_reusable(
+                &main_idx,
+                &prep.dirs,
+                &prep.grouped_raw,
+                &prep.raw_names,
+                &wt_paths,
+            )?;
             Some((main_idx, Some(dirc)))
         })
     };
 
     let mut wrote_incremental = false;
-    if let Some((mut seed_idx, dirc_opt)) = seed_pair
-        && let Some(inc) =
-            try_match_incremental(&seed_idx, &prep.dirs, &prep.grouped_raw, &prep.raw_names, dirc_opt.as_deref())
+    if let Some((seed_idx, dirc_opt)) = seed_pair
+        && let Some(inc) = try_match_incremental(
+            &seed_idx,
+            &prep.dirs,
+            &prep.grouped_raw,
+            &prep.raw_names,
+            dirc_opt.as_deref(),
+        )
     {
         drop(dirc_opt);
-        if execute_incremental_write(&mut meta_ctx, &mut seed_idx, inc, ectx, &prep.grouped_raw).is_ok() {
+        if execute_incremental_write(
+            &mut meta_ctx,
+            &seed_idx,
+            inc,
+            ectx,
+            &prep.grouped_raw,
+        )
+        .is_ok()
+        {
             wrote_incremental = true;
         } else {
             let _ = fs::remove_file(&tmp_path);
-            meta_ctx.str_pool.truncate(core_pool_end);
+            meta_ctx.str_pool.truncate(aux_pool_end);
             for d in meta_ctx.disk_dirs.iter_mut() {
                 d.first_file = 0;
                 d.num_files = 0;
@@ -1400,11 +1693,21 @@ pub(crate) fn build_index_for_root_opts(
         }
     }
 
-    if !wrote_incremental && let Err(err) = execute_full_write(&mut meta_ctx, ectx, &prep.grouped_raw) {
+    if !wrote_incremental
+        && let Err(err) =
+            execute_full_write(&mut meta_ctx, ectx, &prep.grouped_raw)
+    {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
     }
-    finalize_published_index(&tmp_path, &final_path, &dir, canon_root, prep.flags.saw_walk_errors, &prep.err_paths)?;
+    finalize_published_index(
+        &tmp_path,
+        &final_path,
+        &dir,
+        canon_root,
+        prep.flags.saw_walk_errors,
+        &prep.err_paths,
+    )?;
     Ok(())
 }
 
@@ -1424,33 +1727,54 @@ fn execute_full_write(
             }
         })
         .sum();
-    let est_bitmap_words = chunk_upper.div_ceil(64);
     let mut disk_files: Vec<DiskFileRec> = Vec::with_capacity(num_raw);
     let mut chunk_to_file: Vec<u32> = Vec::with_capacity(num_raw / 2 + 16);
     let mut sc_packer = SuperchunkPacker::default();
-    let mut shards: [MergeShard<PostingAccum>; MERGE_SHARDS] = Default::default();
+    let mut shards: [MergeShard<PostingAccum>; MERGE_SHARDS] =
+        Default::default();
     let spans: RefCell<Vec<ChunkSpan>> = RefCell::new(Vec::new());
 
-    run_batched_extraction(ectx, num_raw, |idx| &grouped_raw[idx], |raw_i, item, ext| {
-        if !ext.include_file {
-            return;
-        }
-        let file_id = append_disk_file(
-            &mut disk_files,
-            meta_ctx.disk_dirs,
-            meta_ctx.str_pool,
-            item,
-            ectx.raw_names,
-            ext.flags,
-        );
-        sc_packer.assign_file_chunks(file_id, item.dir_idx, item.stamp.size, ext, &mut chunk_to_file, |chunk_id, k| {
-            spans.borrow_mut().push((raw_i, chunk_id, k));
-        });
-    }, |base, batch| {
-        merge_batch(&mut shards, &mut spans.borrow_mut(), (base, batch), ectx.worker_threads, PostingAccum::new, |acc, cid| {
-            acc.push(cid, est_bitmap_words, chunk_upper)
-        });
-    })?;
+    run_batched_extraction(
+        ectx,
+        num_raw,
+        |idx| &grouped_raw[idx],
+        |raw_i, item, ext| {
+            if !ext.include_file {
+                return;
+            }
+            let file_id = append_disk_file(
+                &mut disk_files,
+                meta_ctx.disk_dirs,
+                meta_ctx.str_pool,
+                item,
+                ectx.raw_names,
+                ext.flags,
+            );
+            sc_packer.assign_file_chunks(
+                file_id,
+                item.dir_idx,
+                item.stamp.size,
+                ext,
+                &mut chunk_to_file,
+                |chunk_id, k| {
+                    spans.borrow_mut().push((raw_i, chunk_id, k));
+                },
+            );
+        },
+        |base, batch| {
+            merge_batch(
+                &mut shards,
+                &mut spans.borrow_mut(),
+                (base, batch),
+                ectx.worker_threads,
+                PostingAccum::new,
+                |acc, cid| {
+                    acc.push(cid, chunk_upper);
+                    Ok(())
+                },
+            );
+        },
+    )?;
     if let Some(err) = shards.iter_mut().find_map(|sh| sh.err.take()) {
         return Err(err);
     }
@@ -1458,15 +1782,27 @@ fn execute_full_write(
         meta_ctx.str_pool.push(0);
     }
 
-    let mut sorted_keys: Vec<u32> = shards.iter().flat_map(|sh| sh.map.keys().copied()).collect();
+    let mut sorted_keys =
+        Vec::with_capacity(shards.iter().map(|sh| sh.map.len()).sum());
+    for sh in &shards {
+        sorted_keys.extend(sh.map.keys().copied());
+    }
     sorted_keys.sort_unstable();
-    meta_ctx.write_index_with_postings(&disk_files, &chunk_to_file, sorted_keys.len(), |pw| {
-        let mut scratch_bits = Vec::new();
-        for &tri in &sorted_keys {
-            shards[shard_of(tri)].map.remove(&tri).unwrap().emit_into(tri, pw, &mut scratch_bits)?;
-        }
-        Ok(())
-    })
+    meta_ctx.write_index_with_postings(
+        &disk_files,
+        &chunk_to_file,
+        sorted_keys.len(),
+        |pw| {
+            for &tri in &sorted_keys {
+                shards[shard_of(tri)]
+                    .map
+                    .remove(&tri)
+                    .unwrap()
+                    .emit_into(tri, pw)?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// `(batch item index, chunk id, chunk index within file)` in chunk-id order.
@@ -1478,7 +1814,9 @@ struct MergeShard<A> {
 }
 
 impl<A> Default for MergeShard<A> {
-    fn default() -> Self { Self { map: HashMap::default(), err: None } }
+    fn default() -> Self {
+        Self { map: HashMap::default(), err: None }
+    }
 }
 
 /// Folds one extraction batch into the per-shard posting accumulators, one worker per shard.
@@ -1490,7 +1828,8 @@ fn merge_batch<A: Send>(
     new: impl Fn() -> A + Sync,
     push: impl Fn(&mut A, u32) -> anyhow::Result<()> + Sync,
 ) {
-    let slots: Vec<Mutex<&mut MergeShard<A>>> = shards.iter_mut().map(Mutex::new).collect();
+    let slots: Vec<Mutex<&mut MergeShard<A>>> =
+        shards.iter_mut().map(Mutex::new).collect();
     let next = AtomicUsize::new(0);
     let spans_ref: &[ChunkSpan] = spans;
     run_scoped_workers(worker_threads.min(MERGE_SHARDS), 256 * 1024, || {
@@ -1500,7 +1839,10 @@ fn merge_batch<A: Send>(
             let shard = &mut **slot.lock().unwrap();
             for &(item_i, chunk_id, k) in spans_ref {
                 for &tri in batch[item_i - base].chunk_tris(k, si) {
-                    if let Err(err) = push(shard.map.entry(tri).or_insert_with(&new), chunk_id) {
+                    if let Err(err) = push(
+                        shard.map.entry(tri).or_insert_with(&new),
+                        chunk_id,
+                    ) {
                         shard.err.get_or_insert(err);
                     }
                 }
@@ -1518,7 +1860,13 @@ struct DeltaPosting {
 }
 
 impl DeltaPosting {
-    fn new() -> Self { Self { doc_freq: 0, enc: zidx_codec::PostingStreamEncoder::new(), bytes: Vec::new() } }
+    fn new() -> Self {
+        Self {
+            doc_freq: 0,
+            enc: zidx_codec::PostingStreamEncoder::new(),
+            bytes: Vec::new(),
+        }
+    }
 
     #[inline]
     fn push(&mut self, cid: u32) {
@@ -1531,9 +1879,13 @@ impl DeltaPosting {
 
 enum PostingBuf {
     /// Certain to be emitted as a stop trigram: only the distinct-chunk count still matters.
-    Stop { last: u32 },
-    Stream { enc: zidx_codec::PostingStreamEncoder, bytes: Vec<u8> },
-    Bitmap(Vec<u64>),
+    Stop {
+        last: u32,
+    },
+    Stream {
+        enc: zidx_codec::PostingStreamEncoder,
+        bytes: Vec<u8>,
+    },
 }
 
 struct PostingAccum {
@@ -1546,24 +1898,23 @@ impl PostingAccum {
     fn new() -> Self {
         Self {
             doc_freq: 0,
-            buf: PostingBuf::Stream { enc: zidx_codec::PostingStreamEncoder::new(), bytes: Vec::new() },
+            buf: PostingBuf::Stream {
+                enc: zidx_codec::PostingStreamEncoder::new(),
+                bytes: Vec::new(),
+            },
         }
     }
 
     #[inline]
-    fn push(&mut self, cid: u32, est_bitmap_words: usize, chunk_upper: usize) -> anyhow::Result<()> {
-        if !matches!(self.buf, PostingBuf::Stop { .. })
-            && zidx_codec::is_certain_stop_trigram(self.doc_freq as usize, cid as usize + 1, chunk_upper)
+    fn push(&mut self, cid: u32, chunk_upper: usize) {
+        if let PostingBuf::Stream { ref enc, .. } = self.buf
+            && zidx_codec::is_certain_stop_trigram(
+                self.doc_freq as usize,
+                cid as usize + 1,
+                chunk_upper,
+            )
         {
-            let last = match self.buf {
-                PostingBuf::Stream { ref enc, .. } => enc.last_cid(),
-                PostingBuf::Bitmap(ref bits) => bits
-                    .iter()
-                    .rposition(|&w| w != 0)
-                    .map_or(0, |i| (i as u32) * 64 + 63 - bits[i].leading_zeros()),
-                PostingBuf::Stop { last } => last,
-            };
-            self.buf = PostingBuf::Stop { last };
+            self.buf = PostingBuf::Stop { last: enc.last_cid() };
         }
         match self.buf {
             PostingBuf::Stop { ref mut last } => {
@@ -1572,67 +1923,42 @@ impl PostingAccum {
                     self.doc_freq += 1;
                 }
             }
-            PostingBuf::Bitmap(ref mut bits) => {
-                let w = (cid as usize) >> 6;
-                if w >= bits.len() {
-                    bits.resize(w + 1, 0);
-                }
-                let mask = 1u64 << (cid & 63);
-                if (bits[w] & mask) == 0 {
-                    bits[w] |= mask;
-                    self.doc_freq += 1;
-                }
-            }
             PostingBuf::Stream { ref mut enc, ref mut bytes } => {
                 if self.doc_freq > 0 && enc.last_cid() == cid {
-                    return Ok(());
+                    return;
                 }
                 self.doc_freq += 1;
                 enc.push(cid, bytes);
-                if bytes.len() >= est_bitmap_words.max(8) * 8 {
-                    let mut enc_tmp = *enc;
-                    enc_tmp.finish(bytes);
-                    let words = est_bitmap_words.max(((cid as usize) >> 6) + 1);
-                    let mut bits = vec![0u64; words];
-                    anyhow::ensure!(
-                        zidx_codec::decode_nibrle_to_bits(bytes, self.doc_freq as usize, words * 64, &mut bits),
-                        "posting stream for chunk {cid} failed to re-decode during bitmap promotion"
-                    );
-                    self.buf = PostingBuf::Bitmap(bits);
-                }
             }
         }
-        Ok(())
     }
 
     fn emit_into(
         self,
         tri: u32,
         pw: &mut PostingsWriter<'_>,
-        scratch_bits: &mut Vec<u64>,
     ) -> anyhow::Result<()> {
-        if pw.try_emit_stop_or_all(tri, self.doc_freq)? {
-            return Ok(());
-        }
         match self.buf {
-            PostingBuf::Stop { .. } => anyhow::bail!("trigram {tri:06x} crossed the stop threshold but was not emitted as stop"),
-            PostingBuf::Bitmap(mut bits) => {
-                bits.resize(pw.exact_bitmap_words, 0);
-                pw.emit_bitmap(tri, self.doc_freq, &bits)
+            PostingBuf::Stop { .. } => {
+                pw.emit_elided(tri, self.doc_freq);
+                Ok(())
             }
             PostingBuf::Stream { mut enc, mut bytes } => {
                 enc.finish(&mut bytes);
-                pw.emit_finished_stream(tri, self.doc_freq, &bytes, scratch_bits)
+                pw.emit_stream(tri, self.doc_freq, &bytes)
             }
         }
     }
 }
 
-#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.unlikely.zrg_idx_build"))]
+#[cfg_attr(
+    target_os = "linux",
+    unsafe(link_section = ".text.unlikely.zrg_idx_build")
+)]
 #[inline(never)]
 fn execute_incremental_write(
     ctx: &mut BuildMetaCtx<'_>,
-    old_idx: &mut LoadedIndex,
+    old_idx: &LoadedIndex,
     inc: IncrementalMatch,
     ectx: ExtractCtx<'_>,
     grouped_raw: &[RawFileItem],
@@ -1642,56 +1968,88 @@ fn execute_incremental_write(
         .ok_or_else(|| anyhow::anyhow!("old chunk table unreadable"))?
         .len();
     let changed_total = inc.changed_raw_indices.len();
-    let mut disk_files: Vec<DiskFileRec> = Vec::with_capacity(grouped_raw.len());
-    let mut chunk_to_file: Vec<u32> = Vec::with_capacity(old_total_chunks + changed_total + 16);
+    let mut disk_files: Vec<DiskFileRec> =
+        Vec::with_capacity(grouped_raw.len());
+    let mut chunk_to_file: Vec<u32> =
+        Vec::with_capacity(old_total_chunks + changed_total + 16);
     let mut chunk_remap: Vec<u32> = vec![u32::MAX; old_total_chunks];
-    let mut delta_shards: [MergeShard<DeltaPosting>; MERGE_SHARDS] = Default::default();
+    let mut delta_shards: [MergeShard<DeltaPosting>; MERGE_SHARDS] =
+        Default::default();
     let spans: RefCell<Vec<ChunkSpan>> = RefCell::new(Vec::new());
     let mut sc_packer = SuperchunkPacker::default();
-    let old_files = old_idx.try_files().ok_or_else(|| anyhow::anyhow!("old file table unreadable"))?;
+    let old_files = old_idx
+        .try_files()
+        .ok_or_else(|| anyhow::anyhow!("old file table unreadable"))?;
 
     // Appends file `raw_i`; `fresh` carries its delta index and extraction when it was re-read.
-    let mut append_raw = |raw_i: usize, fresh: Option<(usize, &PerFileExtracted)>| {
-        let (item, plan) = (&grouped_raw[raw_i], inc.raw_plans[raw_i]);
-        if let Some((delta_i, ext)) = fresh {
-            if !ext.include_file {
+    let mut append_raw =
+        |raw_i: usize, fresh: Option<(usize, &PerFileExtracted)>| {
+            let (item, plan) = (&grouped_raw[raw_i], inc.raw_plans[raw_i]);
+            if let Some((delta_i, ext)) = fresh {
+                if !ext.include_file {
+                    return;
+                }
+                let file_id = append_disk_file(
+                    &mut disk_files,
+                    ctx.disk_dirs,
+                    ctx.str_pool,
+                    item,
+                    ectx.raw_names,
+                    ext.flags,
+                );
+                sc_packer.assign_file_chunks(
+                    file_id,
+                    item.dir_idx,
+                    item.stamp.size,
+                    ext,
+                    &mut chunk_to_file,
+                    |new_cid, k| {
+                        spans.borrow_mut().push((delta_i, new_cid, k));
+                    },
+                );
                 return;
             }
-            let file_id = append_disk_file(&mut disk_files, ctx.disk_dirs, ctx.str_pool, item, ectx.raw_names, ext.flags);
-            sc_packer.assign_file_chunks(file_id, item.dir_idx, item.stamp.size, ext, &mut chunk_to_file, |new_cid, k| {
-                spans.borrow_mut().push((delta_i, new_cid, k));
-            });
-            return;
-        }
 
-        let old_fid = match plan {
-            ReusedRawPlan::ReusedNoChunks { old_fid }
-            | ReusedRawPlan::ReusedSingleOrMulti { old_fid, .. }
-            | ReusedRawPlan::ReusedSuperHead { old_fid, .. }
-            | ReusedRawPlan::ReusedSuperTail { old_fid } => old_fid,
-            ReusedRawPlan::ExtractFresh => unreachable!(),
-        };
-        if !matches!(plan, ReusedRawPlan::ReusedSuperTail { .. }) {
-            sc_packer.flush();
-        }
-        let reused_flags = old_files[old_fid as usize].flags & (FILE_FLAG_ALWAYS_SCAN | FILE_FLAG_BINARY_NUL);
-        let file_id = append_disk_file(&mut disk_files, ctx.disk_dirs, ctx.str_pool, item, ectx.raw_names, reused_flags);
-        match plan {
-            ReusedRawPlan::ReusedSingleOrMulti { old_c0, old_cn, .. } => {
-                for k in 0..old_cn {
-                    let new_cid = chunk_to_file.len() as u32;
-                    chunk_to_file.push(zidx_codec::pack_chunk_span(file_id, 1));
-                    chunk_remap[(old_c0 + k) as usize] = new_cid;
+            let old_fid = match plan {
+                ReusedRawPlan::ReusedNoChunks { old_fid }
+                | ReusedRawPlan::ReusedSingleOrMulti { old_fid, .. }
+                | ReusedRawPlan::ReusedSuperHead { old_fid, .. }
+                | ReusedRawPlan::ReusedSuperTail { old_fid } => old_fid,
+                ReusedRawPlan::ExtractFresh => unreachable!(),
+            };
+            if !matches!(plan, ReusedRawPlan::ReusedSuperTail { .. }) {
+                sc_packer.flush();
+            }
+            let reused_flags = old_files[old_fid as usize].flags
+                & (FILE_FLAG_ALWAYS_SCAN | FILE_FLAG_BINARY_NUL);
+            let file_id = append_disk_file(
+                &mut disk_files,
+                ctx.disk_dirs,
+                ctx.str_pool,
+                item,
+                ectx.raw_names,
+                reused_flags,
+            );
+            match plan {
+                ReusedRawPlan::ReusedSingleOrMulti {
+                    old_c0, old_cn, ..
+                } => {
+                    for k in 0..old_cn {
+                        let new_cid = chunk_to_file.len() as u32;
+                        chunk_to_file
+                            .push(zidx_codec::pack_chunk_span(file_id, 1));
+                        chunk_remap[(old_c0 + k) as usize] = new_cid;
+                    }
                 }
+                ReusedRawPlan::ReusedSuperHead { old_cid, count, .. } => {
+                    let new_cid = chunk_to_file.len() as u32;
+                    chunk_to_file
+                        .push(zidx_codec::pack_chunk_span(file_id, count));
+                    chunk_remap[old_cid as usize] = new_cid;
+                }
+                _ => {}
             }
-            ReusedRawPlan::ReusedSuperHead { old_cid, count, .. } => {
-                let new_cid = chunk_to_file.len() as u32;
-                chunk_to_file.push(zidx_codec::pack_chunk_span(file_id, count));
-                chunk_remap[old_cid as usize] = new_cid;
-            }
-            _ => {}
-        }
-    };
+        };
     let mut next_raw = 0usize;
     run_batched_extraction(
         ectx,
@@ -1704,17 +2062,21 @@ fn execute_incremental_write(
             next_raw = raw_i + 1;
         },
         |base, batch| {
-            merge_batch(&mut delta_shards, &mut spans.borrow_mut(), (base, batch), ectx.worker_threads, DeltaPosting::new, |acc, cid| {
-                acc.push(cid);
-                Ok(())
-            });
+            merge_batch(
+                &mut delta_shards,
+                &mut spans.borrow_mut(),
+                (base, batch),
+                ectx.worker_threads,
+                DeltaPosting::new,
+                |acc, cid| {
+                    acc.push(cid);
+                    Ok(())
+                },
+            );
         },
     )?;
     (next_raw..grouped_raw.len()).for_each(|r| append_raw(r, None));
     drop(inc);
-    let _ = old_idx.files_buf.take();
-    let _ = old_idx.chunks_buf.take();
-    let _ = old_idx.pool_buf.take();
     if ctx.str_pool.last() != Some(&0) {
         ctx.str_pool.push(0);
     }
@@ -1726,79 +2088,73 @@ fn execute_incremental_write(
     {
         drop(chunk_remap);
         drop(delta_shards);
-        return write_identity_incremental(ctx, old_idx, &disk_files, &chunk_to_file);
+        return write_identity_incremental(
+            ctx,
+            old_idx,
+            &disk_files,
+            &chunk_to_file,
+        );
     }
 
-    let old_bitmap_words = old_total_chunks.div_ceil(64);
-    let mut word_contig_base = vec![u32::MAX; old_bitmap_words];
-    for (w, slot) in word_contig_base.iter_mut().enumerate() {
-        let c0 = w * 64;
-        if c0 + 64 <= old_total_chunks {
-            let base = chunk_remap[c0];
-            if base != u32::MAX && (1..64).all(|k| chunk_remap[c0 + k] == base + (k as u32)) {
-                *slot = base;
-            }
-        }
+    let old_tris = old_idx
+        .try_tri_entries()
+        .ok_or_else(|| anyhow::anyhow!("old tri entries unreadable"))?;
+    let old_tri_csums = old_idx
+        .try_tri_csums()
+        .ok_or_else(|| anyhow::anyhow!("old tri csums unreadable"))?;
+    let mut delta_keys =
+        Vec::with_capacity(delta_shards.iter().map(|sh| sh.map.len()).sum());
+    for sh in &delta_shards {
+        delta_keys.extend(sh.map.keys().copied());
     }
-
-    let moved_words = (total_chunks == old_total_chunks).then(|| {
-        let word_masks = |(w, ids): (usize, &[u32])| {
-            let mut shifted = 0u64;
-            let mut reextracted = 0u64;
-            for (k, &c) in ids.iter().enumerate() {
-                if c == u32::MAX {
-                    reextracted |= 1u64 << k;
-                } else if c as usize != w * 64 + k {
-                    shifted |= 1u64 << k;
-                }
-            }
-            (w, shifted, reextracted)
-        };
-        chunk_remap
-            .chunks(64)
-            .enumerate()
-            .map(word_masks)
-            .filter(|&(_, s, r)| (s | r) != 0)
-            .collect()
-    });
-
-    let old_tris = old_idx.try_tri_entries().ok_or_else(|| anyhow::anyhow!("old tri entries unreadable"))?;
-    let old_tri_csums = old_idx.try_tri_csums().ok_or_else(|| anyhow::anyhow!("old tri csums unreadable"))?;
-    let mut delta_keys: Vec<u32> = delta_shards.iter().flat_map(|sh| sh.map.keys().copied()).collect();
     delta_keys.sort_unstable();
     let max_union_tris = count_union_tris(old_tris, &delta_keys);
 
-    ctx.write_index_with_postings(&disk_files, &chunk_to_file, max_union_tris, |pw| {
-        let mut reader = SeqPostingsReader::new(&old_idx.idx_file, old_idx.postings_base);
-        let mut mg = IncrementalMerger {
-            old_total_chunks,
-            old_bitmap_words,
-            old_tri_csums,
-            chunk_remap: &chunk_remap,
-            word_contig_base: &word_contig_base,
-            moved_words,
-            decoded_old_cids: Vec::with_capacity(4096),
-            remapped_cids: Vec::with_capacity(4096),
-            enc_buf: Vec::with_capacity(4096),
-            stream_enc: zidx_codec::PostingStreamEncoder::new(),
-            bits: Vec::new(),
-        };
-        let mut delta_cids: Vec<u32> = Vec::new();
-        let (mut oi, mut di) = (0usize, 0usize);
-        while oi < old_tris.len() || di < delta_keys.len() {
-            let (tri, opt_old, has_delta) = next_union_tri(old_tris, &delta_keys, &mut oi, &mut di);
-            delta_cids.clear();
-            if has_delta && let Some(mut d) = delta_shards[shard_of(tri)].map.remove(&tri) {
-                d.enc.finish(&mut d.bytes);
-                anyhow::ensure!(
-                    zidx_codec::decode_posting_nibrle_checked(&d.bytes, &mut delta_cids, d.doc_freq as usize, total_chunks),
-                    "delta posting re-decode failed"
-                );
+    ctx.write_index_with_postings(
+        &disk_files,
+        &chunk_to_file,
+        max_union_tris,
+        |pw| {
+            let mut reader = SeqPostingsReader::new(
+                &old_idx.idx_file,
+                old_idx.postings_base,
+            );
+            let mut mg = IncrementalMerger {
+                old_total_chunks,
+                same_chunk_count: total_chunks == old_total_chunks,
+                old_tri_csums,
+                chunk_remap: &chunk_remap,
+                decoded_old_cids: Vec::with_capacity(4096),
+                remapped_cids: Vec::with_capacity(4096),
+                enc_buf: Vec::with_capacity(4096),
+                stream_enc: zidx_codec::PostingStreamEncoder::new(),
+            };
+            let mut delta_cids: Vec<u32> = Vec::new();
+            let (mut oi, mut di) = (0usize, 0usize);
+            while oi < old_tris.len() || di < delta_keys.len() {
+                let (tri, opt_old, has_delta) =
+                    next_union_tri(old_tris, &delta_keys, &mut oi, &mut di);
+                delta_cids.clear();
+                if has_delta
+                    && let Some(mut d) =
+                        delta_shards[shard_of(tri)].map.remove(&tri)
+                {
+                    d.enc.finish(&mut d.bytes);
+                    anyhow::ensure!(
+                        zidx_codec::decode_posting_nibrle_checked(
+                            &d.bytes,
+                            &mut delta_cids,
+                            d.doc_freq as usize,
+                            total_chunks
+                        ) && delta_cids.len() == d.doc_freq as usize,
+                        "delta posting re-decode failed"
+                    );
+                }
+                mg.merge_and_emit(tri, opt_old, &delta_cids, &mut reader, pw)?;
             }
-            mg.merge_and_emit(tri, opt_old, &delta_cids, &mut reader, pw)?;
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+    )
 }
 
 fn count_union_tris(old_tris: &[DiskTriEntry], delta_keys: &[u32]) -> usize {
@@ -1845,18 +2201,13 @@ fn next_union_tri(
 
 struct IncrementalMerger<'a> {
     old_total_chunks: usize,
-    old_bitmap_words: usize,
+    same_chunk_count: bool,
     old_tri_csums: &'a [u32],
     chunk_remap: &'a [u32],
-    word_contig_base: &'a [u32],
-    /// Bitmap words holding `(word_idx, shifted_live_mask, reextracted_mask)`. `None` when total
-    /// chunk count changed, which changes how every posting may be encoded.
-    moved_words: Option<Vec<(usize, u64, u64)>>,
     decoded_old_cids: Vec<u32>,
     remapped_cids: Vec<u32>,
     enc_buf: Vec<u8>,
     stream_enc: zidx_codec::PostingStreamEncoder,
-    bits: Vec<u64>,
 }
 
 impl IncrementalMerger<'_> {
@@ -1869,48 +2220,41 @@ impl IncrementalMerger<'_> {
     ) -> anyhow::Result<&'b [u8]> {
         let raw = reader.read_slice(e.post_offset as u64, byte_len)?;
         anyhow::ensure!(
-            self.old_tri_csums.get(e_idx) == Some(&compute_posting_csum32(e.tri, raw)),
+            self.old_tri_csums.get(e_idx)
+                == Some(&compute_posting_csum32(e.tri, raw)),
             "old posting checksum mismatch"
         );
         Ok(raw)
     }
 
     /// Whether an old posting still describes the exact same chunk set: every live reused chunk in
-    /// the posting kept its exact id (`shifted == 0`), and every re-extracted old chunk in the
-    /// posting reappeared in `delta` under that same id (with no extra `delta` chunks).
-    fn is_unchanged(&self, e: DiskTriEntry, raw: &[u8], delta: &[u32]) -> bool {
-        let Some(moved) = &self.moved_words else { return false };
-        if (e.post_len & POST_FLAG_BITMAP) != 0 {
-            let word = |w: usize| u64::from_ne_bytes(raw[w * 8..w * 8 + 8].try_into().unwrap());
-            let mut reextracted = 0usize;
-            for &(w, shifted_mask, reext_mask) in moved {
-                let bits = word(w);
-                if (bits & shifted_mask) != 0 {
-                    return false;
-                }
-                reextracted += (bits & reext_mask).count_ones() as usize;
-                if reextracted > delta.len() {
-                    return false;
-                }
-            }
-            return reextracted == delta.len()
-                && delta.iter().all(|&c| {
-                    self.chunk_remap[c as usize] == u32::MAX
-                        && (word(c as usize >> 6) >> (c & 63)) & 1 != 0
-                });
+    /// the posting kept its exact id, and every re-extracted old chunk in the posting reappeared
+    /// in `delta` under that same id (with no extra `delta` chunks).
+    fn is_unchanged(
+        &self,
+        e: DiskTriEntry,
+        raw: &[u8],
+        delta: &[u32],
+    ) -> bool {
+        if !self.same_chunk_count {
+            return false;
         }
         let mut rest = delta;
-        zidx_codec::decode_nibrle_core(raw, self.old_total_chunks, |start, run| {
-            (start..start + run as u32).all(|c| {
-                let mapped = self.chunk_remap[c as usize];
-                mapped == c
-                    || (mapped == u32::MAX
-                        && rest.split_first().is_some_and(|(&d, tail)| {
-                            rest = tail;
-                            d == c
-                        }))
-            })
-        }) == Some(e.doc_freq as usize)
+        zidx_codec::decode_nibrle_core(
+            raw,
+            self.old_total_chunks,
+            |start, run| {
+                (start..start + run as u32).all(|c| {
+                    let mapped = self.chunk_remap[c as usize];
+                    mapped == c
+                        || (mapped == u32::MAX
+                            && rest.split_first().is_some_and(|(&d, tail)| {
+                                rest = tail;
+                                d == c
+                            }))
+                })
+            },
+        ) == Some(e.doc_freq as usize)
             && rest.is_empty()
     }
 
@@ -1922,62 +2266,33 @@ impl IncrementalMerger<'_> {
         reader: &mut SeqPostingsReader<'_>,
         pw: &mut PostingsWriter<'_>,
     ) -> anyhow::Result<()> {
-        if let Some((e_idx, e)) = opt_old.filter(|(_, e)| e.post_len == 0) {
+        // The old chunk ids of an elided trigram were never stored, so it has to stay elided until
+        // the next full build.
+        if let Some((e_idx, e)) = opt_old
+            && e.is_elided()
+        {
             anyhow::ensure!(
-                self.old_total_chunks > 0
-                    && e.doc_freq as usize == self.old_total_chunks
-                    && self.old_tri_csums.get(e_idx) == Some(&compute_posting_csum32(e.tri, &[])),
-                "malformed old all-chunks posting"
+                e.is_valid(self.old_total_chunks as u32)
+                    && self.old_tri_csums.get(e_idx).copied() == Some(0),
+                "corrupt elided old tri entry"
             );
-            let _ = pw.try_emit_stop_or_all(tri, pw.total_chunks as u32)?;
+            if pw.total_chunks > 0 {
+                pw.emit_elided(tri, pw.total_chunks as u32);
+            }
             return Ok(());
-        }
-
-        if let Some((e_idx, e)) = opt_old.filter(|(_, e)| (e.post_len & POST_FLAG_BITMAP) != 0) {
-            self.bits.clear();
-            self.bits.resize(pw.exact_bitmap_words, 0);
-            let byte_len = (e.post_len & !POST_FLAG_BITMAP) as usize;
-            anyhow::ensure!((byte_len & 7) == 0, "unaligned old bitmap");
-            let raw = self.read_verified_old(e_idx, e, byte_len, reader)?;
-            if byte_len == pw.exact_bitmap_bytes && self.is_unchanged(e, raw, delta_slice) {
-                return pw.emit_unchanged(e, raw);
-            }
-            let n_words = (byte_len / 8).min(self.old_bitmap_words);
-            for (w, &contig) in self.word_contig_base[..n_words].iter().enumerate() {
-                let off = w * 8;
-                let bits_w = u64::from_ne_bytes(raw[off..off + 8].try_into().unwrap());
-                if bits_w == 0 {
-                    continue;
-                }
-                if contig != u32::MAX {
-                    let (dst_w, bit_off) = ((contig as usize) >> 6, contig & 63);
-                    self.bits[dst_w] |= bits_w << bit_off;
-                    if bit_off != 0 {
-                        self.bits[dst_w + 1] |= bits_w >> (64 - bit_off);
-                    }
-                } else {
-                    let (c0, mut m) = (w * 64, bits_w);
-                    while m != 0 {
-                        let b = m.trailing_zeros() as usize;
-                        if let Some(&nc) = self.chunk_remap.get(c0 + b).filter(|&&c| c != u32::MAX) {
-                            set_bit(&mut self.bits, nc);
-                        }
-                        m &= m - 1;
-                    }
-                }
-            }
-            for &dc in delta_slice {
-                set_bit(&mut self.bits, dc);
-            }
-            return pw.emit_bits_auto(tri, &self.bits, &mut self.stream_enc, &mut self.enc_buf);
         }
 
         self.remapped_cids.clear();
         let mut non_mono = false;
-        if let Some((e_idx, e)) = opt_old.filter(|(_, e)| e.post_len > 0) {
-            let raw = self.read_verified_old(e_idx, e, e.post_len as usize, reader)?;
+        if let Some((e_idx, e)) = opt_old {
+            anyhow::ensure!(
+                e.is_valid(self.old_total_chunks as u32),
+                "corrupt old tri entry"
+            );
+            let raw =
+                self.read_verified_old(e_idx, e, e.post_len as usize, reader)?;
             if self.is_unchanged(e, raw, delta_slice) {
-                return pw.emit_unchanged(e, raw);
+                return pw.emit_stream(e.tri, e.doc_freq, raw);
             }
             anyhow::ensure!(
                 zidx_codec::decode_posting_nibrle_checked(
@@ -1985,12 +2300,16 @@ impl IncrementalMerger<'_> {
                     &mut self.decoded_old_cids,
                     e.doc_freq as usize,
                     self.old_total_chunks,
-                ),
+                ) && self.decoded_old_cids.len() == e.doc_freq as usize,
                 "old stream decode failed"
             );
             let (mut last_nc, mut have_nc) = (0u32, false);
             for &cur in &self.decoded_old_cids {
-                if let Some(&nc) = self.chunk_remap.get(cur as usize).filter(|&&c| c != u32::MAX) {
+                if let Some(&nc) = self
+                    .chunk_remap
+                    .get(cur as usize)
+                    .filter(|&&c| c != u32::MAX)
+                {
                     non_mono |= have_nc && nc <= last_nc;
                     last_nc = nc;
                     have_nc = true;
@@ -2006,9 +2325,10 @@ impl IncrementalMerger<'_> {
         let (mut ri, mut dli) = (0usize, 0usize);
         self.enc_buf.clear();
         self.stream_enc.reset();
-        let (mut merged_df, mut overflow) = (0u32, false);
+        let mut merged_df = 0u32;
         while ri < self.remapped_cids.len() || dli < delta_slice.len() {
-            let cid = match (self.remapped_cids.get(ri), delta_slice.get(dli)) {
+            let cid = match (self.remapped_cids.get(ri), delta_slice.get(dli))
+            {
                 (Some(&rv), Some(&dv)) if rv <= dv => {
                     dli += usize::from(rv == dv);
                     ri += 1;
@@ -2025,23 +2345,12 @@ impl IncrementalMerger<'_> {
                 (None, None) => unreachable!(),
             };
             merged_df += 1;
-            if !overflow {
-                self.stream_enc.push(cid, &mut self.enc_buf);
-                overflow = pw.exact_bitmap_bytes > 0 && self.enc_buf.len() > pw.exact_bitmap_bytes;
-            }
+            self.stream_enc.push(cid, &mut self.enc_buf);
         }
-        if merged_df == 0 || pw.try_emit_stop_or_all(tri, merged_df)? {
+        if merged_df == 0 {
             return Ok(());
         }
-        if !overflow {
-            self.stream_enc.finish(&mut self.enc_buf);
-            return pw.emit_finished_stream(tri, merged_df, &self.enc_buf, &mut self.bits);
-        }
-        self.bits.clear();
-        self.bits.resize(pw.exact_bitmap_words, 0);
-        for &c in self.remapped_cids.iter().chain(delta_slice.iter()) {
-            set_bit(&mut self.bits, c);
-        }
-        pw.emit_bitmap(tri, merged_df, &self.bits)
+        self.stream_enc.finish(&mut self.enc_buf);
+        pw.emit_stream(tri, merged_df, &self.enc_buf)
     }
 }

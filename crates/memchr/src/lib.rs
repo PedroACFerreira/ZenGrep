@@ -227,11 +227,18 @@ mod tests {
         assert_send_sync::<Memchr<'_>>();
         assert_send_sync::<Memchr2<'_>>();
         assert_send_sync::<Memchr3<'_>>();
-        assert_eq!(arch::all::memchr::One::new(b'\n').count(b"01234567\x0b\n\x0b\n\x0b\n\x0b\nx"), 4);
+        assert_eq!(
+            arch::all::memchr::One::new(b'\n')
+                .count(b"01234567\x0b\n\x0b\n\x0b\n\x0b\nx"),
+            4
+        );
 
         let mut arena = alloc::vec![b'.'; 384];
         for align in [0usize, 1, 7, 15, 16, 31, 32, 63] {
-            for len in [0usize, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 193, 260] {
+            for len in [
+                0usize, 1, 2, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128,
+                193, 260,
+            ] {
                 let hay = &mut arena[align..align + len];
                 hay.fill(b'.');
                 assert_eq!(memchr(b'x', hay), None);
@@ -250,25 +257,57 @@ mod tests {
                     if pos > 0 {
                         hay[0] = b'z';
                     }
-                    assert_eq!(memchr(b'x', hay), hay.iter().position(|&b| b == b'x'));
-                    assert_eq!(memrchr(b'x', hay), hay.iter().rposition(|&b| b == b'x'));
-                    assert_eq!(memchr2(b'x', b'y', hay), hay.iter().position(|&b| b == b'x' || b == b'y'));
-                    assert_eq!(memrchr2(b'x', b'y', hay), hay.iter().rposition(|&b| b == b'x' || b == b'y'));
-                    assert_eq!(memchr3(b'x', b'y', b'z', hay), hay.iter().position(|&b| matches!(b, b'x' | b'y' | b'z')));
-                    assert_eq!(memrchr3(b'x', b'y', b'z', hay), hay.iter().rposition(|&b| matches!(b, b'x' | b'y' | b'z')));
-                    let fwd: alloc::vec::Vec<usize> = memchr3_iter(b'x', b'y', b'z', hay).collect();
-                    let rev: alloc::vec::Vec<usize> = memrchr3_iter(b'x', b'y', b'z', hay).collect();
+                    assert_eq!(
+                        memchr(b'x', hay),
+                        hay.iter().position(|&b| b == b'x')
+                    );
+                    assert_eq!(
+                        memrchr(b'x', hay),
+                        hay.iter().rposition(|&b| b == b'x')
+                    );
+                    assert_eq!(
+                        memchr2(b'x', b'y', hay),
+                        hay.iter().position(|&b| b == b'x' || b == b'y')
+                    );
+                    assert_eq!(
+                        memrchr2(b'x', b'y', hay),
+                        hay.iter().rposition(|&b| b == b'x' || b == b'y')
+                    );
+                    assert_eq!(
+                        memchr3(b'x', b'y', b'z', hay),
+                        hay.iter()
+                            .position(|&b| matches!(b, b'x' | b'y' | b'z'))
+                    );
+                    assert_eq!(
+                        memrchr3(b'x', b'y', b'z', hay),
+                        hay.iter()
+                            .rposition(|&b| matches!(b, b'x' | b'y' | b'z'))
+                    );
+                    let fwd: alloc::vec::Vec<usize> =
+                        memchr3_iter(b'x', b'y', b'z', hay).collect();
+                    let rev: alloc::vec::Vec<usize> =
+                        memrchr3_iter(b'x', b'y', b'z', hay).collect();
                     let mut rev_flipped = rev;
                     rev_flipped.reverse();
                     assert_eq!(fwd, rev_flipped);
                     #[cfg(target_arch = "x86_64")]
                     {
-                        if let Some(f) = arch::x86_64::avx512::memchr::One::new(b'x') {
+                        if let Some(f) =
+                            arch::x86_64::avx512::memchr::One::new(b'x')
+                        {
                             assert_eq!(f.find(hay), Some(pos));
                             assert_eq!(f.rfind(hay), Some(pos));
                         }
-                        if let Some(f) = arch::x86_64::avx2::memchr::Three::new(b'x', b'y', b'z') {
-                            assert_eq!(f.find(hay), hay.iter().position(|&b| matches!(b, b'x' | b'y' | b'z')));
+                        if let Some(f) = arch::x86_64::avx2::memchr::Three::new(
+                            b'x', b'y', b'z',
+                        ) {
+                            assert_eq!(
+                                f.find(hay),
+                                hay.iter().position(|&b| matches!(
+                                    b,
+                                    b'x' | b'y' | b'z'
+                                ))
+                            );
                         }
                     }
                 }
@@ -278,13 +317,21 @@ mod tests {
 
     #[test]
     fn memmem_finder_and_packedpair_simd_parity() {
-        assert!(arch::all::is_equal(b"abcdef", b"abcdef") && !arch::all::is_equal(b"abcdef", b"abcdez"));
-        assert!(arch::all::is_prefix(b"foobar", b"foo") && arch::all::is_suffix(b"foobar", b"bar"));
+        assert!(
+            arch::all::is_equal(b"abcdef", b"abcdef")
+                && !arch::all::is_equal(b"abcdef", b"abcdez")
+        );
+        assert!(
+            arch::all::is_prefix(b"foobar", b"foo")
+                && arch::all::is_suffix(b"foobar", b"bar")
+        );
         assert_eq!(memmem::FinderRev::new(b"abab").rfind(b"ababaz"), Some(0));
 
         #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
         if let Some(pair) = arch::all::packedpair::Pair::new(b"ab") {
-            if let Some(finder) = arch::x86_64::sse2::packedpair::Finder::with_pair(b"ab", pair) {
+            if let Some(finder) =
+                arch::x86_64::sse2::packedpair::Finder::with_pair(b"ab", pair)
+            {
                 let mut h = alloc::vec![b'.'; finder.min_haystack_len() + 5];
                 h[0] = b'a';
                 h[1] = b'b';
@@ -314,16 +361,26 @@ mod tests {
                     if len < needle.len() {
                         continue;
                     }
-                    for pos in [0, (len - needle.len()) / 2, len - needle.len()] {
+                    for pos in
+                        [0, (len - needle.len()) / 2, len - needle.len()]
+                    {
                         hay.fill(b'.');
                         hay[pos..pos + needle.len()].copy_from_slice(needle);
-                        let exp_f = hay.windows(needle.len()).position(|w| w == *needle);
-                        let exp_r = hay.windows(needle.len()).rposition(|w| w == *needle);
+                        let exp_f = hay
+                            .windows(needle.len())
+                            .position(|w| w == *needle);
+                        let exp_r = hay
+                            .windows(needle.len())
+                            .rposition(|w| w == *needle);
                         assert_eq!(fwd.find(&*hay), exp_f);
                         assert_eq!(rev.rfind(&*hay), exp_r);
                         #[cfg(target_arch = "x86_64")]
                         if needle.len() >= 2 {
-                            if let Some(pf) = arch::x86_64::avx512::packedpair::Finder::new(needle) {
+                            if let Some(pf) =
+                                arch::x86_64::avx512::packedpair::Finder::new(
+                                    needle,
+                                )
+                            {
                                 if hay.len() >= pf.min_haystack_len() {
                                     assert_eq!(pf.find(hay, needle), exp_f);
                                 }

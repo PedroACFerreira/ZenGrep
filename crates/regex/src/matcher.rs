@@ -118,7 +118,12 @@ impl RegexMatcherBuilder {
             });
         }
 
-        Self::finish_automata_matcher(config, chir, trigram_plan, gnu_word_regexes)
+        Self::finish_automata_matcher(
+            config,
+            chir,
+            trigram_plan,
+            gnu_word_regexes,
+        )
     }
 
     #[inline(never)]
@@ -146,7 +151,9 @@ impl RegexMatcherBuilder {
             .line_terminator
             .map(|lt| lt.as_byte())
             .filter(|&b| non_matching_bytes.contains(b))
-            .filter(|_| chir.hir().properties().look_set().contains_word_unicode());
+            .filter(|_| {
+                chir.hir().properties().look_set().contains_word_unicode()
+            });
 
         Ok(RegexMatcher {
             config,
@@ -393,7 +400,8 @@ impl<'h> GnuWordSegCursor<'h> {
 
     #[inline]
     fn advance_segment(&mut self) {
-        if self.step_past <= self.pos || self.step_past >= self.haystack.len() {
+        if self.step_past <= self.pos || self.step_past >= self.haystack.len()
+        {
             self.done = true;
         } else {
             self.set_pos(self.step_past);
@@ -418,7 +426,8 @@ fn advance_empty_match(
 ) -> IterStep {
     if m.is_empty() {
         let step = if utf8_step {
-            let tail = &haystack[m.end()..haystack.len().min(m.end().saturating_add(4))];
+            let tail = &haystack
+                [m.end()..haystack.len().min(m.end().saturating_add(4))];
             match std::str::from_utf8(tail) {
                 Ok(s) => s.chars().next().map_or(1, char::len_utf8),
                 Err(e) if e.valid_up_to() > 0 => {
@@ -456,7 +465,9 @@ impl RegexMatcher {
     ) -> bool {
         let inp =
             Input::new(haystack).span(abs_s..abs_e).anchored(Anchored::Yes);
-        inner_re.find(inp).is_some_and(|m| m.start() == abs_s && m.end() == abs_e)
+        inner_re
+            .find(inp)
+            .is_some_and(|m| m.start() == abs_s && m.end() == abs_e)
     }
 
     fn find_in_gnu_word_utf8_segment(
@@ -479,10 +490,8 @@ impl RegexMatcher {
                 break;
             };
             let ms = m.start();
-            let left_ok = !sub[..ms]
-                .chars()
-                .next_back()
-                .is_some_and(is_gnu_word_char);
+            let left_ok =
+                !sub[..ms].chars().next_back().is_some_and(is_gnu_word_char);
             if left_ok {
                 let rec_end = match term_byte {
                     Some(tb) => match *next_term_pos {
@@ -599,7 +608,10 @@ impl RegexMatcher {
         haystack: &[u8],
         at: usize,
         mut caps: Option<&mut RegexCaptures>,
-        mut on_match: impl FnMut(Match, Option<&mut RegexCaptures>) -> Result<bool, E>,
+        mut on_match: impl FnMut(
+            Match,
+            Option<&mut RegexCaptures>,
+        ) -> Result<bool, E>,
     ) -> Result<Result<(), E>, NoError> {
         if let Some(ref finder) = self.plain_literal {
             if let Some(ref mut c) = caps {
@@ -628,8 +640,12 @@ impl RegexMatcher {
         let (mut last_end, mut last_match) = (at, None);
         while last_end <= haystack.len() {
             let opt_m = match (use_gnu, caps.as_deref_mut()) {
-                (true, Some(c)) => match self.find_next_gnu_word(&mut cursor, last_end) {
-                    Some(m) if self.populate_gnu_captures(haystack, m, c) => Some(m),
+                (true, Some(c)) => match self
+                    .find_next_gnu_word(&mut cursor, last_end)
+                {
+                    Some(m) if self.populate_gnu_captures(haystack, m, c) => {
+                        Some(m)
+                    }
                     _ => {
                         c.use_gnu = false;
                         None
@@ -638,8 +654,12 @@ impl RegexMatcher {
                 (true, None) => self.find_next_gnu_word(&mut cursor, last_end),
                 (false, Some(c)) => {
                     c.use_gnu = false;
-                    let input = Input::new(haystack).span(last_end..haystack.len());
-                    self.regex.as_ref().unwrap().search_captures(&input, c.captures_mut());
+                    let input =
+                        Input::new(haystack).span(last_end..haystack.len());
+                    self.regex
+                        .as_ref()
+                        .unwrap()
+                        .search_captures(&input, c.captures_mut());
                     c.get(0)
                 }
                 (false, None) => self
@@ -650,7 +670,13 @@ impl RegexMatcher {
                     .map(|rm| Match::new(rm.start(), rm.end())),
             };
             let Some(m) = opt_m else { break };
-            match advance_empty_match(haystack, m, use_gnu, &mut last_end, &mut last_match) {
+            match advance_empty_match(
+                haystack,
+                m,
+                use_gnu,
+                &mut last_end,
+                &mut last_match,
+            ) {
                 IterStep::Emit => match on_match(m, caps.as_deref_mut()) {
                     Ok(true) => {}
                     Ok(false) => return Ok(Ok(())),
@@ -670,18 +696,30 @@ impl RegexMatcher {
     /// A DFA gives up on such a regex at the first non-ASCII byte, and a much slower engine then
     /// rescans everything it was handed. No match contains `term`, so windows that stop at one find the
     /// same match while only those holding non-ASCII text pay for it.
-    fn shortest_match_by_lines(&self, haystack: &[u8], term: u8) -> Option<usize> {
-        const WINDOW: usize = 1024;
+    fn shortest_match_by_lines(
+        &self,
+        haystack: &[u8],
+        term: u8,
+    ) -> Option<usize> {
         let re = self.regex.as_ref().unwrap();
+        if haystack.is_ascii() {
+            return re
+                .search_half(&Input::new(haystack))
+                .map(|hm| hm.offset());
+        }
+        const WINDOW: usize = 1024;
         let mut start = 0;
         loop {
             let rest = &haystack[start..];
             let line_end = rest.get(..WINDOW).and_then(|window| {
-                memchr::memrchr(term, window)
-                    .or_else(|| memchr::memchr(term, &rest[WINDOW..]).map(|i| WINDOW + i))
+                memchr::memrchr(term, window).or_else(|| {
+                    memchr::memchr(term, &rest[WINDOW..]).map(|i| WINDOW + i)
+                })
             });
             let end = line_end.map_or(haystack.len(), |i| start + i);
-            if let Some(hm) = re.search_half(&Input::new(haystack).span(start..end)) {
+            if let Some(hm) =
+                re.search_half(&Input::new(haystack).span(start..end))
+            {
                 return Some(hm.offset());
             }
             start += line_end? + 1;
@@ -817,11 +855,15 @@ impl Matcher for RegexMatcher {
         at: usize,
     ) -> Result<Option<usize>, NoError> {
         if let Some(ref finder) = self.plain_literal {
-            return Ok(Self::find_plain_at(finder, haystack, at).map(|m| m.end()));
+            return Ok(
+                Self::find_plain_at(finder, haystack, at).map(|m| m.end())
+            );
         }
         if self.gnu_word_regexes.is_some() && !haystack.is_ascii() {
             let mut cursor = GnuWordSegCursor::new(haystack);
-            return Ok(self.find_next_gnu_word(&mut cursor, at).map(|m| m.end()));
+            return Ok(self
+                .find_next_gnu_word(&mut cursor, at)
+                .map(|m| m.end()));
         }
         let input = Input::new(haystack).span(at..haystack.len());
         Ok(self
@@ -862,11 +904,15 @@ impl Matcher for RegexMatcher {
             Some(ref regex) => regex
                 .search_half(&Input::new(haystack))
                 .map(|hm| LineMatchKind::Candidate(hm.offset())),
-            None => match (self.unicode_word_line_term, &self.gnu_word_regexes) {
-                (Some(term), None) => self.shortest_match_by_lines(haystack, term),
-                _ => self.shortest_match(haystack)?,
+            None => {
+                match (self.unicode_word_line_term, &self.gnu_word_regexes) {
+                    (Some(term), None) => {
+                        self.shortest_match_by_lines(haystack, term)
+                    }
+                    _ => self.shortest_match(haystack)?,
+                }
+                .map(LineMatchKind::Confirmed)
             }
-            .map(LineMatchKind::Confirmed),
         })
     }
 }
@@ -1041,21 +1087,41 @@ mod tests {
         let banned = RegexMatcherBuilder::new()
             .ban_byte(Some(b'\x00'))
             .build_many(&["clean", "bad\x00lit"]);
-        assert!(matches!(banned.unwrap_err().kind(), crate::ErrorKind::Banned(0)));
+        assert!(matches!(
+            banned.unwrap_err().kind(),
+            crate::ErrorKind::Banned(0)
+        ));
 
         #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-        for pat in [r"(fatal|panic|oom|timeout)\s+[0-9]+", r"error.*connection"] {
+        for pat in
+            [r"(fatal|panic|oom|timeout)\s+[0-9]+", r"error.*connection"]
+        {
             let m_suf = RegexMatcherBuilder::new()
                 .case_insensitive(true)
                 .line_terminator(Some(b'\n'))
                 .build(pat)
                 .unwrap();
-            if crate::simd_accel::detect_simd_tier() != crate::simd_accel::SimdTier::Scalar {
-                assert!(m_suf.case_fold_prefilter.is_some() && m_suf.fast_line_regex.is_none(), "pat={pat}");
+            if crate::simd_accel::detect_simd_tier()
+                != crate::simd_accel::SimdTier::Scalar
+            {
+                assert!(
+                    m_suf.case_fold_prefilter.is_some()
+                        && m_suf.fast_line_regex.is_none(),
+                    "pat={pat}"
+                );
             }
-            for line in [&b"ok line\n"[..], b"FATAL   503 reset\n", b"Panic 42\n", b"fatal no_digits\n", b"ERROR: lost Connection\n"] {
+            for line in [
+                &b"ok line\n"[..],
+                b"FATAL   503 reset\n",
+                b"Panic 42\n",
+                b"fatal no_digits\n",
+                b"ERROR: lost Connection\n",
+            ] {
                 if m_suf.is_match(line).unwrap() {
-                    assert!(m_suf.find_candidate_line(line).unwrap().is_some(), "missed candidate on {line:?}");
+                    assert!(
+                        m_suf.find_candidate_line(line).unwrap().is_some(),
+                        "missed candidate on {line:?}"
+                    );
                 }
             }
         }
@@ -1080,9 +1146,13 @@ mod tests {
     #[test]
     fn unicode_word_windows_match_whole_buffer() {
         const ATOMS: [&str; 16] = [
-            "ab", "AB12", "x", "_", " ", " ", "-", "7", "é", "ß9", "“", "\u{4e00}", "\r", "\0", "§ AB12", "foo_bar",
+            "ab", "AB12", "x", "_", " ", " ", "-", "7", "é", "ß9", "“",
+            "\u{4e00}", "\r", "\0", "§ AB12", "foo_bar",
         ];
-        let rounds: usize = std::env::var("ZRG_FUZZ_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(60);
+        let rounds: usize = std::env::var("ZRG_FUZZ_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(60);
         let mut seed = 0x9e37_79b9_7f4a_7c15u64;
         let mut rng = |n: usize| {
             seed ^= seed << 13;
@@ -1092,8 +1162,16 @@ mod tests {
         };
         let mut hits = 0;
         for (pat, word) in [
-            (r"\b[A-Z]{2}\d{2}\b", false), (r"\b\d+$", false), (r"^\w+\b", false), (r"\b", false), (r"\B", false),
-            (r"x*\b", false), (r"\bé|\d\b\s", false), (r"[a-z]+\d", true), (r"\w{9,}", true), (r"\W+", true),
+            (r"\b[A-Z]{2}\d{2}\b", false),
+            (r"\b\d+$", false),
+            (r"^\w+\b", false),
+            (r"\b", false),
+            (r"\B", false),
+            (r"x*\b", false),
+            (r"\bé|\d\b\s", false),
+            (r"[a-z]+\d", true),
+            (r"\w{9,}", true),
+            (r"\W+", true),
         ] {
             for term in [Some(b'\n'), Some(0), None] {
                 let mut b = RegexMatcherBuilder::new();
@@ -1105,7 +1183,8 @@ mod tests {
                 let term = term.unwrap_or(b'\n');
                 for _ in 0..rounds {
                     let mut hay = Vec::new();
-                    let (len, line, ascii) = (rng(5_000), 1 + rng(400), rng(3) == 0);
+                    let (len, line, ascii) =
+                        (rng(5_000), 1 + rng(400), rng(3) == 0);
                     while hay.len() < len {
                         let atom = ATOMS[rng(ATOMS.len())];
                         if !ascii || atom.is_ascii() {
@@ -1121,10 +1200,16 @@ mod tests {
                     let mut at = 0;
                     while at < hay.len() {
                         let want = m.shortest_match(&hay[at..]).unwrap();
-                        assert_eq!(m.shortest_match_by_lines(&hay[at..], term), want, "{pat:?} {:?}", &hay[at..]);
+                        assert_eq!(
+                            m.shortest_match_by_lines(&hay[at..], term),
+                            want,
+                            "{pat:?} {:?}",
+                            &hay[at..]
+                        );
                         let Some(end) = want else { break };
                         hits += 1;
-                        at = memchr::memchr(term, &hay[at + end..]).map_or(hay.len(), |i| at + end + i + 1);
+                        at = memchr::memchr(term, &hay[at + end..])
+                            .map_or(hay.len(), |i| at + end + i + 1);
                     }
                 }
             }

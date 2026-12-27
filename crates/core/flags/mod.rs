@@ -17,6 +17,12 @@ use std::{
     panic::{RefUnwindSafe, UnwindSafe},
 };
 
+#[cfg(target_os = "linux")]
+pub(crate) use crate::flags::hiargs::WatcherFilterSpec;
+#[cfg(unix)]
+pub(crate) use crate::flags::hiargs::{
+    PosDirSpec, expand_clean_rel_dir_prefixes,
+};
 pub(crate) use crate::flags::{
     complete::{
         bash::generate as generate_complete_bash,
@@ -47,10 +53,6 @@ pub(crate) use crate::flags::{
     },
     parse::{ParseResult, parse, parse_low_raw},
 };
-#[cfg(unix)]
-pub(crate) use crate::flags::hiargs::{PosDirSpec, expand_clean_rel_dir_prefixes};
-#[cfg(target_os = "linux")]
-pub(crate) use crate::flags::hiargs::WatcherFilterSpec;
 
 mod complete;
 mod config;

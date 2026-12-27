@@ -5,7 +5,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) const CALLER_AGENTS: &[(&str, &[&str], &[&str])] = &[
     ("claude", &["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT"], &["claude"]),
-    ("cursor", &["CURSOR_AGENT", "CURSOR_AGENT_HOST_RIPGREP_PATH"], &["cursor-agent", "=cursor"]),
+    (
+        "cursor",
+        &["CURSOR_AGENT", "CURSOR_AGENT_HOST_RIPGREP_PATH"],
+        &["cursor-agent", "=cursor"],
+    ),
     ("codex", &["CODEX_SANDBOX", "CODEX_THREAD_ID", "CODEX_CI"], &["codex"]),
     ("grok", &["GROK_CLI", "GROK_AGENT", "GROKBOX_SESSION_ID"], &["grok"]),
     ("windsurf", &["WINDSURF_SESSION", "WINDSURF_CASCADE"], &["windsurf"]),
@@ -33,14 +37,19 @@ pub(crate) const CALLER_AGENTS: &[(&str, &[&str], &[&str])] = &[
 ];
 
 pub(crate) fn fnv1a_32(bytes: &[u8]) -> u32 {
-    bytes.iter().fold(0x811c_9dc5u32, |h, &b| (h ^ u32::from(b)).wrapping_mul(0x0100_0193))
+    bytes.iter().fold(0x811c_9dc5u32, |h, &b| {
+        (h ^ u32::from(b)).wrapping_mul(0x0100_0193)
+    })
 }
 
 pub(crate) fn parse_bool_flag(raw: &str) -> Option<bool> {
     let t = raw.trim();
     if ["1", "true", "on", "yes"].iter().any(|k| t.eq_ignore_ascii_case(k)) {
         Some(true)
-    } else if ["0", "false", "off", "no"].iter().any(|k| t.eq_ignore_ascii_case(k)) {
+    } else if ["0", "false", "off", "no"]
+        .iter()
+        .any(|k| t.eq_ignore_ascii_case(k))
+    {
         Some(false)
     } else {
         None
@@ -62,21 +71,31 @@ pub(crate) fn user_home_dir() -> Option<PathBuf> {
     }
     #[cfg(windows)]
     {
-        env_non_empty_path("HOME").or_else(|| env_non_empty_path("USERPROFILE")).or_else(|| {
-            Some(env_non_empty_path("HOMEDRIVE")?.join(env_non_empty_path("HOMEPATH")?))
-        })
+        env_non_empty_path("HOME")
+            .or_else(|| env_non_empty_path("USERPROFILE"))
+            .or_else(|| {
+                Some(
+                    env_non_empty_path("HOMEDRIVE")?
+                        .join(env_non_empty_path("HOMEPATH")?),
+                )
+            })
     }
 }
 
-pub(crate) fn xdg_or_home_dir(xdg_key: &str, home_rel: &str) -> Option<PathBuf> {
-    env_non_empty_path(xdg_key)
-        .filter(|p| p.is_absolute())
-        .or_else(|| user_home_dir().filter(|p| p.is_absolute()).map(|h| h.join(home_rel)))
+pub(crate) fn xdg_or_home_dir(
+    xdg_key: &str,
+    home_rel: &str,
+) -> Option<PathBuf> {
+    env_non_empty_path(xdg_key).filter(|p| p.is_absolute()).or_else(|| {
+        user_home_dir().filter(|p| p.is_absolute()).map(|h| h.join(home_rel))
+    })
 }
 
 #[inline]
 pub(crate) fn is_ram_tmpfs_path(p: &Path) -> bool {
-    p.starts_with("/tmp") || p.starts_with("/dev/shm") || p.starts_with("/run/user")
+    p.starts_with("/tmp")
+        || p.starts_with("/dev/shm")
+        || p.starts_with("/run/user")
 }
 
 pub(crate) fn lexical_clean(pb: &Path) -> PathBuf {
@@ -88,7 +107,10 @@ pub(crate) fn lexical_clean(pb: &Path) -> PathBuf {
             Component::RootDir => norm.push(comp.as_os_str()),
             Component::CurDir => {}
             Component::ParentDir => {
-                if matches!(norm.components().next_back(), Some(Component::Normal(_))) {
+                if matches!(
+                    norm.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
                     norm.pop();
                     if has_root && norm.as_os_str().is_empty() {
                         norm.push(std::path::MAIN_SEPARATOR_STR);
@@ -113,7 +135,10 @@ pub(crate) fn normalize_safe_non_tmp_abs_path(pb: &Path) -> Option<PathBuf> {
     }
     let (mut probe, mut tail) = (norm.as_path(), Vec::new());
     while !probe.exists() {
-        let (Some(name), Some(par)) = (probe.file_name(), probe.parent()) else { break };
+        let (Some(name), Some(par)) = (probe.file_name(), probe.parent())
+        else {
+            break;
+        };
         tail.push(name);
         probe = par;
     }
@@ -143,7 +168,8 @@ pub(crate) fn is_trusted_owner_dir(p: &Path) -> bool {
 
 #[cfg(not(unix))]
 pub(crate) fn is_trusted_owner_dir(p: &Path) -> bool {
-    fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+    fs::symlink_metadata(p)
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
 }
 
 #[cfg(unix)]
@@ -175,14 +201,22 @@ pub(crate) fn trusted_var_tmp_base() -> PathBuf {
             PathBuf::from(format!("/var/tmp/zrg-cache-{uid}")),
             PathBuf::from(format!("/var/tmp/zrg-cache-{uid}-p{pid}")),
         ] {
-            let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&cand);
+            let _ = fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&cand);
             if lock_down_owned_dir(&cand) {
                 return cand;
             }
         }
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let unique = PathBuf::from(format!("/var/tmp/zrg-cache-{uid}-p{pid}-{nanos:x}"));
-        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(&unique);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let unique = PathBuf::from(format!(
+            "/var/tmp/zrg-cache-{uid}-p{pid}-{nanos:x}"
+        ));
+        let _ =
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(&unique);
         unique
     }
     #[cfg(not(unix))]
@@ -199,8 +233,8 @@ pub(crate) fn safe_scratch_parent() -> PathBuf {
             return norm;
         }
     }
-    if let Some(norm) =
-        user_home_dir().and_then(|h| normalize_safe_non_tmp_abs_path(&h.join(".cache")))
+    if let Some(norm) = user_home_dir()
+        .and_then(|h| normalize_safe_non_tmp_abs_path(&h.join(".cache")))
     {
         let _ = fs::create_dir_all(&norm);
         if norm.is_dir() {
@@ -212,7 +246,10 @@ pub(crate) fn safe_scratch_parent() -> PathBuf {
 
 pub(crate) fn telemetry_dir() -> PathBuf {
     safe_non_tmp_env_dir("ZRG_TELEMETRY_DIR")
-        .or_else(|| safe_non_tmp_env_dir("XDG_CACHE_HOME").map(|p| p.join("zrg/telemetry")))
+        .or_else(|| {
+            safe_non_tmp_env_dir("XDG_CACHE_HOME")
+                .map(|p| p.join("zrg/telemetry"))
+        })
         .or_else(|| {
             user_home_dir()
                 .and_then(|p| normalize_safe_non_tmp_abs_path(&p))
@@ -232,11 +269,17 @@ pub(crate) fn read_telemetry_config_flag() -> Option<bool> {
 }
 
 pub(crate) fn is_telemetry_configured() -> bool {
-    env_bool_flag("ZRG_TELEMETRY").or_else(read_telemetry_config_flag).unwrap_or(false)
+    env_bool_flag("ZRG_TELEMETRY")
+        .or_else(read_telemetry_config_flag)
+        .unwrap_or(false)
 }
 
 #[cfg(target_os = "linux")]
-fn read_proc_pid_bytes<'a>(pid: u32, leaf: &[u8], out: &'a mut [u8]) -> Option<&'a [u8]> {
+fn read_proc_pid_bytes<'a>(
+    pid: u32,
+    leaf: &[u8],
+    out: &'a mut [u8],
+) -> Option<&'a [u8]> {
     let mut pbuf = [0u8; 48];
     pbuf[..6].copy_from_slice(b"/proc/");
     let mut pos = 6usize;
@@ -259,7 +302,9 @@ fn read_proc_pid_bytes<'a>(pid: u32, leaf: &[u8], out: &'a mut [u8]) -> Option<&
     pos += leaf.len();
     pbuf[pos] = 0;
 
-    let fd = unsafe { libc::open(pbuf.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    let fd = unsafe {
+        libc::open(pbuf.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC)
+    };
     if fd < 0 {
         return None;
     }
@@ -273,12 +318,17 @@ fn read_proc_pid_bytes<'a>(pid: u32, leaf: &[u8], out: &'a mut [u8]) -> Option<&
 #[cfg(target_os = "linux")]
 fn contains_ascii_case_insensitive(hay: &[u8], needle_lower: &[u8]) -> bool {
     needle_lower.is_empty()
-        || hay.windows(needle_lower.len()).any(|w| w.eq_ignore_ascii_case(needle_lower))
+        || hay
+            .windows(needle_lower.len())
+            .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
 fn detect_caller_agent() -> &'static str {
     for &(agent, env_keys, _) in CALLER_AGENTS {
-        if env_keys.iter().any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty())) {
+        if env_keys
+            .iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()))
+        {
             return agent;
         }
     }
@@ -292,17 +342,29 @@ fn detect_caller_agent() -> &'static str {
             }
             if let Some(comm) = read_proc_pid_bytes(pid, b"comm", &mut buf) {
                 let c = comm.trim_ascii();
-                if let Some(&(agent, _, _)) = CALLER_AGENTS.iter().find(|(_, _, pats)| {
-                    pats.iter().any(|p| match p.strip_prefix('=') {
-                        Some(exact) => c.eq_ignore_ascii_case(exact.as_bytes()),
-                        None => contains_ascii_case_insensitive(c, p.as_bytes()),
+                if let Some(&(agent, _, _)) =
+                    CALLER_AGENTS.iter().find(|(_, _, pats)| {
+                        pats.iter().any(|p| match p.strip_prefix('=') {
+                            Some(exact) => {
+                                c.eq_ignore_ascii_case(exact.as_bytes())
+                            }
+                            None => contains_ascii_case_insensitive(
+                                c,
+                                p.as_bytes(),
+                            ),
+                        })
                     })
-                }) {
+                {
                     return agent;
                 }
             }
-            let Some(stat) = read_proc_pid_bytes(pid, b"stat", &mut buf) else { break };
-            let Some(rparen) = stat.iter().rposition(|&b| b == b')') else { break };
+            let Some(stat) = read_proc_pid_bytes(pid, b"stat", &mut buf)
+            else {
+                break;
+            };
+            let Some(rparen) = stat.iter().rposition(|&b| b == b')') else {
+                break;
+            };
             let Some(ppid_tok) = stat[rparen + 1..]
                 .split(|b| b.is_ascii_whitespace())
                 .filter(|s| !s.is_empty())
@@ -310,7 +372,10 @@ fn detect_caller_agent() -> &'static str {
             else {
                 break;
             };
-            let Some(next) = std::str::from_utf8(ppid_tok).ok().and_then(|s| s.parse().ok()) else {
+            let Some(next) = std::str::from_utf8(ppid_tok)
+                .ok()
+                .and_then(|s| s.parse().ok())
+            else {
                 break;
             };
             if next <= 1 || next == pid {
@@ -323,8 +388,8 @@ fn detect_caller_agent() -> &'static str {
 }
 
 pub(crate) fn detect_project_tag() -> String {
-    let digest =
-        std::env::current_dir().map_or(0, |cwd| fnv1a_32(cwd.as_os_str().as_encoded_bytes()));
+    let digest = std::env::current_dir()
+        .map_or(0, |cwd| fnv1a_32(cwd.as_os_str().as_encoded_bytes()));
     format!("{}:ws-{digest:08x}", detect_caller_agent())
 }
 
@@ -334,7 +399,10 @@ fn is_device_path(p: &Path) -> bool {
     [r"\\.\", r"\\?\", "//./", "//?/"].iter().any(|pfx| lower.starts_with(pfx))
 }
 
-pub(crate) fn open_owned_regular(path: &Path, max_len: Option<u64>) -> Option<File> {
+pub(crate) fn open_owned_regular(
+    path: &Path,
+    max_len: Option<u64>,
+) -> Option<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -351,7 +419,9 @@ pub(crate) fn open_owned_regular(path: &Path, max_len: Option<u64>) -> Option<Fi
     }
     #[cfg(not(unix))]
     {
-        if is_device_path(path) || fs::symlink_metadata(path).ok()?.file_type().is_symlink() {
+        if is_device_path(path)
+            || fs::symlink_metadata(path).ok()?.file_type().is_symlink()
+        {
             return None;
         }
         let mut opts = fs::OpenOptions::new();
@@ -374,16 +444,23 @@ pub(crate) fn append_private_tsv(path: &Path, line: &[u8], max_bytes: u64) {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 
-    let (Some(parent), Some(fname)) = (path.parent(), path.file_name()) else { return };
-    let (Ok(cparent), Ok(cfname)) =
-        (CString::new(parent.as_os_str().as_bytes()), CString::new(fname.as_bytes()))
-    else {
+    let (Some(parent), Some(fname)) = (path.parent(), path.file_name()) else {
         return;
     };
-    let dir_flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let (Ok(cparent), Ok(cfname)) = (
+        CString::new(parent.as_os_str().as_bytes()),
+        CString::new(fname.as_bytes()),
+    ) else {
+        return;
+    };
+    let dir_flags = libc::O_RDONLY
+        | libc::O_DIRECTORY
+        | libc::O_NOFOLLOW
+        | libc::O_CLOEXEC;
     let mut raw_dfd = unsafe { libc::open(cparent.as_ptr(), dir_flags) };
     if raw_dfd < 0 {
-        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
+        let _ =
+            fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
         raw_dfd = unsafe { libc::open(cparent.as_ptr(), dir_flags) };
         if raw_dfd < 0 {
             return;
@@ -402,7 +479,14 @@ pub(crate) fn append_private_tsv(path: &Path, line: &[u8], max_bytes: u64) {
         | libc::O_NONBLOCK
         | libc::O_CLOEXEC;
     let open_reg = || -> Option<(File, u64)> {
-        let fd = unsafe { libc::openat(dir_file.as_raw_fd(), cfname.as_ptr(), open_flags, 0o600) };
+        let fd = unsafe {
+            libc::openat(
+                dir_file.as_raw_fd(),
+                cfname.as_ptr(),
+                open_flags,
+                0o600,
+            )
+        };
         (fd >= 0).then(|| unsafe { File::from_raw_fd(fd) }).and_then(|f| {
             let md = f.metadata().ok()?;
             (md.is_file() && md.uid() == euid).then_some((f, md.len()))
@@ -436,12 +520,16 @@ pub(crate) fn append_private_tsv(path: &Path, line: &[u8], max_bytes: u64) {
         if fs::create_dir_all(parent).is_err() && !parent.is_dir() {
             return;
         }
-        if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+        if fs::symlink_metadata(parent)
+            .is_ok_and(|m| m.file_type().is_symlink())
+        {
             return;
         }
     }
     let open_app = || -> Option<File> {
-        if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink() || !m.is_file()) {
+        if fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_type().is_symlink() || !m.is_file())
+        {
             return None;
         }
         let mut opts = fs::OpenOptions::new();
@@ -482,7 +570,10 @@ pub(crate) fn has_native_bin_magic(b: &[u8]) -> bool {
 
 pub(crate) fn has_executable_magic(hdr: &[u8]) -> bool {
     has_native_bin_magic(hdr)
-        || matches!(hdr.get(..2), Some(b"MZ" | b"#!" | b"@e" | b"@E" | b"@r" | b"@R"))
+        || matches!(
+            hdr.get(..2),
+            Some(b"MZ" | b"#!" | b"@e" | b"@E" | b"@r" | b"@R")
+        )
         || hdr.starts_with(b"\0asm")
 }
 
@@ -491,7 +582,8 @@ fn contains_bytes(hay: &[u8], needle: &[u8]) -> bool {
     if m == 0 || hay.len() < m {
         return false;
     }
-    let (first, last, limit, mut pos) = (needle[0], needle[m - 1], hay.len() - m + 1, 0);
+    let (first, last, limit, mut pos) =
+        (needle[0], needle[m - 1], hay.len() - m + 1, 0);
     while let Some(rel) = hay[pos..limit].iter().position(|&b| b == first) {
         let idx = pos + rel;
         if hay[idx + m - 1] == last && &hay[idx..idx + m] == needle {
@@ -516,13 +608,18 @@ pub(crate) fn scan_file_markers(
     }
     let Ok(mut f) = File::open(path) else { return 0 };
     let Ok(md) = f.metadata() else { return 0 };
-    if !md.is_file() || md.len() < 2 || hard_max_len.is_some_and(|lim| md.len() > lim) {
+    if !md.is_file()
+        || md.len() < 2
+        || hard_max_len.is_some_and(|lim| md.len() > lim)
+    {
         return 0;
     }
     let mut buf = vec![0u8; 64 * 1024 + max_m - 1];
-    let (mut carry, mut scanned, mut hits, mut saw_magic) = (0usize, 0u64, 0u8, false);
+    let (mut carry, mut scanned, mut hits, mut saw_magic) =
+        (0usize, 0u64, 0u8, false);
     while scanned < max_read {
-        let want = ((buf.len() - carry) as u64).min(max_read - scanned) as usize;
+        let want =
+            ((buf.len() - carry) as u64).min(max_read - scanned) as usize;
         if want == 0 {
             break;
         }

@@ -33,10 +33,12 @@ mod trigram_index;
 #[global_allocator]
 static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
-static SAW_BROKEN_PIPE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SAW_BROKEN_PIPE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 #[used]
-static ZRG_CORE_BINARY_MARKER: &[u8; 32] = b"ZRG_CORE_RELEASE_BINARY_MKR_V01\0";
+static ZRG_CORE_BINARY_MARKER: &[u8; 32] =
+    b"ZRG_CORE_RELEASE_BINARY_MKR_V01\0";
 
 #[inline]
 pub(crate) fn note_broken_pipe() {
@@ -45,7 +47,10 @@ pub(crate) fn note_broken_pipe() {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn handle_stdout_error(err: std::io::Error, path: Option<&std::path::Path>) {
+pub(crate) fn handle_stdout_error(
+    err: std::io::Error,
+    path: Option<&std::path::Path>,
+) {
     if err.kind() == std::io::ErrorKind::BrokenPipe {
         note_broken_pipe();
         return;
@@ -73,7 +78,10 @@ fn run_agent_tool_special(
     direct_trailing: Option<Vec<OsString>>,
 ) -> anyhow::Result<(String, u8)> {
     let filtered_argv = || -> Vec<OsString> {
-        let (a1, a2) = AGENT_TOOL_FLAGS.iter().find(|f| f.2 == mode).map_or(("", ""), |f| (f.0, f.1));
+        let (a1, a2) = AGENT_TOOL_FLAGS
+            .iter()
+            .find(|f| f.2 == mode)
+            .map_or(("", ""), |f| (f.0, f.1));
         std::env::args_os().skip(1).filter(|a| a != a1 && a != a2).collect()
     };
     match (mode, direct_trailing) {
@@ -92,21 +100,27 @@ fn run_agent_tool_special(
             };
             Ok((agent_tools::run_audit_agents_cli(fix)?, 0))
         }
-        (SpecialMode::ZrgBench, Some(trailing)) => agent_tools::run_bench_cli(&trailing),
+        (SpecialMode::ZrgBench, Some(trailing)) => {
+            agent_tools::run_bench_cli(&trailing)
+        }
         (SpecialMode::ZrgBench, None) => {
             let filtered = filtered_argv();
-            let pos_dir = crate::flags::parse_low_raw(filtered).ok().and_then(|low| {
-                if let Some(crate::flags::PatternSource::Regexp(p)) = low.patterns.first()
-                    && low.inputs.is_empty()
-                {
-                    Some(PathBuf::from(p))
-                } else {
-                    low.inputs.into_iter().find_map(|inp| match inp {
-                        crate::flags::InputSource::PositionalArgument(os) => Some(PathBuf::from(os)),
-                        _ => None,
-                    })
-                }
-            });
+            let pos_dir =
+                crate::flags::parse_low_raw(filtered).ok().and_then(|low| {
+                    if let Some(crate::flags::PatternSource::Regexp(p)) =
+                        low.patterns.first()
+                        && low.inputs.is_empty()
+                    {
+                        Some(PathBuf::from(p))
+                    } else {
+                        low.inputs.into_iter().find_map(|inp| match inp {
+                            crate::flags::InputSource::PositionalArgument(
+                                os,
+                            ) => Some(PathBuf::from(os)),
+                            _ => None,
+                        })
+                    }
+                });
             agent_tools::run_builtin_bench(pos_dir.as_deref())
         }
         (SpecialMode::ZrgVerify, trailing_opt) => {
@@ -162,26 +176,38 @@ fn try_dispatch_early_cli(
                 .ok()
                 .and_then(|v| v.parse::<usize>().ok())
                 .map(|n| n.clamp(1, 12))
-                .unwrap_or_else(|| (ignore::types::available_parallelism() / 2).clamp(1, 4));
-            let _ = trigram_index::build_index_for_root(std::path::Path::new(&root), threads);
+                .unwrap_or_else(|| {
+                    (ignore::types::available_parallelism() / 2).clamp(1, 4)
+                });
+            let _ = trigram_index::build_index_for_root(
+                std::path::Path::new(&root),
+                threads,
+            );
         }
         telemetry::emit_telemetry_on_exit(proc_started, 0);
         return Some(ExitCode::from(0));
     }
     if first == "--zrg-watch-internal" {
         if let Some(root) = raw.next() {
-            trigram_index::run_watch_daemon_for_root(std::path::Path::new(&root));
+            trigram_index::run_watch_daemon_for_root(std::path::Path::new(
+                &root,
+            ));
         }
         return Some(ExitCode::from(0));
     }
-    let (_, _, tool_mode) = *AGENT_TOOL_FLAGS.iter().find(|&&(a1, a2, _)| first == a1 || first == a2)?;
+    let (_, _, tool_mode) = *AGENT_TOOL_FLAGS
+        .iter()
+        .find(|&&(a1, a2, _)| first == a1 || first == a2)?;
     telemetry::mark_skip();
     Some(match run_agent_tool_special(tool_mode, Some(raw.collect())) {
         Ok((report, code)) => {
             if !report.is_empty()
                 && let Err(e) = write_stdout_str(report.trim_end(), true)
             {
-                return Some(ExitCode::from(handle_top_level_error(e.into(), proc_started)));
+                return Some(ExitCode::from(handle_top_level_error(
+                    e.into(),
+                    proc_started,
+                )));
             }
             ExitCode::from(code)
         }
@@ -194,7 +220,10 @@ fn try_dispatch_early_cli(
 
 #[cold]
 #[inline(never)]
-fn handle_top_level_error(err: anyhow::Error, proc_started: std::time::Instant) -> u8 {
+fn handle_top_level_error(
+    err: anyhow::Error,
+    proc_started: std::time::Instant,
+) -> u8 {
     for cause in err.chain() {
         if let Some(ioerr) = cause.downcast_ref::<std::io::Error>()
             && ioerr.kind() == std::io::ErrorKind::BrokenPipe
@@ -203,18 +232,28 @@ fn handle_top_level_error(err: anyhow::Error, proc_started: std::time::Instant) 
             messages::exit_broken_pipe();
         }
     }
-    let raw_rendered = messages::strip_gnu_os_error_noise(format!("{:#}", err));
+    let raw_rendered =
+        messages::strip_gnu_os_error_noise(format!("{:#}", err));
     let stderr_tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
     let rendered = if stderr_tty {
-        raw_rendered.split('\n').map(messages::sanitize_display_str).collect::<Vec<_>>().join("\n")
+        raw_rendered
+            .split('\n')
+            .map(messages::sanitize_display_str)
+            .collect::<Vec<_>>()
+            .join("\n")
     } else {
         raw_rendered
     };
     let invoked_as_rg = std::env::args_os()
         .next()
-        .and_then(|a| std::path::Path::new(&a).file_name().map(|n| n == "rg" || n == "rg.exe"))
+        .and_then(|a| {
+            std::path::Path::new(&a)
+                .file_name()
+                .map(|n| n == "rg" || n == "rg.exe")
+        })
         .unwrap_or(false);
-    let show_hint = stderr_tty || proc_shared::env_bool_flag("ZRG_FORCE_HINTS") == Some(true);
+    let show_hint = stderr_tty
+        || proc_shared::env_bool_flag("ZRG_FORCE_HINTS") == Some(true);
     if show_hint
         && !messages::is_gnu_grep_compat()
         && !invoked_as_rg
@@ -238,7 +277,8 @@ fn main() -> ExitCode {
         let mut raw = std::env::args_os();
         let _ = raw.next();
         if let Some(first) = raw.next()
-            && let Some(code) = try_dispatch_early_cli(&first, raw, proc_started)
+            && let Some(code) =
+                try_dispatch_early_cli(&first, raw, proc_started)
         {
             return code;
         }
@@ -248,7 +288,8 @@ fn main() -> ExitCode {
         Err(err) => handle_top_level_error(err, proc_started),
     };
     telemetry::emit_telemetry_on_exit(proc_started, exit_u8);
-    if SAW_BROKEN_PIPE.load(std::sync::atomic::Ordering::Relaxed) && messages::is_gnu_grep_compat()
+    if SAW_BROKEN_PIPE.load(std::sync::atomic::Ordering::Relaxed)
+        && messages::is_gnu_grep_compat()
     {
         messages::exit_broken_pipe();
     }
@@ -268,7 +309,9 @@ fn run(result: crate::flags::ParseResult<HiArgs>) -> anyhow::Result<u8> {
     };
     let force_gnu_seq = messages::is_gnu_grep_compat() && {
         let r = args.raw_cli_paths();
-        r.len() > 1 && (args.quit_after_match() || (1..r.len()).any(|i| r[..i].contains(&r[i])))
+        r.len() > 1
+            && (args.quit_after_match()
+                || (1..r.len()).any(|i| r[..i].contains(&r[i])))
     };
     let matched = match args.mode() {
         Mode::Search(_) if !args.matches_possible() => {
@@ -306,15 +349,20 @@ fn run(result: crate::flags::ParseResult<HiArgs>) -> anyhow::Result<u8> {
                 GenerateMode::CompleteBash => flags::generate_complete_bash(),
                 GenerateMode::CompleteZsh => flags::generate_complete_zsh(),
                 GenerateMode::CompleteFish => flags::generate_complete_fish(),
-                GenerateMode::CompleteNushell => flags::generate_complete_nushell(),
-                GenerateMode::CompletePowerShell => flags::generate_complete_powershell(),
+                GenerateMode::CompleteNushell => {
+                    flags::generate_complete_nushell()
+                }
+                GenerateMode::CompletePowerShell => {
+                    flags::generate_complete_powershell()
+                }
             };
             write_stdout_str(out.trim_end(), true)?;
             return Ok(0);
         }
         Mode::ZrgStatus => {
             telemetry::mark_skip();
-            let target = args.first_target_dir().or_else(|| args.cwd_for_status());
+            let target =
+                args.first_target_dir().or_else(|| args.cwd_for_status());
             let msg = trigram_index::status_report(target.as_deref())?;
             let mut out = std::io::stdout().lock();
             write!(out, "{msg}\n{}", telemetry::render_telemetry_report())?;
@@ -323,8 +371,10 @@ fn run(result: crate::flags::ParseResult<HiArgs>) -> anyhow::Result<u8> {
         }
         Mode::ZrgWarm => {
             telemetry::mark_skip();
-            let msg =
-                trigram_index::warm_roots_report(&args.all_target_dirs(), args.intra_file_threads())?;
+            let msg = trigram_index::warm_roots_report(
+                &args.all_target_dirs(),
+                args.intra_file_threads(),
+            )?;
             write_stdout_str(&msg, false)?;
             return Ok(0);
         }
@@ -346,7 +396,8 @@ fn maybe_spawn_auto_index(
 ) {
     if (files_count >= trigram_index::AUTO_INDEX_MIN_FILES
         || bytes_est >= trigram_index::AUTO_INDEX_MIN_BYTES
-        || started_at.elapsed().as_millis() >= trigram_index::AUTO_INDEX_MIN_MILLIS)
+        || started_at.elapsed().as_millis()
+            >= trigram_index::AUTO_INDEX_MIN_MILLIS)
         && let Some(roots) = resolve_roots()
     {
         trigram_index::spawn_auto_index_for_roots(&roots);
@@ -362,16 +413,23 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
 
     let started_at = std::time::Instant::now();
     let haystack_builder = args.haystack_builder();
-    let gnu_stream_order = messages::is_gnu_grep_compat() && args.sort_mode().is_none();
-    let track_auto_index =
-        trigram_index::AUTO_INDEX_MIN_FILES < usize::MAX && args.eligible_index_targets().is_some();
+    let gnu_stream_order =
+        messages::is_gnu_grep_compat() && args.sort_mode().is_none();
+    let track_auto_index = trigram_index::AUTO_INDEX_MIN_FILES < usize::MAX
+        && args.eligible_index_targets().is_some();
 
-    let (mut matched, mut searched, mut files_count, mut bytes_est) = (false, false, 0usize, 0u64);
+    let (mut matched, mut searched, mut files_count, mut bytes_est) =
+        (false, false, 0usize, 0u64);
     let mut stats = args.stats();
-    let mut searcher =
-        args.search_worker(args.matcher()?, args.searcher()?, args.printer(mode, args.stdout()))?;
+    let mut searcher = args.search_worker(
+        args.matcher()?,
+        args.searcher()?,
+        args.printer(mode, args.stdout()),
+    )?;
 
-    let mut search_one = |searcher: &mut crate::search::SearchWorker<grep::cli::StandardStream>,
+    let mut search_one = |searcher: &mut crate::search::SearchWorker<
+        grep::cli::StandardStream,
+    >,
                           haystack: crate::haystack::Haystack|
      -> bool {
         searched = true;
@@ -398,13 +456,22 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
                     return true;
                 }
                 if gnu_stream_order {
-                    if let Err(ferr) = std::io::Write::flush(searcher.printer().get_mut()) {
-                        let _ = searcher.printer().get_mut().take_write_error_flag();
+                    if let Err(ferr) =
+                        std::io::Write::flush(searcher.printer().get_mut())
+                    {
+                        let _ = searcher
+                            .printer()
+                            .get_mut()
+                            .take_write_error_flag();
                         handle_stdout_error(ferr, None);
                         return true;
                     }
                 }
-                err_message!("{}: {}", messages::stderr_path(haystack.path()).display(), err);
+                err_message!(
+                    "{}: {}",
+                    messages::stderr_path(haystack.path()).display(),
+                    err
+                );
                 return false;
             }
         };
@@ -418,7 +485,8 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     if gnu_stream_order {
         for result in args.walk_builder()?.build() {
             if result.is_err()
-                && let Err(ferr) = std::io::Write::flush(searcher.printer().get_mut())
+                && let Err(ferr) =
+                    std::io::Write::flush(searcher.printer().get_mut())
             {
                 let _ = searcher.printer().get_mut().take_write_error_flag();
                 handle_stdout_error(ferr, None);
@@ -431,8 +499,10 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
             }
         }
     } else {
-        let unsorted =
-            args.walk_builder()?.build().filter_map(|r| haystack_builder.build_from_result(r));
+        let unsorted = args
+            .walk_builder()?
+            .build()
+            .filter_map(|r| haystack_builder.build_from_result(r));
         for haystack in args.sort(unsorted) {
             if search_one(&mut searcher, haystack) {
                 break;
@@ -443,7 +513,8 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
         eprint_nothing_searched();
     }
     if let Some(ref stats) = stats
-        && let Err(err) = print_stats(mode, stats, started_at, searcher.printer().get_mut())
+        && let Err(err) =
+            print_stats(mode, stats, started_at, searcher.printer().get_mut())
     {
         let _ = searcher.printer().get_mut().take_write_error_flag();
         handle_stdout_error(err, None);
@@ -452,7 +523,12 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
         let _ = searcher.printer().get_mut().take_write_error_flag();
         handle_stdout_error(err, None);
     }
-    maybe_spawn_auto_index(|| args.eligible_index_roots(), files_count, bytes_est, started_at);
+    maybe_spawn_auto_index(
+        || args.eligible_index_roots(),
+        files_count,
+        bytes_est,
+        started_at,
+    );
     Ok(matched)
 }
 
@@ -472,8 +548,9 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     let matched = AtomicBool::new(false);
     let searched = AtomicBool::new(false);
     let files_count = AtomicUsize::new(0);
-    let need_auto_index_check =
-        trigram_index::AUTO_INDEX_MIN_FILES < usize::MAX && args.eligible_index_targets().is_some();
+    let need_auto_index_check = trigram_index::AUTO_INDEX_MIN_FILES
+        < usize::MAX
+        && args.eligible_index_targets().is_some();
 
     enum GnuOrderedItem {
         Stdout(termcolor::Buffer),
@@ -482,8 +559,9 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
 
     let can_batch_writes = args.can_batch_buffer_writes();
     let gnu_det_order = messages::is_gnu_grep_compat() && can_batch_writes;
-    let gnu_ordered_chunks: Option<std::sync::Mutex<Vec<(usize, Vec<u8>, usize, GnuOrderedItem)>>> =
-        gnu_det_order.then(|| std::sync::Mutex::new(Vec::new()));
+    let gnu_ordered_chunks: Option<
+        std::sync::Mutex<Vec<(usize, Vec<u8>, usize, GnuOrderedItem)>>,
+    > = gnu_det_order.then(|| std::sync::Mutex::new(Vec::new()));
     let gnu_seq = AtomicUsize::new(0);
     let cli_roots = args.raw_cli_paths();
     let gnu_rank_key = |hp: &std::path::Path| -> (usize, Vec<u8>) {
@@ -500,11 +578,16 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     };
     let quit_flag = AtomicBool::new(false);
 
-    let mut searcher =
-        args.search_worker(args.matcher()?, args.searcher()?, args.printer(mode, bufwtr.buffer()))?;
+    let mut searcher = args.search_worker(
+        args.matcher()?,
+        args.searcher()?,
+        args.printer(mode, bufwtr.buffer()),
+    )?;
     args.walk_builder()?.build_parallel().run(|| {
-        let (bufwtr, stats, matched, searched) = (&bufwtr, &stats, &matched, &searched);
-        let (files_count, quit_flag, haystack_builder) = (&files_count, &quit_flag, &haystack_builder);
+        let (bufwtr, stats, matched, searched) =
+            (&bufwtr, &stats, &matched, &searched);
+        let (files_count, quit_flag, haystack_builder) =
+            (&files_count, &quit_flag, &haystack_builder);
         let (gnu_ordered_chunks, gnu_seq) = (&gnu_ordered_chunks, &gnu_seq);
 
         struct WorkerFlushGuard<'a> {
@@ -517,11 +600,14 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
         impl Drop for WorkerFlushGuard<'_> {
             fn drop(&mut self) {
                 if self.local_files > 0 {
-                    self.files_count.fetch_add(self.local_files, Ordering::Relaxed);
+                    self.files_count
+                        .fetch_add(self.local_files, Ordering::Relaxed);
                 }
                 if !self.gnu_det_order
-                    && let Err(err) =
-                        search::flush_buffer_writer(self.bufwtr, self.searcher.printer().get_mut())
+                    && let Err(err) = search::flush_buffer_writer(
+                        self.bufwtr,
+                        self.searcher.printer().get_mut(),
+                    )
                 {
                     handle_stdout_error(err, None);
                 }
@@ -542,15 +628,21 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
                 return WalkState::Quit;
             }
             let haystack = match result {
-                Ok(dent) => match haystack_builder.build_from_result(Ok(dent)) {
+                Ok(dent) => match haystack_builder.build_from_result(Ok(dent))
+                {
                     Some(haystack) => haystack,
                     None => return WalkState::Continue,
                 },
                 Err(err) => {
                     if let Some(ref ordered_vec) = *gnu_ordered_chunks {
-                        let (rank, key_bytes) = messages::extract_ignore_error_path(&err)
-                            .map_or_else(|| (usize::MAX, Vec::new()), gnu_rank_key);
-                        let (is_hard, maybe_line) = messages::format_gnu_walk_error(err);
+                        let (rank, key_bytes) =
+                            messages::extract_ignore_error_path(&err)
+                                .map_or_else(
+                                    || (usize::MAX, Vec::new()),
+                                    gnu_rank_key,
+                                );
+                        let (is_hard, maybe_line) =
+                            messages::format_gnu_walk_error(err);
                         if is_hard {
                             messages::set_errored();
                         }
@@ -576,7 +668,8 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
             if need_auto_index_check {
                 guard.local_files += 1;
                 if guard.local_files >= 64 {
-                    files_count.fetch_add(guard.local_files, Ordering::Relaxed);
+                    files_count
+                        .fetch_add(guard.local_files, Ordering::Relaxed);
                     guard.local_files = 0;
                 }
             }
@@ -590,22 +683,32 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
                         matched.store(true, Ordering::Relaxed);
                     }
                     if let Some(ref locked_stats) = *stats {
-                        *locked_stats.lock().unwrap() += search_result.stats().unwrap();
+                        *locked_stats.lock().unwrap() +=
+                            search_result.stats().unwrap();
                     }
                 }
                 Err(err) => {
                     if gnu_ordered_chunks.is_some() {
                         messages::set_errored();
                         if messages::messages() {
-                            let body = messages::strip_gnu_os_error_noise(format!(
-                                "{}: {}",
-                                messages::stderr_path(haystack.path()).display(),
-                                err
+                            let body =
+                                messages::strip_gnu_os_error_noise(format!(
+                                    "{}: {}",
+                                    messages::stderr_path(haystack.path())
+                                        .display(),
+                                    err
+                                ));
+                            search_err_line = Some(format!(
+                                "{}: {body}",
+                                messages::diag_prog_prefix()
                             ));
-                            search_err_line = Some(format!("{}: {body}", messages::diag_prog_prefix()));
                         }
                     } else {
-                        err_message!("{}: {}", messages::stderr_path(haystack.path()).display(), err);
+                        err_message!(
+                            "{}: {}",
+                            messages::stderr_path(haystack.path()).display(),
+                            err
+                        );
                     }
                 }
             }
@@ -616,21 +719,38 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
                     let mut locked = ordered_vec.lock().unwrap();
                     if cur_len > 0 {
                         let mut out_buf = bufwtr.buffer();
-                        std::mem::swap(guard.searcher.printer().get_mut(), &mut out_buf);
+                        std::mem::swap(
+                            guard.searcher.printer().get_mut(),
+                            &mut out_buf,
+                        );
                         let seq = gnu_seq.fetch_add(1, Ordering::Relaxed);
-                        locked.push((rank, key_bytes.clone(), seq, GnuOrderedItem::Stdout(out_buf)));
+                        locked.push((
+                            rank,
+                            key_bytes.clone(),
+                            seq,
+                            GnuOrderedItem::Stdout(out_buf),
+                        ));
                     }
                     if let Some(err_line) = search_err_line {
                         let seq = gnu_seq.fetch_add(1, Ordering::Relaxed);
-                        locked.push((rank, key_bytes, seq, GnuOrderedItem::Stderr(err_line)));
+                        locked.push((
+                            rank,
+                            key_bytes,
+                            seq,
+                            GnuOrderedItem::Stderr(err_line),
+                        ));
                     }
                 }
-            } else if cur_len > 0 && (!can_batch_writes || cur_len >= search::BATCH_FLUSH_BYTES) {
-                if let Err(err) =
-                    search::flush_buffer_writer(bufwtr, guard.searcher.printer().get_mut())
-                {
-                    let stop_walk =
-                        err.kind() == std::io::ErrorKind::BrokenPipe || messages::is_gnu_grep_compat();
+            } else if cur_len > 0
+                && (!can_batch_writes || cur_len >= search::BATCH_FLUSH_BYTES)
+            {
+                if let Err(err) = search::flush_buffer_writer(
+                    bufwtr,
+                    guard.searcher.printer().get_mut(),
+                ) {
+                    let stop_walk = err.kind()
+                        == std::io::ErrorKind::BrokenPipe
+                        || messages::is_gnu_grep_compat();
                     handle_stdout_error(err, Some(haystack.path()));
                     if stop_walk {
                         quit_flag.store(true, Ordering::Relaxed);
@@ -647,15 +767,18 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     });
     if let Some(ordered_vec) = gnu_ordered_chunks {
         let mut items = ordered_vec.into_inner().unwrap();
-        items.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(&b.2)));
+        items.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| a.1.cmp(&b.1))
+                .then_with(|| a.2.cmp(&b.2))
+        });
         let mut stdout_failed = false;
         for (_, _, _, item) in items {
             match item {
                 GnuOrderedItem::Stdout(buf) => {
-                    if !stdout_failed
-                        && let Err(err) = bufwtr.print(&buf)
-                    {
-                        let is_pipe = err.kind() == std::io::ErrorKind::BrokenPipe;
+                    if !stdout_failed && let Err(err) = bufwtr.print(&buf) {
+                        let is_pipe =
+                            err.kind() == std::io::ErrorKind::BrokenPipe;
                         handle_stdout_error(err, None);
                         stdout_failed = true;
                         if is_pipe {
@@ -663,7 +786,9 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
                         }
                     }
                 }
-                GnuOrderedItem::Stderr(line) => messages::emit_prebuilt_stderr_line(&line),
+                GnuOrderedItem::Stderr(line) => {
+                    messages::emit_prebuilt_stderr_line(&line)
+                }
             }
         }
     }
@@ -678,29 +803,43 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
             handle_stdout_error(err, None);
         }
     }
-    maybe_spawn_auto_index(|| args.eligible_index_roots(), files_count.load(Ordering::Relaxed), 0, started_at);
+    maybe_spawn_auto_index(
+        || args.eligible_index_roots(),
+        files_count.load(Ordering::Relaxed),
+        0,
+        started_at,
+    );
     Ok(matched.load(Ordering::SeqCst))
 }
 
-fn wrap_walkdir_io_err(err: ignore::Error, cur_path: Option<&std::path::Path>) -> ignore::Error {
+fn wrap_walkdir_io_err(
+    err: ignore::Error,
+    cur_path: Option<&std::path::Path>,
+) -> ignore::Error {
     match err {
-        ignore::Error::WithDepth { depth, err } => {
-            ignore::Error::WithDepth { depth, err: Box::new(wrap_walkdir_io_err(*err, cur_path)) }
-        }
-        ignore::Error::WithLineNumber { line, err } => ignore::Error::WithLineNumber {
-            line,
+        ignore::Error::WithDepth { depth, err } => ignore::Error::WithDepth {
+            depth,
             err: Box::new(wrap_walkdir_io_err(*err, cur_path)),
         },
-        ignore::Error::Partial(errs) => {
-            ignore::Error::Partial(errs.into_iter().map(|e| wrap_walkdir_io_err(e, cur_path)).collect())
+        ignore::Error::WithLineNumber { line, err } => {
+            ignore::Error::WithLineNumber {
+                line,
+                err: Box::new(wrap_walkdir_io_err(*err, cur_path)),
+            }
         }
+        ignore::Error::Partial(errs) => ignore::Error::Partial(
+            errs.into_iter()
+                .map(|e| wrap_walkdir_io_err(e, cur_path))
+                .collect(),
+        ),
         ignore::Error::WithPath { path, err } => {
             let inner = wrap_walkdir_io_err(*err, Some(path.as_path()));
             ignore::Error::WithPath { path, err: Box::new(inner) }
         }
         ignore::Error::Io(ioe) => {
             let Some(p) = cur_path else { return ignore::Error::Io(ioe) };
-            let p_disp = if std::io::IsTerminal::is_terminal(&std::io::stderr()) {
+            let p_disp = if std::io::IsTerminal::is_terminal(&std::io::stderr())
+            {
                 crate::messages::sanitize_display_path(p)
             } else {
                 p.display().to_string()
@@ -714,7 +853,11 @@ fn wrap_walkdir_io_err(err: ignore::Error, cur_path: Option<&std::path::Path>) -
     }
 }
 
-fn emit_files_seq<I>(args: &HiArgs, started_at: std::time::Instant, iter: I) -> anyhow::Result<bool>
+fn emit_files_seq<I>(
+    args: &HiArgs,
+    started_at: std::time::Instant,
+    iter: I,
+) -> anyhow::Result<bool>
 where
     I: IntoIterator<Item = crate::haystack::Haystack>,
 {
@@ -743,11 +886,19 @@ where
             return Err(err.into());
         }
     }
-    maybe_spawn_auto_index(|| args.eligible_files_index_roots(), files_count, 0, started_at);
+    maybe_spawn_auto_index(
+        || args.eligible_files_index_roots(),
+        files_count,
+        0,
+        started_at,
+    );
     Ok(matched)
 }
 
-#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.unlikely.zrg_files"))]
+#[cfg_attr(
+    target_os = "linux",
+    unsafe(link_section = ".text.unlikely.zrg_files")
+)]
 #[inline(never)]
 fn files(args: &HiArgs) -> anyhow::Result<bool> {
     if let Some(matched) = trigram_index::try_files_indexed(args)? {
@@ -761,7 +912,8 @@ fn files(args: &HiArgs) -> anyhow::Result<bool> {
         && let Some((kind, reverse)) = args.sort_mode()
     {
         type Item = (crate::haystack::Haystack, Option<std::time::SystemTime>);
-        let chunks_mu: std::sync::Mutex<Vec<Vec<Item>>> = std::sync::Mutex::new(Vec::new());
+        let chunks_mu: std::sync::Mutex<Vec<Vec<Item>>> =
+            std::sync::Mutex::new(Vec::new());
         args.walk_builder_parallel_files()?.build_parallel().run(|| {
             let (haystack_builder, sink) = (&haystack_builder, &chunks_mu);
             struct LocalCollector<'a> {
@@ -771,22 +923,31 @@ fn files(args: &HiArgs) -> anyhow::Result<bool> {
             impl Drop for LocalCollector<'_> {
                 fn drop(&mut self) {
                     if !self.items.is_empty() {
-                        self.sink.lock().unwrap().push(std::mem::take(&mut self.items));
+                        self.sink
+                            .lock()
+                            .unwrap()
+                            .push(std::mem::take(&mut self.items));
                     }
                 }
             }
-            let mut local = LocalCollector { items: Vec::with_capacity(256), sink };
+            let mut local =
+                LocalCollector { items: Vec::with_capacity(256), sink };
             Box::new(move |result| {
                 let is_path = matches!(kind, crate::flags::SortModeKind::Path);
                 let ts = if is_path {
                     None
                 } else {
                     result.as_ref().ok().and_then(|d| {
-                        d.metadata().ok().and_then(|m| crate::flags::extract_sort_timestamp(&m, kind).ok())
+                        d.metadata().ok().and_then(|m| {
+                            crate::flags::extract_sort_timestamp(&m, kind).ok()
+                        })
                     })
                 };
-                let normalized = result.map_err(|e| wrap_walkdir_io_err(e, None));
-                if let Some(haystack) = haystack_builder.build_from_result(normalized) {
+                let normalized =
+                    result.map_err(|e| wrap_walkdir_io_err(e, None));
+                if let Some(haystack) =
+                    haystack_builder.build_from_result(normalized)
+                {
                     local.items.push((haystack, ts));
                 }
                 WalkState::Continue
@@ -800,22 +961,41 @@ fn files(args: &HiArgs) -> anyhow::Result<bool> {
         }
         if matches!(kind, crate::flags::SortModeKind::Path) {
             all.sort_unstable_by(|(a, _), (b, _)| {
-                if reverse { b.path().cmp(a.path()) } else { a.path().cmp(b.path()) }
+                if reverse {
+                    b.path().cmp(a.path())
+                } else {
+                    a.path().cmp(b.path())
+                }
             });
         } else {
             all.sort_unstable_by(|(a, t1), (b, t2)| {
-                crate::flags::cmp_optional_time(t1, a.path(), t2, b.path(), reverse)
+                crate::flags::cmp_optional_time(
+                    t1,
+                    a.path(),
+                    t2,
+                    b.path(),
+                    reverse,
+                )
             });
         }
-        return emit_files_seq(args, started_at, all.into_iter().map(|(h, _)| h));
+        return emit_files_seq(
+            args,
+            started_at,
+            all.into_iter().map(|(h, _)| h),
+        );
     }
 
-    let unsorted =
-        args.walk_builder()?.build().filter_map(|r| haystack_builder.build_from_result(r));
+    let unsorted = args
+        .walk_builder()?
+        .build()
+        .filter_map(|r| haystack_builder.build_from_result(r));
     emit_files_seq(args, started_at, args.sort(unsorted))
 }
 
-fn record_files_io_err(err: std::io::Error, slot: &std::sync::Mutex<Option<std::io::Error>>) {
+fn record_files_io_err(
+    err: std::io::Error,
+    slot: &std::sync::Mutex<Option<std::io::Error>>,
+) {
     if err.kind() == std::io::ErrorKind::BrokenPipe {
         note_broken_pipe();
     } else {
@@ -826,7 +1006,10 @@ fn record_files_io_err(err: std::io::Error, slot: &std::sync::Mutex<Option<std::
     }
 }
 
-#[cfg_attr(target_os = "linux", unsafe(link_section = ".text.unlikely.zrg_files"))]
+#[cfg_attr(
+    target_os = "linux",
+    unsafe(link_section = ".text.unlikely.zrg_files")
+)]
 #[inline(never)]
 fn files_parallel(args: &HiArgs) -> anyhow::Result<bool> {
     use std::sync::{
@@ -849,8 +1032,10 @@ fn files_parallel(args: &HiArgs) -> anyhow::Result<bool> {
     let fatal_err: Mutex<Option<std::io::Error>> = Mutex::new(None);
 
     args.walk_builder()?.build_parallel().run(|| {
-        let (haystack_builder, bufwtr, matched) = (&haystack_builder, &bufwtr, &matched);
-        let (files_count, quit_flag, fatal_err) = (&files_count, &quit_flag, &fatal_err);
+        let (haystack_builder, bufwtr, matched) =
+            (&haystack_builder, &bufwtr, &matched);
+        let (files_count, quit_flag, fatal_err) =
+            (&files_count, &quit_flag, &fatal_err);
 
         struct FilesFlushGuard<'a> {
             pp: grep::printer::PathPrinter<termcolor::Buffer>,
@@ -862,9 +1047,12 @@ fn files_parallel(args: &HiArgs) -> anyhow::Result<bool> {
         impl Drop for FilesFlushGuard<'_> {
             fn drop(&mut self) {
                 if self.local_files > 0 {
-                    self.files_count.fetch_add(self.local_files, Ordering::Relaxed);
+                    self.files_count
+                        .fetch_add(self.local_files, Ordering::Relaxed);
                 }
-                if let Err(err) = search::flush_buffer_writer(self.bufwtr, self.pp.get_mut()) {
+                if let Err(err) =
+                    search::flush_buffer_writer(self.bufwtr, self.pp.get_mut())
+                {
                     record_files_io_err(err, self.fatal_err);
                 }
             }
@@ -883,7 +1071,8 @@ fn files_parallel(args: &HiArgs) -> anyhow::Result<bool> {
             if quit_flag.load(Ordering::Relaxed) {
                 return WalkState::Quit;
             }
-            let Some(haystack) = haystack_builder.build_from_result(result) else {
+            let Some(haystack) = haystack_builder.build_from_result(result)
+            else {
                 return WalkState::Continue;
             };
             guard.local_files += 1;
@@ -906,7 +1095,9 @@ fn files_parallel(args: &HiArgs) -> anyhow::Result<bool> {
             }
             let cur_len = guard.pp.get_mut().as_slice().len();
             if !can_batch || cur_len >= search::BATCH_FLUSH_BYTES {
-                if let Err(err) = search::flush_buffer_writer(bufwtr, guard.pp.get_mut()) {
+                if let Err(err) =
+                    search::flush_buffer_writer(bufwtr, guard.pp.get_mut())
+                {
                     record_files_io_err(err, fatal_err);
                     quit_flag.store(true, Ordering::Relaxed);
                     return WalkState::Quit;
@@ -968,12 +1159,16 @@ fn special(mode: SpecialMode) -> anyhow::Result<u8> {
         SpecialMode::ZrgDoctor => doctor::render_doctor_report()?,
         SpecialMode::ZrgGain => telemetry::render_gain_report(false),
         SpecialMode::ZrgGainJson => telemetry::render_gain_report(true),
-        SpecialMode::ZrgAuditAgents | SpecialMode::ZrgBench | SpecialMode::ZrgVerify => {
+        SpecialMode::ZrgAuditAgents
+        | SpecialMode::ZrgBench
+        | SpecialMode::ZrgVerify => {
             let (out, code) = run_agent_tool_special(mode, None)?;
             exit = code;
             out
         }
-        SpecialMode::ZrgTelemetry(t) => telemetry::set_telemetry_mode(t.as_str())?,
+        SpecialMode::ZrgTelemetry(t) => {
+            telemetry::set_telemetry_mode(t.as_str())?
+        }
     };
     if !output.is_empty() {
         write_stdout_str(output.trim_end(), true)?;

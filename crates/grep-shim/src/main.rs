@@ -13,7 +13,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::hint::black_box;
 #[cfg(unix)]
-use std::io::Read;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+#[rustfmt::skip]
 #[path = "../../core/proc_shared.rs"]
 mod proc_shared;
 
@@ -169,6 +170,84 @@ fn is_trusted_sibling_zrg(cand: &Path, self_exe: &Path, self_id: Option<&FileId>
     false
 }
 
+#[cfg(unix)]
+const SHIM_PROBE_MAGIC: &[u8; 8] = b"ZRGPRB01";
+
+#[cfg(unix)]
+fn shim_zrg_probe_cache_path() -> Option<PathBuf> {
+    let base = proc_shared::safe_non_tmp_env_dir("XDG_CACHE_HOME").or_else(|| {
+        proc_shared::user_home_dir()
+            .and_then(|h| proc_shared::normalize_safe_non_tmp_abs_path(&h.join(".cache")))
+    })?;
+    Some(base.join("zrg/v2/.shim_zrg_probe"))
+}
+
+#[cfg(unix)]
+fn read_zrg_pcre2_probe_cache(cand: &Path) -> Option<bool> {
+    let md = fs::metadata(cand).ok()?;
+    let path = shim_zrg_probe_cache_path()?;
+    let mut f = proc_shared::open_owned_regular(&path, Some(64))?;
+    let mut buf = [0u8; 64];
+    f.read_exact(&mut buf).ok()?;
+    if &buf[..8] != SHIM_PROBE_MAGIC || buf[48] > 1 {
+        return None;
+    }
+    let u64_at = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+    let i64_at = |o: usize| i64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+    (u64_at(8) == md.dev()
+        && u64_at(16) == md.ino()
+        && u64_at(24) == md.len()
+        && i64_at(32) == md.mtime()
+        && i64_at(40) == md.mtime_nsec())
+    .then_some(buf[48] != 0)
+}
+
+#[cfg(unix)]
+fn write_zrg_pcre2_probe_cache(cand: &Path, lacks_pcre2: bool) {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    let (Ok(md), Some(path)) = (fs::metadata(cand), shim_zrg_probe_cache_path()) else {
+        return;
+    };
+    let Some(parent) = path.parent() else { return };
+    if !parent.is_dir() {
+        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
+    }
+    let euid = unsafe { libc::geteuid() };
+    if !fs::symlink_metadata(parent)
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && m.uid() == euid)
+    {
+        return;
+    }
+    let mut buf = [0u8; 64];
+    buf[..8].copy_from_slice(SHIM_PROBE_MAGIC);
+    buf[8..16].copy_from_slice(&md.dev().to_le_bytes());
+    buf[16..24].copy_from_slice(&md.ino().to_le_bytes());
+    buf[24..32].copy_from_slice(&md.len().to_le_bytes());
+    buf[32..40].copy_from_slice(&md.mtime().to_le_bytes());
+    buf[40..48].copy_from_slice(&md.mtime_nsec().to_le_bytes());
+    buf[48] = u8::from(lacks_pcre2);
+    let tmp = parent.join(format!(".shim_zrg_probe.tmp.{}", std::process::id()));
+    let Ok(mut f) = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&tmp)
+    else {
+        return;
+    };
+    if f.write_all(&buf).is_ok() {
+        drop(f);
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        drop(f);
+        let _ = fs::remove_file(&tmp);
+    }
+}
+
 /// Validates `cand` as a genuine `zrg` binary in a single pass and returns `Some(lacks_pcre2)`.
 fn probe_zrg_bin(
     cand: &Path,
@@ -181,7 +260,17 @@ fn probe_zrg_bin(
     const CORE: [u8; 31] = xor_bytes(b"ZRG_CORE_RELEASE_BINARY_MKR_V01", 0x5a);
 
     if sib_exe.is_some_and(|exe| is_trusted_sibling_zrg(cand, exe, self_id)) {
-        return Some(check_pcre2 && scan_markers(cand, &[PCRE2_MSG], 8 << 20, 0b1, 0) != 0);
+        if !check_pcre2 {
+            return Some(false);
+        }
+        #[cfg(unix)]
+        if let Some(cached) = read_zrg_pcre2_probe_cache(cand) {
+            return Some(cached);
+        }
+        let lacks_pcre2 = scan_markers(cand, &[PCRE2_MSG], 8 << 20, 0b1, 0) != 0;
+        #[cfg(unix)]
+        write_zrg_pcre2_probe_cache(cand, lacks_pcre2);
+        return Some(lacks_pcre2);
     }
     if !is_distinct_regular_file(cand, self_id) || has_shim_path(cand) {
         return None;
@@ -257,6 +346,12 @@ fn resolve_real_grep(prog: &str, self_id: Option<&FileId>) -> Option<PathBuf> {
             env::var_os("ZRG_REAL_GREP").map(PathBuf::from).filter(|p| p.is_absolute() && ok(p))
         {
             return Some(pb);
+        }
+        for sys in ["/usr/bin/grep", "/bin/grep"] {
+            let p = Path::new(sys);
+            if ok(p) {
+                return Some(p.to_path_buf());
+            }
         }
         let names: &[&str] = if prog == "grep" { &["grep"] } else { &["grep", prog] };
         if let Some(found) = env::var_os("PATH").and_then(|pv| {
@@ -1092,7 +1187,7 @@ fn translate_to_zrg_with(
     }
     let implicit_cwd = opts.operands.is_empty() && opts.recursive;
     let raw_paths: Vec<String> = if opts.operands.is_empty() {
-        bail_if!(!opts.recursive, Some("stdin_filter"));
+        bail_if!(!opts.recursive, None);
         vec![".".to_owned()]
     } else {
         opts.operands

@@ -165,7 +165,7 @@ is_zrg_managed_binary() {
   local shim_mkr="ZRG_GREP_SHIM_""BINARY_MARKER_V01" core_mkr="ZRG_CORE_RELEASE_""BINARY_MKR_V01"
   LC_ALL=C "$SYS_GREP" -Faq "$shim_mkr" "$p" 2>/dev/null || LC_ALL=C "$SYS_GREP" -Faq "$core_mkr" "$p" 2>/dev/null || \
     { LC_ALL=C "$SYS_GREP" -Faq 'zrg-grep-shim' "$p" 2>/dev/null && LC_ALL=C "$SYS_GREP" -Faq 'ZRG_TELEMETRY_DIR' "$p" 2>/dev/null; } || \
-    { LC_ALL=C "$SYS_GREP" -Faq -- '--zrg-warm' "$p" 2>/dev/null && LC_ALL=C "$SYS_GREP" -Faq 'ZRGIDX0' "$p" 2>/dev/null; }
+    { LC_ALL=C "$SYS_GREP" -Faq -- '--zrg-warm' "$p" 2>/dev/null && LC_ALL=C "$SYS_GREP" -Faq 'ZRGIDX' "$p" 2>/dev/null; }
 }
 
 ensure_not_directory() {

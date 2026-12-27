@@ -365,7 +365,11 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
                     }
                     continue;
                 }
-                if !self.sink_context_line(buf, &line, SinkContextKind::Before)? {
+                if !self.sink_context_line(
+                    buf,
+                    &line,
+                    SinkContextKind::Before,
+                )? {
                     return Ok(false);
                 }
             }
@@ -409,7 +413,11 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
                     return Ok(false);
                 }
                 self.after_context_left = after_context_left - 1;
-            } else if !self.sink_context_line(buf, &line, SinkContextKind::After)? {
+            } else if !self.sink_context_line(
+                buf,
+                &line,
+                SinkContextKind::After,
+            )? {
                 return Ok(false);
             }
             if self.after_context_left == 0 {
@@ -513,7 +521,8 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             }
         }
         self.in_invert_span_cont = false;
-        if self.gnu_utf8_active() && !self.after_context_by_line(buf, buf.len())?
+        if self.gnu_utf8_active()
+            && !self.after_context_by_line(buf, buf.len())?
         {
             return Ok(false);
         }
@@ -529,7 +538,8 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
 
         debug_assert!(!self.config.passthru);
         while !buf[self.pos()..].is_empty() {
-            if self.has_exceeded_match_limit() && self.after_context_left == 0 {
+            if self.has_exceeded_match_limit() && self.after_context_left == 0
+            {
                 break;
             }
             if self.config.stop_on_nonmatch && self.has_matched {
@@ -539,7 +549,9 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
                 if !self.match_by_line_fast_invert(buf)? {
                     return Ok(Stop);
                 }
-            } else if let Some(line) = self.find_by_line_fast(buf, &mut seed)? {
+            } else if let Some(line) =
+                self.find_by_line_fast(buf, &mut seed)?
+            {
                 self.has_matched = true;
                 self.count += 1;
                 if self.config.max_context() > 0 {
@@ -713,9 +725,7 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         if self.binary && self.detect_binary(buf, range)? {
             return Ok(false);
         }
-        if !already_checked_break
-            && !self.sink_break_context(range.start())?
-        {
+        if !already_checked_break && !self.sink_break_context(range.start())? {
             return Ok(false);
         }
         if self.gnu_utf8_active() && !is_glibc_utf8(&buf[*range]) {
@@ -723,11 +733,9 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         }
         self.count_lines(buf, range.start());
         if self.config.gnu_utf8_only_match_check && !self.config.invert_match {
-            let trimmed_len = lines::without_terminator(
-                &buf[*range],
-                self.config.line_term,
-            )
-            .len();
+            let trimmed_len =
+                lines::without_terminator(&buf[*range], self.config.line_term)
+                    .len();
             let capped = &buf[..range.start() + trimmed_len];
             if let Some(m0) = self
                 .matcher

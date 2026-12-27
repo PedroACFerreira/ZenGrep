@@ -8,31 +8,38 @@ use std::{
 
 use grep::regex::TrigramPlan;
 
+pub(super) use super::zidx_vfs::read_bounded_owner_regular_bytes;
 use super::{
-    LoadedIndex, POST_FLAG_BITMAP, StatStamp, compute_posting_csum32, encode_varint, pack_tri,
-    index_file_path, promote_to_enclosing_git_root,
+    LoadedIndex, StatStamp, compute_posting_csum32, encode_varint,
+    index_file_path, pack_tri, promote_to_enclosing_git_root,
     zidx_vfs::{self, read_bounded_owner_regular_string},
 };
 use crate::flags::IndexTarget;
-pub(super) use super::zidx_vfs::read_bounded_owner_regular_bytes;
 
 pub(super) const CHUNK_FILE_MASK: u32 = 0x07FF_FFFF;
 pub(super) const CHUNK_COUNT_SHIFT: u32 = 27;
-pub(super) const SUPERCHUNK_MAX_FILES: u32 = 2;
-pub(super) const SUPERCHUNK_MAX_BYTES: u64 = 65_536;
-const STOP_TRIGRAM_MIN_CHUNKS: usize = 1_024;
-const STOP_TRIGRAM_DIVISOR: usize = 8;
+pub(super) const SUPERCHUNK_MAX_FILES: u32 = 4;
+pub(super) const SUPERCHUNK_MAX_BYTES: u64 = 32 * 1024;
+/// Smaller indexes keep every posting list: they cost little, and incremental builds can never
+/// restore an elided one.
+const STOP_TRIGRAM_MIN_CHUNKS: usize = 512;
+const STOP_TRIGRAM_DIVISOR: usize = 2;
 
 #[inline]
 pub(super) fn is_stop_trigram(doc_freq: usize, total_chunks: usize) -> bool {
-    total_chunks >= STOP_TRIGRAM_MIN_CHUNKS && doc_freq >= (total_chunks / STOP_TRIGRAM_DIVISOR)
+    is_certain_stop_trigram(doc_freq, total_chunks, total_chunks)
 }
 
 /// Mid-build form of [`is_stop_trigram`]: with `seen_chunks <= total_chunks <= chunk_upper`,
 /// a `true` here guarantees the final verdict is `true` too, so postings can be dropped early.
 #[inline]
-pub(super) fn is_certain_stop_trigram(doc_freq: usize, seen_chunks: usize, chunk_upper: usize) -> bool {
-    seen_chunks >= STOP_TRIGRAM_MIN_CHUNKS && doc_freq >= (chunk_upper / STOP_TRIGRAM_DIVISOR)
+pub(super) fn is_certain_stop_trigram(
+    doc_freq: usize,
+    seen_chunks: usize,
+    chunk_upper: usize,
+) -> bool {
+    seen_chunks >= STOP_TRIGRAM_MIN_CHUNKS
+        && doc_freq >= chunk_upper / STOP_TRIGRAM_DIVISOR
 }
 
 #[inline]
@@ -43,7 +50,10 @@ pub(super) fn pack_chunk_span(first_fid: u32, count: u32) -> u32 {
 
 #[inline]
 pub(super) fn unpack_chunk_span(packed: u32) -> (usize, usize) {
-    ((packed & CHUNK_FILE_MASK) as usize, ((packed >> CHUNK_COUNT_SHIFT) as usize) + 1)
+    (
+        (packed & CHUNK_FILE_MASK) as usize,
+        ((packed >> CHUNK_COUNT_SHIFT) as usize) + 1,
+    )
 }
 
 #[inline]
@@ -65,7 +75,11 @@ fn set_bit_range(bits: &mut [u64], start: usize, cnt: usize) {
 }
 
 #[inline]
-pub(super) fn mark_chunk_span_bits(packed: u32, num_files: usize, fbits: &mut [u64]) -> bool {
+pub(super) fn mark_chunk_span_bits(
+    packed: u32,
+    num_files: usize,
+    fbits: &mut [u64],
+) -> bool {
     let (fid, cnt) = unpack_chunk_span(packed);
     if !fid
         .checked_add(cnt)
@@ -77,7 +91,7 @@ pub(super) fn mark_chunk_span_bits(packed: u32, num_files: usize, fbits: &mut [u
     true
 }
 
-/// Streaming encoder for `ZRGIDX09` Nibble-Pair + RLE postings:
+/// Streaming encoder for `ZRGIDX10` Nibble-Pair + RLE postings:
 /// - `0x00` + `varint(run - 2)`: `run >= 2` consecutive `+1` deltas.
 /// - `0x10..=0xEF`: high nibble `d1` (`1..=14`), low nibble `d2` (`0` = none, `1..=15` = second delta).
 /// - `0xF0..=0xF7`: single delta `15 + (b & 7)` (`15..=22`).
@@ -92,13 +106,19 @@ pub(super) struct PostingStreamEncoder {
 
 impl PostingStreamEncoder {
     #[inline]
-    pub(super) fn new() -> Self { Self::default() }
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
 
     #[inline]
-    pub(super) fn reset(&mut self) { *self = Self::default(); }
+    pub(super) fn reset(&mut self) {
+        *self = Self::default();
+    }
 
     #[inline]
-    pub(super) fn last_cid(&self) -> u32 { self.last_cid }
+    pub(super) fn last_cid(&self) -> u32 {
+        self.last_cid
+    }
 
     #[inline]
     pub(super) fn push(&mut self, cid: u32, out: &mut Vec<u8>) {
@@ -205,14 +225,16 @@ pub(super) fn decode_nibrle_core(
         return None;
     }
     let mut pos = 0usize;
-    let mut cur = read_varint_at(slice, &mut pos).filter(|&c| (c as usize) < max_chunks)?;
+    let mut cur = read_varint_at(slice, &mut pos)
+        .filter(|&c| (c as usize) < max_chunks)?;
     if !on_span(cur, 1) {
         return None;
     }
     let mut count = 1usize;
     macro_rules! step_delta {
         ($d:expr) => {{
-            let next = cur.checked_add($d).filter(|&n| (n as usize) < max_chunks)?;
+            let next =
+                cur.checked_add($d).filter(|&n| (n as usize) < max_chunks)?;
             cur = next;
             count += 1;
             on_span(next, 1).then_some(())?
@@ -222,7 +244,8 @@ pub(super) fn decode_nibrle_core(
         let b = slice[pos];
         pos += 1;
         if b == 0 {
-            let run = read_varint_at(slice, &mut pos)?.saturating_add(2) as usize;
+            let run =
+                read_varint_at(slice, &mut pos)?.saturating_add(2) as usize;
             if count.saturating_add(run) > max_chunks
                 || (cur as usize).saturating_add(run) >= max_chunks
                 || !on_span(cur + 1, run)
@@ -260,7 +283,11 @@ pub(super) fn decode_posting_nibrle_checked(
 ) -> bool {
     out.clear();
     if !slice.is_empty() && max_chunks > 0 {
-        out.reserve(cap_hint.min(max_chunks).min(slice.len().saturating_mul(2).saturating_add(32)));
+        out.reserve(
+            cap_hint
+                .min(max_chunks)
+                .min(slice.len().saturating_mul(2).saturating_add(32)),
+        );
     }
     let ok = decode_nibrle_core(slice, max_chunks, |start, run| {
         if run == 1 {
@@ -310,17 +337,24 @@ pub(super) use crate::telemetry::compute_bytes_checksum;
 /// Mixes an ancestor `.git`/`.jj`. A real one is a directory whose own mtime moves on every commit
 /// or `git status`, so only its identity counts here.
 fn mix_ancestor_vcs(h: &mut u64, tag: &[u8], p: &Path) {
-    let Some(m) = fs::metadata(p).ok().filter(fs::Metadata::is_dir) else { return mix_meta_stamp(h, tag, p) };
+    let Some(m) = fs::metadata(p).ok().filter(fs::Metadata::is_dir) else {
+        return mix_meta_stamp(h, tag, p);
+    };
     *h = compute_bytes_checksum(*h, tag);
     *h = compute_bytes_checksum(*h, p.as_os_str().as_encoded_bytes());
     *h = compute_bytes_checksum(*h, &m.ino().to_le_bytes());
-    *h = compute_bytes_checksum(*h, &[2, u8::from(ignore::gitignore::has_valid_git_head(p))]);
+    *h = compute_bytes_checksum(
+        *h,
+        &[2, u8::from(ignore::gitignore::has_valid_git_head(p))],
+    );
 }
 
 /// The repository whose `includeIf` outcome governs `dir`: its own, or else the nearest enclosing one,
 /// as `(git_dir, work_dir)`.
 fn governing_repo(dir: &Path) -> Option<(PathBuf, &Path)> {
-    dir.ancestors().find_map(|d| ignore::resolve_verified_git_dirs(d).map(|(_, git_dir)| (git_dir, d)))
+    dir.ancestors().find_map(|d| {
+        ignore::resolve_verified_git_dirs(d).map(|(_, git_dir)| (git_dir, d))
+    })
 }
 
 fn mix_meta_stamp(h: &mut u64, tag: &[u8], p: &Path) {
@@ -348,11 +382,15 @@ fn resolve_rel_or_abs(base: &Path, raw: &Path) -> PathBuf {
 /// WHY: Verifies reciprocal `(st_dev, st_ino)` handshake between `canon_root/.git` and
 /// `<common>/.git/worktrees/<id>/gitdir` plus owner/group-writable ancestor guards so planted
 /// `.git` or `commondir` files cannot probe foreign paths or smuggle excludes.
-fn resolve_verified_worktree_dirs(canon_root: &Path) -> Option<(PathBuf, PathBuf)> {
+fn resolve_verified_worktree_dirs(
+    canon_root: &Path,
+) -> Option<(PathBuf, PathBuf)> {
     let euid = unsafe { libc::geteuid() };
     let dot_git = canon_root.join(".git");
-    let (txt, dg_dev, dg_ino) = read_bounded_owner_regular_string(&dot_git, 4096)?;
-    let gd_str = txt.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
+    let (txt, dg_dev, dg_ino) =
+        read_bounded_owner_regular_string(&dot_git, 4096)?;
+    let gd_str =
+        txt.lines().find_map(|l| l.trim().strip_prefix("gitdir:"))?.trim();
     if gd_str.is_empty() {
         return None;
     }
@@ -361,12 +399,17 @@ fn resolve_verified_worktree_dirs(canon_root: &Path) -> Option<(PathBuf, PathBuf
     if !wt_meta.is_dir() || wt_meta.uid() != euid {
         return None;
     }
-    let (back_txt, _, _) = read_bounded_owner_regular_string(&wt_cand.join("gitdir"), 4096)?;
+    let (back_txt, _, _) =
+        read_bounded_owner_regular_string(&wt_cand.join("gitdir"), 4096)?;
     let back_trimmed = back_txt.trim();
     if back_trimmed.is_empty() {
         return None;
     }
-    let bm = fs::symlink_metadata(resolve_rel_or_abs(&wt_cand, Path::new(back_trimmed))).ok()?;
+    let bm = fs::symlink_metadata(resolve_rel_or_abs(
+        &wt_cand,
+        Path::new(back_trimmed),
+    ))
+    .ok()?;
     if !bm.is_file() || bm.dev() != dg_dev || bm.ino() != dg_ino {
         return None;
     }
@@ -377,7 +420,8 @@ fn resolve_verified_worktree_dirs(canon_root: &Path) -> Option<(PathBuf, PathBuf
     {
         let trimmed = cd_txt.trim();
         (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))?
-    } else if wt_gitdir.parent().and_then(|p| p.file_name()) == Some(std::ffi::OsStr::new("worktrees"))
+    } else if wt_gitdir.parent().and_then(|p| p.file_name())
+        == Some(std::ffi::OsStr::new("worktrees"))
     {
         PathBuf::from("../..")
     } else {
@@ -395,9 +439,12 @@ fn resolve_verified_worktree_dirs(canon_root: &Path) -> Option<(PathBuf, PathBuf
     }
     let common_gitdir = fs::canonicalize(&common_cand).ok()?;
     if ignore::gitignore::has_sticky_or_world_writable_ancestor(&wt_gitdir)
-        || ignore::gitignore::has_sticky_or_world_writable_ancestor(&common_gitdir)
+        || ignore::gitignore::has_sticky_or_world_writable_ancestor(
+            &common_gitdir,
+        )
         || common_gitdir.file_name() != Some(std::ffi::OsStr::new(".git"))
-        || wt_gitdir.parent() != Some(common_gitdir.join("worktrees").as_path())
+        || wt_gitdir.parent()
+            != Some(common_gitdir.join("worktrees").as_path())
     {
         return None;
     }
@@ -406,7 +453,9 @@ fn resolve_verified_worktree_dirs(canon_root: &Path) -> Option<(PathBuf, PathBuf
 
 fn hash_gitconfig_excludes(h: &mut u64, cfg_path: &Path, home: Option<&Path>) {
     mix_meta_stamp(h, b"gitcfg", cfg_path);
-    let Some((txt, _, _)) = read_bounded_owner_regular_string(cfg_path, 64 * 1024) else {
+    let Some((txt, _, _)) =
+        read_bounded_owner_regular_string(cfg_path, 64 * 1024)
+    else {
         return;
     };
     for line in txt.lines() {
@@ -442,10 +491,16 @@ fn mix_repo_git_state(
 ) {
     if let Some(gd) = git_dir {
         *h = compute_bytes_checksum(*h, head_tag);
-        *h = compute_bytes_checksum(*h, &[u8::from(ignore::gitignore::has_valid_git_head(gd))]);
+        *h = compute_bytes_checksum(
+            *h,
+            &[u8::from(ignore::gitignore::has_valid_git_head(gd))],
+        );
     }
     let (res_excl, inc_cfgs) =
-        ignore::gitignore::gitconfig_excludes_and_includes_for_repo(git_dir, Some(work_dir));
+        ignore::gitignore::gitconfig_excludes_and_includes_for_repo(
+            git_dir,
+            Some(work_dir),
+        );
     for inc in &inc_cfgs {
         mix_meta_stamp(h, inc_tag, inc);
     }
@@ -464,7 +519,11 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
         .or_else(|| home.as_ref().map(|hm| hm.join(".config")));
 
     #[inline]
-    fn set_probe<'a>(probe: &'a mut PathBuf, base: &Path, rel: &str) -> &'a Path {
+    fn set_probe<'a>(
+        probe: &'a mut PathBuf,
+        base: &Path,
+        rel: &str,
+    ) -> &'a Path {
         probe.clear();
         probe.push(base);
         probe.push(rel);
@@ -481,34 +540,78 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
         ] {
             mix_meta_stamp(&mut h, tag, set_probe(&mut probe, anc, name));
         }
-        mix_ancestor_vcs(&mut h, b"anc_dotgit", set_probe(&mut probe, anc, ".git"));
-        mix_ancestor_vcs(&mut h, b"anc_dotjj", set_probe(&mut probe, anc, ".jj"));
-        if let Some((common_gd, final_gd)) = ignore::resolve_verified_git_dirs(anc) {
-            mix_meta_stamp(&mut h, b"anc_excl", set_probe(&mut probe, &common_gd, "info/exclude"));
+        mix_ancestor_vcs(
+            &mut h,
+            b"anc_dotgit",
+            set_probe(&mut probe, anc, ".git"),
+        );
+        mix_ancestor_vcs(
+            &mut h,
+            b"anc_dotjj",
+            set_probe(&mut probe, anc, ".jj"),
+        );
+        if let Some((common_gd, final_gd)) =
+            ignore::resolve_verified_git_dirs(anc)
+        {
+            mix_meta_stamp(
+                &mut h,
+                b"anc_excl",
+                set_probe(&mut probe, &common_gd, "info/exclude"),
+            );
             enclosing_repo.get_or_insert((final_gd, anc));
         }
     }
 
     // The same resolution the walk uses, so every layout it takes excludes from is covered. A plain
     // `.git` directory's own `info/exclude` is stamped with the index's other in-tree ignore files.
-    let own_repo = ignore::resolve_verified_git_dirs(canon_root).map(|(common_gd, final_gd)| {
-        if common_gd != canon_root.join(".git") {
-            mix_meta_stamp(&mut h, b"own_excl", &common_gd.join("info/exclude"));
-        }
-        (final_gd, canon_root)
-    });
+    let own_repo = ignore::resolve_verified_git_dirs(canon_root).map(
+        |(common_gd, final_gd)| {
+            if common_gd != canon_root.join(".git") {
+                mix_meta_stamp(
+                    &mut h,
+                    b"own_excl",
+                    &common_gd.join("info/exclude"),
+                );
+            }
+            (final_gd, canon_root)
+        },
+    );
 
     if let Some(ref xdg) = xdg_cfg {
-        mix_meta_stamp(&mut h, b"xdg_git_ig", set_probe(&mut probe, xdg, "git/ignore"));
-        hash_gitconfig_excludes(&mut h, set_probe(&mut probe, xdg, "git/config"), home.as_deref());
+        mix_meta_stamp(
+            &mut h,
+            b"xdg_git_ig",
+            set_probe(&mut probe, xdg, "git/ignore"),
+        );
+        hash_gitconfig_excludes(
+            &mut h,
+            set_probe(&mut probe, xdg, "git/config"),
+            home.as_deref(),
+        );
     }
     if let Some(ref hm) = home {
-        hash_gitconfig_excludes(&mut h, set_probe(&mut probe, hm, ".gitconfig"), Some(hm.as_path()));
-        mix_meta_stamp(&mut h, b"home_gitig", set_probe(&mut probe, hm, ".gitignore"));
-        mix_meta_stamp(&mut h, b"home_gitig_glob", set_probe(&mut probe, hm, ".gitignore_global"));
+        hash_gitconfig_excludes(
+            &mut h,
+            set_probe(&mut probe, hm, ".gitconfig"),
+            Some(hm.as_path()),
+        );
+        mix_meta_stamp(
+            &mut h,
+            b"home_gitig",
+            set_probe(&mut probe, hm, ".gitignore"),
+        );
+        mix_meta_stamp(
+            &mut h,
+            b"home_gitig_glob",
+            set_probe(&mut probe, hm, ".gitignore_global"),
+        );
     }
     if let Some(git_cfg_global) = std::env::var_os("GIT_CONFIG_GLOBAL") {
-        hash_gitconfig_excludes(&mut h, Path::new(&git_cfg_global), home.as_deref());
+        hash_gitconfig_excludes(
+            &mut h,
+            Path::new(&git_cfg_global),
+            home.as_deref(),
+        );
     }
     let governing = own_repo.or(enclosing_repo);
     mix_repo_git_state(
@@ -527,12 +630,16 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
 ///
 /// ripgrep anchors such rules to the working directory. An index is shared by every working
 /// directory and anchors them to the repository root, so the two agree only when run from there.
-pub(super) fn global_excludes_follow_cwd(cwd: &Path, targets: &[IndexTarget]) -> bool {
+pub(super) fn global_excludes_follow_cwd(
+    cwd: &Path,
+    targets: &[IndexTarget],
+) -> bool {
     let is_anchored = |line: &[u8]| {
         let line = line.trim_ascii();
         let rule = line.strip_prefix(b"!").unwrap_or(line);
         let rule = rule.strip_suffix(b"/").unwrap_or(rule);
-        !line.starts_with(b"#") && rule.strip_prefix(b"**/").unwrap_or(rule).contains(&b'/')
+        !line.starts_with(b"#")
+            && rule.strip_prefix(b"**/").unwrap_or(rule).contains(&b'/')
     };
     targets.iter().any(|target| {
         let IndexTarget::Dir { canon_root, .. } = target else { return false };
@@ -540,22 +647,36 @@ pub(super) fn global_excludes_follow_cwd(cwd: &Path, targets: &[IndexTarget]) ->
         let repo = governing_repo(&root);
         if root == cwd {
             // A plain folder without its own index is served from that of a folder above it.
-            let owns_index = repo.as_ref().is_none_or(|&(_, work_dir)| work_dir == root)
-                || index_file_path(&root).exists()
-                || !root.ancestors().skip(1).take(8).any(|above| index_file_path(above).exists());
+            let owns_index =
+                repo.as_ref().is_none_or(|&(_, work_dir)| work_dir == root)
+                    || index_file_path(&root).exists()
+                    || !root
+                        .ancestors()
+                        .skip(1)
+                        .take(8)
+                        .any(|above| index_file_path(above).exists());
             if owns_index {
                 return false;
             }
         }
         let git_dir = repo.as_ref().map(|(git_dir, _)| git_dir.as_path());
-        let work_dir = repo.as_ref().map_or(root.as_path(), |(_, work_dir)| work_dir);
-        let (excludes, _) = ignore::gitignore::gitconfig_excludes_and_includes_for_repo(git_dir, Some(work_dir));
-        let Some(file) = excludes.and_then(|p| ignore::gitignore::open_safe_ignore_file(&p).ok()) else {
+        let work_dir =
+            repo.as_ref().map_or(root.as_path(), |(_, work_dir)| work_dir);
+        let (excludes, _) =
+            ignore::gitignore::gitconfig_excludes_and_includes_for_repo(
+                git_dir,
+                Some(work_dir),
+            );
+        let Some(file) = excludes
+            .and_then(|p| ignore::gitignore::open_safe_ignore_file(&p).ok())
+        else {
             return false;
         };
         let mut rules = Vec::new();
         // An unreadable file counts as anchored: the plain walk is always right.
-        file.take(ignore::gitignore::MAX_IGNORE_FILE_BYTES).read_to_end(&mut rules).is_err()
+        file.take(ignore::gitignore::MAX_IGNORE_FILE_BYTES)
+            .read_to_end(&mut rules)
+            .is_err()
             || rules.split(|&b| b == b'\n').any(is_anchored)
     })
 }
@@ -568,15 +689,26 @@ pub(super) fn is_clean_zidx_rel(s: &str) -> bool {
         && !s.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
-pub(super) fn did_observed_ignores_race(observed: &HashMap<PathBuf, Option<u64>>) -> bool {
+pub(super) fn did_observed_ignores_race(
+    observed: &HashMap<PathBuf, Option<u64>>,
+) -> bool {
     for (abs_p, obs_val) in observed {
         match obs_val {
-            None if ignore::gitignore::open_safe_ignore_file(abs_p).is_ok() => return true,
+            None if ignore::gitignore::open_safe_ignore_file(abs_p)
+                .is_ok() =>
+            {
+                return true;
+            }
             None => {}
             Some(walk_fnv) => {
-                let Ok(f) = ignore::gitignore::open_safe_ignore_file(abs_p) else { return true };
+                let Ok(f) = ignore::gitignore::open_safe_ignore_file(abs_p)
+                else {
+                    return true;
+                };
                 let mut bytes = Vec::new();
-                if f.take(ignore::gitignore::MAX_IGNORE_FILE_BYTES).read_to_end(&mut bytes).is_err()
+                if f.take(ignore::gitignore::MAX_IGNORE_FILE_BYTES)
+                    .read_to_end(&mut bytes)
+                    .is_err()
                     || ignore::gitignore::fnv64_bytes(&bytes) != *walk_fnv
                 {
                     return true;
@@ -590,8 +722,10 @@ pub(super) fn did_observed_ignores_race(observed: &HashMap<PathBuf, Option<u64>>
 pub(super) fn is_valid_git_marker(abs_dir: &Path) -> bool {
     ignore::resolve_verified_git_dirs(abs_dir).is_some() || {
         let dot_git = abs_dir.join(".git");
-        fs::symlink_metadata(&dot_git).is_ok_and(|m| m.is_file() && m.len() == 0)
-            && read_bounded_owner_regular_string(&dot_git, 1).is_some_and(|(s, _, _)| s.is_empty())
+        fs::symlink_metadata(&dot_git)
+            .is_ok_and(|m| m.is_file() && m.len() == 0)
+            && read_bounded_owner_regular_string(&dot_git, 1)
+                .is_some_and(|(s, _, _)| s.is_empty())
     }
 }
 
@@ -609,23 +743,36 @@ pub(super) fn collect_nested_git_rel_ignores(
     if drel.is_empty() || !is_clean_zidx_rel(drel) {
         return;
     }
-    let stamp_rel = |abs_p: &Path, rel_key: String| -> (String, bool, StatStamp) {
-        match fs::metadata(abs_p).ok().filter(|m| m.is_file()) {
-            Some(m) => (rel_key, true, StatStamp::from_meta(&m)),
-            None => (rel_key, false, StatStamp::ZERO),
-        }
-    };
+    let stamp_rel =
+        |abs_p: &Path, rel_key: String| -> (String, bool, StatStamp) {
+            match fs::metadata(abs_p).ok().filter(|m| m.is_file()) {
+                Some(m) => (rel_key, true, StatStamp::from_meta(&m)),
+                None => (rel_key, false, StatStamp::ZERO),
+            }
+        };
     let dot_git = abs_dir.join(".git");
     let Ok(gm) = fs::symlink_metadata(&dot_git) else { return };
-    let Some((common_gd, final_gd)) = ignore::resolve_verified_git_dirs(abs_dir) else { return };
+    let Some((common_gd, final_gd)) =
+        ignore::resolve_verified_git_dirs(abs_dir)
+    else {
+        return;
+    };
     if gm.is_file() {
         out_ig.push((format!("{drel}/.git"), true, StatStamp::from_meta(&gm)));
     } else {
-        out_ig.push(stamp_rel(&dot_git.join("HEAD"), format!("{drel}/.git/HEAD")));
-        out_ig.push(stamp_rel(&dot_git.join("info/exclude"), format!("{drel}/.git/info/exclude")));
+        out_ig.push(stamp_rel(
+            &dot_git.join("HEAD"),
+            format!("{drel}/.git/HEAD"),
+        ));
+        out_ig.push(stamp_rel(
+            &dot_git.join("info/exclude"),
+            format!("{drel}/.git/info/exclude"),
+        ));
     }
-    for cand in [common_gd.join("info/exclude"), final_gd.join("info/exclude")] {
-        if let Some(rel_s) = cand.strip_prefix(canon_root).ok().and_then(Path::to_str)
+    for cand in [common_gd.join("info/exclude"), final_gd.join("info/exclude")]
+    {
+        if let Some(rel_s) =
+            cand.strip_prefix(canon_root).ok().and_then(Path::to_str)
             && is_clean_zidx_rel(rel_s)
         {
             out_ig.push(stamp_rel(&cand, rel_s.to_owned()));
@@ -633,7 +780,9 @@ pub(super) fn collect_nested_git_rel_ignores(
     }
 }
 
-pub(super) fn extract_nested_git_drels<'a>(ig_keys: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+pub(super) fn extract_nested_git_drels<'a>(
+    ig_keys: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
     let mut out: Vec<String> = ig_keys
         .into_iter()
         .filter_map(|s| {
@@ -654,15 +803,28 @@ pub(super) fn mix_nested_external_ignores(
     nested_drels: &[String],
 ) -> u64 {
     for drel in nested_drels {
-        h = compute_bytes_checksum(h, &ignore::gitignore::fnv64_bytes(drel.as_bytes()).to_le_bytes());
+        h = compute_bytes_checksum(
+            h,
+            &ignore::gitignore::fnv64_bytes(drel.as_bytes()).to_le_bytes(),
+        );
         let abs_dir = canon_root.join(drel);
-        let Some((common_gd, final_gd)) = ignore::resolve_verified_git_dirs(&abs_dir) else {
+        let Some((common_gd, final_gd)) =
+            ignore::resolve_verified_git_dirs(&abs_dir)
+        else {
             h = compute_bytes_checksum(h, &[0xff]);
             continue;
         };
-        mix_meta_stamp(&mut h, b"nested_common_excl", &common_gd.join("info/exclude"));
+        mix_meta_stamp(
+            &mut h,
+            b"nested_common_excl",
+            &common_gd.join("info/exclude"),
+        );
         if common_gd != final_gd {
-            mix_meta_stamp(&mut h, b"nested_wt_excl", &final_gd.join("info/exclude"));
+            mix_meta_stamp(
+                &mut h,
+                b"nested_wt_excl",
+                &final_gd.join("info/exclude"),
+            );
         }
         mix_repo_git_state(
             &mut h,
@@ -682,24 +844,30 @@ pub(super) struct WorktreeGitPaths {
     pub(super) wt_git_index: PathBuf,
 }
 
-pub(super) fn resolve_linked_worktree(canon_root: &Path) -> Option<WorktreeGitPaths> {
-    let (wt_gitdir, common_gitdir) = resolve_verified_worktree_dirs(canon_root)?;
+pub(super) fn resolve_linked_worktree(
+    canon_root: &Path,
+) -> Option<WorktreeGitPaths> {
+    let (wt_gitdir, common_gitdir) =
+        resolve_verified_worktree_dirs(canon_root)?;
     let main_root = common_gitdir.parent()?.to_path_buf();
     if main_root == canon_root
         || crate::safety_guard::is_umbrella_dir(&main_root)
-        || fs::canonicalize(main_root.join(".git")).ok().as_deref() != Some(common_gitdir.as_path())
+        || fs::canonicalize(main_root.join(".git")).ok().as_deref()
+            != Some(common_gitdir.as_path())
     {
         return None;
     }
-    if let Some((cfg_txt, _, _)) =
-        read_bounded_owner_regular_string(&common_gitdir.join("config"), 64 * 1024)
-    {
+    if let Some((cfg_txt, _, _)) = read_bounded_owner_regular_string(
+        &common_gitdir.join("config"),
+        64 * 1024,
+    ) {
         let lower = cfg_txt.to_ascii_lowercase();
         if lower.contains("objectformat") && lower.contains("sha256") {
             return None;
         }
     }
-    let (main_git_index, wt_git_index) = (common_gitdir.join("index"), wt_gitdir.join("index"));
+    let (main_git_index, wt_git_index) =
+        (common_gitdir.join("index"), wt_gitdir.join("index"));
     let euid = unsafe { libc::geteuid() };
     for p in [&main_git_index, &wt_git_index] {
         let m = fs::symlink_metadata(p).ok()?;
@@ -732,7 +900,10 @@ fn be_u32(bytes: &[u8], off: usize) -> u32 {
 }
 
 /// Zero-arena streaming visitor over Git binary staging index (`DIRC` v2, v3, and prefix-compressed v4).
-pub(super) fn visit_git_dirc_entries(bytes: &[u8], mut on_entry: impl FnMut(&str, GitDircEntry)) -> bool {
+pub(super) fn visit_git_dirc_entries(
+    bytes: &[u8],
+    mut on_entry: impl FnMut(&str, GitDircEntry),
+) -> bool {
     if bytes.len() < 32 || &bytes[0..4] != b"DIRC" {
         return false;
     }
@@ -748,13 +919,21 @@ pub(super) fn visit_git_dirc_entries(bytes: &[u8], mut on_entry: impl FnMut(&str
         if pos + 62 > end_limit {
             return false;
         }
-        let (ctime_sec, ctime_nsec) = (be_u32(bytes, pos), be_u32(bytes, pos + 4));
-        let (mtime_sec, mtime_nsec) = (be_u32(bytes, pos + 8), be_u32(bytes, pos + 12));
-        let (ino, mode, size) = (be_u32(bytes, pos + 20), be_u32(bytes, pos + 24), be_u32(bytes, pos + 36));
+        let (ctime_sec, ctime_nsec) =
+            (be_u32(bytes, pos), be_u32(bytes, pos + 4));
+        let (mtime_sec, mtime_nsec) =
+            (be_u32(bytes, pos + 8), be_u32(bytes, pos + 12));
+        let (ino, mode, size) = (
+            be_u32(bytes, pos + 20),
+            be_u32(bytes, pos + 24),
+            be_u32(bytes, pos + 36),
+        );
         let oid: [u8; 20] = bytes[pos + 40..pos + 60].try_into().unwrap();
-        let flags = u16::from_be_bytes(bytes[pos + 60..pos + 62].try_into().unwrap());
+        let flags =
+            u16::from_be_bytes(bytes[pos + 60..pos + 62].try_into().unwrap());
 
-        let hdr_len = if version >= 3 && (flags & 0x4000) != 0 { 64 } else { 62 };
+        let hdr_len =
+            if version >= 3 && (flags & 0x4000) != 0 { 64 } else { 62 };
         if pos + hdr_len > end_limit {
             return false;
         }
@@ -785,16 +964,22 @@ pub(super) fn visit_git_dirc_entries(bytes: &[u8], mut on_entry: impl FnMut(&str
             if strip > prev_path.len() {
                 return false;
             }
-            let Some(nul_rel) = memchr::memchr(0, &bytes[p..end_limit]) else { return false };
+            let Some(nul_rel) = memchr::memchr(0, &bytes[p..end_limit]) else {
+                return false;
+            };
             prev_path.truncate(prev_path.len() - strip);
             prev_path.extend_from_slice(&bytes[p..p + nul_rel]);
             pos = p + nul_rel + 1;
         } else {
-            let Some(nul_rel) = memchr::memchr(0, &bytes[pos + hdr_len..end_limit]) else {
+            let Some(nul_rel) =
+                memchr::memchr(0, &bytes[pos + hdr_len..end_limit])
+            else {
                 return false;
             };
             let path_bytes = &bytes[pos + hdr_len..pos + hdr_len + nul_rel];
-            let Some(next_pos) = pos.checked_add((hdr_len + nul_rel + 1 + 7) & !7).filter(|&np| np <= end_limit)
+            let Some(next_pos) = pos
+                .checked_add((hdr_len + nul_rel + 1 + 7) & !7)
+                .filter(|&np| np <= end_limit)
             else {
                 return false;
             };
@@ -807,7 +992,18 @@ pub(super) fn visit_git_dirc_entries(bytes: &[u8], mut on_entry: impl FnMut(&str
             && (mode & 0o170000) == 0o100000
             && let Ok(path_str) = std::str::from_utf8(&prev_path)
         {
-            on_entry(path_str, GitDircEntry { ctime_sec, ctime_nsec, mtime_sec, mtime_nsec, size, ino, oid });
+            on_entry(
+                path_str,
+                GitDircEntry {
+                    ctime_sec,
+                    ctime_nsec,
+                    mtime_sec,
+                    mtime_nsec,
+                    size,
+                    ino,
+                    oid,
+                },
+            );
         }
     }
     true
@@ -833,7 +1029,11 @@ mod pcre2_plan {
         false
     }
 
-    fn build_hir_trigram_plan(pat: &str, caseless: bool, no_unicode: bool) -> TrigramPlan {
+    fn build_hir_trigram_plan(
+        pat: &str,
+        caseless: bool,
+        no_unicode: bool,
+    ) -> TrigramPlan {
         grep::regex::RegexMatcherBuilder::new()
             .case_insensitive(caseless)
             .multi_line(true)
@@ -847,13 +1047,20 @@ mod pcre2_plan {
     }
 
     #[inline]
-    fn push_pcre2_literal_char(ch: char, caseless_ucp: bool, out: &mut String) {
+    fn push_pcre2_literal_char(
+        ch: char,
+        caseless_ucp: bool,
+        out: &mut String,
+    ) {
         match ch {
             '\n' => out.push_str(r"\n"),
             '\r' => out.push_str(r"\r"),
             '\0' => out.push_str(r"\x00"),
-            c if !c.is_ascii() && caseless_ucp => out.push_str("(?:(?s-u:.+))"),
-            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$' => {
+            c if !c.is_ascii() && caseless_ucp => {
+                out.push_str("(?:(?s-u:.+))")
+            }
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']'
+            | '{' | '}' | '^' | '$' => {
                 out.push('\\');
                 out.push(ch);
             }
@@ -873,14 +1080,23 @@ mod pcre2_plan {
             match b[i] {
                 b'\\' => {
                     if b.get(i + 1) == Some(&b'Q') {
-                        i = s[i + 2..].find(r"\E").map_or(b.len(), |p| i + 2 + p + 2);
+                        i = s[i + 2..]
+                            .find(r"\E")
+                            .map_or(b.len(), |p| i + 2 + p + 2);
                     } else {
-                        i += 1 + s.get(i + 1..).and_then(|r| r.chars().next()).map_or(0, char::len_utf8);
+                        i += 1 + s
+                            .get(i + 1..)
+                            .and_then(|r| r.chars().next())
+                            .map_or(0, char::len_utf8);
                     }
                 }
                 b'[' if matches!(b.get(i + 1), Some(b':' | b'.' | b'=')) => {
                     let end = [b[i + 1], b']'];
-                    i += s[i + 2..].as_bytes().windows(2).position(|w| w == end).map_or(1, |rel| 4 + rel);
+                    i += s[i + 2..]
+                        .as_bytes()
+                        .windows(2)
+                        .position(|w| w == end)
+                        .map_or(1, |rel| 4 + rel);
                 }
                 b']' => return Some((i + 1, negated)),
                 _ => i += 1,
@@ -896,9 +1112,14 @@ mod pcre2_plan {
             match b[i] {
                 b'\\' => {
                     if b.get(i + 1) == Some(&b'Q') {
-                        i = s[i + 2..].find(r"\E").map_or(b.len(), |p| i + 2 + p + 2);
+                        i = s[i + 2..]
+                            .find(r"\E")
+                            .map_or(b.len(), |p| i + 2 + p + 2);
                     } else {
-                        i += 1 + s.get(i + 1..).and_then(|r| r.chars().next()).map_or(0, char::len_utf8);
+                        i += 1 + s
+                            .get(i + 1..)
+                            .and_then(|r| r.chars().next())
+                            .map_or(0, char::len_utf8);
                     }
                 }
                 b'[' => i = skip_pcre2_char_class(s, i)?.0,
@@ -969,24 +1190,33 @@ mod pcre2_plan {
                     i += ch.len_utf8();
                     match ch {
                         'Q' => {
-                            let lit_end = pat[i..].find(r"\E").map_or(b.len(), |p| i + p);
+                            let lit_end = pat[i..]
+                                .find(r"\E")
+                                .map_or(b.len(), |p| i + p);
                             let lit = &pat[i..lit_end];
                             i = (lit_end + 2).min(b.len());
                             if !lit.is_empty() {
                                 for lc in lit.chars() {
-                                    push_pcre2_literal_char(lc, caseless_ucp, &mut out);
+                                    push_pcre2_literal_char(
+                                        lc,
+                                        caseless_ucp,
+                                        &mut out,
+                                    );
                                 }
                                 at_branch_start = false;
                             }
                         }
-                        'E' | 'A' | 'Z' | 'z' | 'G' | 'K' => out.push_str("(?:)"),
+                        'E' | 'A' | 'Z' | 'z' | 'G' | 'K' => {
+                            out.push_str("(?:)")
+                        }
                         'b' | 'B' => {
                             if b.get(i) == Some(&b'{') {
                                 i = pat[i..].find('}').map(|p| i + p + 1)?;
                             }
                             out.push_str("(?:)");
                         }
-                        'd' | 'D' | 'w' | 'W' | 's' | 'S' | 't' | 'n' | 'r' | 'f' | 'a' => {
+                        'd' | 'D' | 'w' | 'W' | 's' | 'S' | 't' | 'n'
+                        | 'r' | 'f' | 'a' => {
                             out.push('\\');
                             out.push(ch);
                             at_branch_start = false;
@@ -1003,18 +1233,33 @@ mod pcre2_plan {
                         'x' => {
                             if b.get(i) == Some(&b'{') {
                                 let end = pat[i + 1..].find('}')?;
-                                let v = u32::from_str_radix(pat[i + 1..i + 1 + end].trim(), 16).ok()?;
+                                let v = u32::from_str_radix(
+                                    pat[i + 1..i + 1 + end].trim(),
+                                    16,
+                                )
+                                .ok()?;
                                 i += end + 2;
                                 if v <= 0x7f {
                                     out.push_str(&format!(r"\x{v:02x}"));
-                                } else if !caseless_ucp && char::from_u32(v).is_some() {
+                                } else if !caseless_ucp
+                                    && char::from_u32(v).is_some()
+                                {
                                     out.push_str(&format!(r"\x{{{v:x}}}"));
                                 } else {
                                     out.push_str("(?:(?s-u:.+))");
                                 }
                             } else {
-                                let n_hex = b[i..].iter().take(2).take_while(|c| c.is_ascii_hexdigit()).count();
-                                let v = if n_hex == 0 { 0 } else { u8::from_str_radix(&pat[i..i + n_hex], 16).ok()? };
+                                let n_hex = b[i..]
+                                    .iter()
+                                    .take(2)
+                                    .take_while(|c| c.is_ascii_hexdigit())
+                                    .count();
+                                let v = if n_hex == 0 {
+                                    0
+                                } else {
+                                    u8::from_str_radix(&pat[i..i + n_hex], 16)
+                                        .ok()?
+                                };
                                 i += n_hex;
                                 out.push_str(&format!(r"\x{v:02x}"));
                             }
@@ -1022,7 +1267,11 @@ mod pcre2_plan {
                         }
                         '0'..='9' => {
                             let max_extra = if ch == '0' { 2 } else { 8 };
-                            i += b[i..].iter().take(max_extra).take_while(|c| c.is_ascii_digit()).count();
+                            i += b[i..]
+                                .iter()
+                                .take(max_extra)
+                                .take_while(|c| c.is_ascii_digit())
+                                .count();
                             out.push_str("(?:(?s-u:.*))");
                             at_branch_start = false;
                         }
@@ -1034,14 +1283,26 @@ mod pcre2_plan {
                         'g' | 'k' => {
                             match b.get(i).copied() {
                                 Some(open @ (b'{' | b'<' | b'\'')) => {
-                                    let close = match open { b'{' => '}', b'<' => '>', _ => '\'' };
-                                    i = pat[i + 1..].find(close).map(|p| i + 2 + p)?;
+                                    let close = match open {
+                                        b'{' => '}',
+                                        b'<' => '>',
+                                        _ => '\'',
+                                    };
+                                    i = pat[i + 1..]
+                                        .find(close)
+                                        .map(|p| i + 2 + p)?;
                                 }
                                 Some(b'+' | b'-') => {
-                                    i += 1 + b[i + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                                    i += 1 + b[i + 1..]
+                                        .iter()
+                                        .take_while(|c| c.is_ascii_digit())
+                                        .count();
                                 }
                                 Some(c) if c.is_ascii_digit() => {
-                                    i += b[i..].iter().take_while(|d| d.is_ascii_digit()).count();
+                                    i += b[i..]
+                                        .iter()
+                                        .take_while(|d| d.is_ascii_digit())
+                                        .count();
                                 }
                                 _ => return None,
                             }
@@ -1075,7 +1336,11 @@ mod pcre2_plan {
                             at_branch_start = false;
                         }
                         other => {
-                            push_pcre2_literal_char(other, caseless_ucp, &mut out);
+                            push_pcre2_literal_char(
+                                other,
+                                caseless_ucp,
+                                &mut out,
+                            );
                             at_branch_start = false;
                         }
                     }
@@ -1088,7 +1353,9 @@ mod pcre2_plan {
                         && body.len() <= 16
                         && body.is_ascii()
                         && !body.contains(['\\', '['])
-                        && !["&&", "--", "~~"].iter().any(|op| body.contains(op));
+                        && !["&&", "--", "~~"]
+                            .iter()
+                            .any(|op| body.contains(op));
                     if simple_ascii {
                         out.push_str(&pat[i..end]);
                     } else {
@@ -1117,11 +1384,14 @@ mod pcre2_plan {
                         i += 3;
                         at_branch_start = true;
                     } else if rest.starts_with("P<")
-                        || (rest.starts_with('<') && !rest.starts_with("<=") && !rest.starts_with("<!"))
+                        || (rest.starts_with('<')
+                            && !rest.starts_with("<=")
+                            && !rest.starts_with("<!"))
                         || rest.starts_with('\'')
                     {
                         let off = if rest.starts_with("P<") { 2 } else { 1 };
-                        let close = if rest.starts_with('\'') { '\'' } else { '>' };
+                        let close =
+                            if rest.starts_with('\'') { '\'' } else { '>' };
                         let rel = rest[off..].find(close)?;
                         out.push_str("(?:");
                         depth += 1;
@@ -1132,16 +1402,28 @@ mod pcre2_plan {
                         let is_lb = hdr == 4;
                         let close = find_group_close(pat, i + hdr)?;
                         let inner = &pat[i + hdr..close];
-                        if let Some(after_q) = skip_trailing_quant(b, close + 1) {
+                        if let Some(after_q) =
+                            skip_trailing_quant(b, close + 1)
+                        {
                             out.push_str("(?:)");
                             i = after_q;
                         } else {
                             let next_b = b.get(close + 1).copied();
-                            let at_match_end = depth == 0 && matches!(next_b, None | Some(b'|'));
+                            let at_match_end = depth == 0
+                                && matches!(next_b, None | Some(b'|'));
                             let at_match_start = depth == 0 && at_branch_start;
-                            if !in_lookaround && ((is_lb && at_match_start) || (!is_lb && at_match_end)) {
+                            if !in_lookaround
+                                && ((is_lb && at_match_start)
+                                    || (!is_lb && at_match_end))
+                            {
                                 let mut dummy_alt = false;
-                                let san = sanitize_pcre2(inner, caseless_ucp, true, extra_file_clauses, &mut dummy_alt)?;
+                                let san = sanitize_pcre2(
+                                    inner,
+                                    caseless_ucp,
+                                    true,
+                                    extra_file_clauses,
+                                    &mut dummy_alt,
+                                )?;
                                 out.push_str("(?:");
                                 out.push_str(&san);
                                 out.push(')');
@@ -1154,13 +1436,19 @@ mod pcre2_plan {
                             }
                             i = close + 1;
                         }
-                    } else if rest.starts_with(['!', 'C']) || rest.starts_with("<!") {
+                    } else if rest.starts_with(['!', 'C'])
+                        || rest.starts_with("<!")
+                    {
                         let close = find_group_close(pat, i + 2)?;
-                        i = skip_trailing_quant(b, close + 1).unwrap_or(close + 1);
+                        i = skip_trailing_quant(b, close + 1)
+                            .unwrap_or(close + 1);
                         out.push_str("(?:)");
                     } else if rest.starts_with(['(', 'R', '0', '&', '+', '-'])
                         || rest.starts_with("P>")
-                        || rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+                        || rest
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_digit)
                     {
                         i = find_group_close(pat, i + 2)? + 1;
                         out.push_str("(?:(?s-u:.*))");
@@ -1169,12 +1457,25 @@ mod pcre2_plan {
                         let end_opt = rest.find([')', ':'])?;
                         let opts = &rest[..end_opt];
                         if opts.is_empty()
-                            || !opts.bytes().all(|c| matches!(c, b'i' | b'm' | b's' | b'U' | b'J' | b'n' | b'-'))
+                            || !opts.bytes().all(|c| {
+                                matches!(
+                                    c,
+                                    b'i' | b'm'
+                                        | b's'
+                                        | b'U'
+                                        | b'J'
+                                        | b'n'
+                                        | b'-'
+                                )
+                            })
                         {
                             return None;
                         }
                         let term = rest.as_bytes()[end_opt];
-                        let clean: String = opts.chars().filter(|&c| c != 'J' && c != 'n').collect();
+                        let clean: String = opts
+                            .chars()
+                            .filter(|&c| c != 'J' && c != 'n')
+                            .collect();
                         if term == b')' {
                             if !clean.is_empty() && clean != "-" {
                                 out.push_str("(?");
@@ -1259,7 +1560,12 @@ mod pcre2_plan {
         (depth == 0).then_some(out)
     }
 
-    fn pcre2_pattern_plan(raw_pat: &str, caseless: bool, mut no_unicode: bool, fixed: bool) -> TrigramPlan {
+    fn pcre2_pattern_plan(
+        raw_pat: &str,
+        caseless: bool,
+        mut no_unicode: bool,
+        fixed: bool,
+    ) -> TrigramPlan {
         if fixed {
             let caseless_ucp = caseless && !no_unicode;
             if !caseless_ucp || raw_pat.is_ascii() {
@@ -1273,7 +1579,9 @@ mod pcre2_plan {
                     .unwrap_or(TrigramPlan::All);
             }
             let parts: Vec<TrigramPlan> = raw_pat
-                .split(|c: char| !c.is_ascii() || matches!(c, '\r' | '\n' | '\0'))
+                .split(|c: char| {
+                    !c.is_ascii() || matches!(c, '\r' | '\n' | '\0')
+                })
                 .filter(|s| s.len() >= 3)
                 .map(|s| {
                     grep::regex::RegexMatcherBuilder::new()
@@ -1298,7 +1606,10 @@ mod pcre2_plan {
                 no_unicode = false;
             } else if !matches!(
                 verb,
-                "NO_JIT" | "NO_START_OPT" | "NO_AUTO_POSSESS" | "NO_DOTSTAR_ANCHOR"
+                "NO_JIT"
+                    | "NO_START_OPT"
+                    | "NO_AUTO_POSSESS"
+                    | "NO_DOTSTAR_ANCHOR"
             ) && !verb.starts_with("LIMIT_")
             {
                 return TrigramPlan::All;
@@ -1306,21 +1617,33 @@ mod pcre2_plan {
             pat = &rest[end + 1..];
         }
 
-        let caseless_ucp = !no_unicode && (caseless || (pat.contains("(?") && pat.contains('i')));
+        let caseless_ucp = !no_unicode
+            && (caseless || (pat.contains("(?") && pat.contains('i')));
         let (mut extra_clauses, mut saw_top_alt) = (Vec::new(), false);
-        let Some(sanitized) =
-            sanitize_pcre2(pat, caseless_ucp, false, &mut extra_clauses, &mut saw_top_alt)
-        else {
+        let Some(sanitized) = sanitize_pcre2(
+            pat,
+            caseless_ucp,
+            false,
+            &mut extra_clauses,
+            &mut saw_top_alt,
+        ) else {
             return TrigramPlan::All;
         };
-        let main_plan = build_hir_trigram_plan(&sanitized, caseless, no_unicode);
+        let main_plan =
+            build_hir_trigram_plan(&sanitized, caseless, no_unicode);
         if saw_top_alt || extra_clauses.is_empty() {
             return main_plan;
         }
         let mut clauses = vec![main_plan];
         for extra in extra_clauses {
             let (mut sub_extra, mut sub_alt) = (Vec::new(), false);
-            if let Some(san_ex) = sanitize_pcre2(extra, caseless_ucp, true, &mut sub_extra, &mut sub_alt) {
+            if let Some(san_ex) = sanitize_pcre2(
+                extra,
+                caseless_ucp,
+                true,
+                &mut sub_extra,
+                &mut sub_alt,
+            ) {
                 let p = build_hir_trigram_plan(&san_ex, caseless, no_unicode);
                 if p.is_selective() {
                     clauses.push(p);
@@ -1376,17 +1699,40 @@ pub(super) enum EvalSet {
 fn eval_set_is_empty(s: &EvalSet) -> bool {
     match s {
         EvalSet::All => false,
-        EvalSet::Bits(b) => b.iter().all(|&w| w == 0),
+        EvalSet::Bits(b) => {
+            let mut chunks = b.chunks_exact(4);
+            for c in &mut chunks {
+                if (c[0] | c[1] | c[2] | c[3]) != 0 {
+                    return false;
+                }
+            }
+            chunks.remainder().iter().all(|&w| w == 0)
+        }
         EvalSet::Sparse(v) => v.is_empty(),
     }
 }
 
-fn intersect_eval_sets(a: EvalSet, b: EvalSet, spare_ids: &mut Vec<u32>) -> EvalSet {
+fn intersect_eval_sets(
+    a: EvalSet,
+    b: EvalSet,
+    spare_ids: &mut Vec<u32>,
+) -> EvalSet {
     match (a, b) {
         (EvalSet::All, other) | (other, EvalSet::All) => other,
         (EvalSet::Bits(mut ba), EvalSet::Bits(bb)) => {
             let min_len = ba.len().min(bb.len());
-            for (wa, &wb) in ba[..min_len].iter_mut().zip(&bb[..min_len]) {
+            let (mut ac, mut bc) = (
+                ba[..min_len].chunks_exact_mut(4),
+                bb[..min_len].chunks_exact(4),
+            );
+            for (a4, b4) in (&mut ac).zip(&mut bc) {
+                a4[0] &= b4[0];
+                a4[1] &= b4[1];
+                a4[2] &= b4[2];
+                a4[3] &= b4[3];
+            }
+            for (wa, &wb) in ac.into_remainder().iter_mut().zip(bc.remainder())
+            {
                 *wa &= wb;
             }
             ba.truncate(min_len);
@@ -1486,7 +1832,16 @@ fn union_eval_sets(a: EvalSet, b: EvalSet, num_words: usize) -> EvalSet {
             if ba.len() < bb.len() {
                 ba.resize(bb.len(), 0);
             }
-            for (wa, &wb) in ba.iter_mut().zip(&bb) {
+            let (mut ac, mut bc) =
+                (ba[..bb.len()].chunks_exact_mut(4), bb.chunks_exact(4));
+            for (a4, b4) in (&mut ac).zip(&mut bc) {
+                a4[0] |= b4[0];
+                a4[1] |= b4[1];
+                a4[2] |= b4[2];
+                a4[3] |= b4[3];
+            }
+            for (wa, &wb) in ac.into_remainder().iter_mut().zip(bc.remainder())
+            {
                 *wa |= wb;
             }
             EvalSet::Bits(ba)
@@ -1536,91 +1891,87 @@ fn union_eval_sets(a: EvalSet, b: EvalSet, num_words: usize) -> EvalSet {
 pub(super) struct EvalScratch {
     raw_buf: Vec<u8>,
     spare_ids: Vec<u32>,
-    tri_cache: super::TriBucketCache,
 }
 
 impl EvalScratch {
-    /// Bounds persistent daemon scratch memory on huge monorepos while keeping
-    /// BLAKE3-verified trigram buckets hot across queries in normal repos.
+    /// Bounds persistent daemon scratch memory on huge monorepos. Returns whether it freed any.
     #[cfg(target_os = "linux")]
-    pub(super) fn trim_if_over(&mut self, max_arena_entries: usize) -> bool {
-        let mut trimmed = false;
-        if self.tri_cache.arena.len() > max_arena_entries {
-            self.tri_cache = super::TriBucketCache::default();
-            trimmed = true;
-        }
-        if self.raw_buf.capacity() > 256 * 1024 {
+    pub(super) fn trim(&mut self) -> bool {
+        let (raw, ids) = (
+            self.raw_buf.capacity() > 256 * 1024,
+            self.spare_ids.capacity() > 65_536,
+        );
+        if raw {
             self.raw_buf = Vec::new();
-            trimmed = true;
         }
-        if self.spare_ids.capacity() > 65_536 {
+        if ids {
             self.spare_ids = Vec::new();
-            trimmed = true;
         }
-        trimmed
+        raw || ids
     }
 }
 
 impl LoadedIndex {
-    fn decode_tri_set(&self, tri: [u8; 3], scratch: &mut EvalScratch) -> Option<EvalSet> {
+    fn decode_tri_set(
+        &self,
+        tri: [u8; 3],
+        scratch: &mut EvalScratch,
+    ) -> Option<EvalSet> {
         let num_chunks = self.hdr.num_chunks as usize;
         let num_words = num_chunks.div_ceil(64);
         if num_chunks == 0 {
             return Some(EvalSet::Sparse(Vec::new()));
         }
-        let Some((entry_idx, entry)) = self.lookup_tri_entry(pack_tri(tri), &mut scratch.tri_cache)? else {
+        let Some((entry_idx, entry)) = self.lookup_tri_entry(pack_tri(tri))?
+        else {
             return Some(EvalSet::Sparse(Vec::new()));
         };
-        if entry.doc_freq > self.hdr.num_chunks {
+        if !entry.is_valid(self.hdr.num_chunks) {
             return None;
         }
-        let is_bitmap = (entry.post_len & POST_FLAG_BITMAP) != 0;
-        let byte_len = (entry.post_len & !POST_FLAG_BITMAP) as usize;
-        if byte_len == 0 {
-            let expected_csum = self.read_tri_csum(entry_idx)?;
-            if compute_posting_csum32(entry.tri, &[]) != expected_csum {
-                return None;
-            }
-            return Some(if entry.doc_freq == self.hdr.num_chunks && entry.doc_freq > 0 {
-                EvalSet::All
-            } else if entry.doc_freq == 0 {
-                EvalSet::Sparse(Vec::new())
-            } else {
-                return None;
-            });
+        if entry.is_elided() {
+            return (self.read_tri_csum(entry_idx)? == 0)
+                .then_some(EvalSet::All);
         }
-        let end_rel = (entry.post_offset as u64).checked_add(byte_len as u64)?;
+        let byte_len = entry.post_len as usize;
+        let end_rel =
+            (entry.post_offset as u64).checked_add(byte_len as u64)?;
         if end_rel > self.hdr.postings_len {
             return None;
         }
-        let abs_off = self.postings_base.checked_add(entry.post_offset as u64)?;
+        let abs_off =
+            self.postings_base.checked_add(entry.post_offset as u64)?;
         if abs_off.checked_add(byte_len as u64)? > self.file_len {
             return None;
         }
         let expected_csum = self.read_tri_csum(entry_idx)?;
 
-        if is_bitmap {
-            if byte_len != num_words * 8 {
-                return None;
-            }
-            let bits = zidx_vfs::pread_pod_vec::<u64>(&self.idx_file, abs_off, num_words)?;
-            let raw = unsafe { std::slice::from_raw_parts(bits.as_ptr().cast::<u8>(), byte_len) };
-            return (compute_posting_csum32(entry.tri, raw) == expected_csum)
-                .then_some(EvalSet::Bits(bits));
-        }
-
         scratch.raw_buf.resize(byte_len, 0);
-        if zidx_vfs::read_at_full(&self.idx_file, &mut scratch.raw_buf, abs_off).ok()? != byte_len {
+        if zidx_vfs::read_at_full(
+            &self.idx_file,
+            &mut scratch.raw_buf,
+            abs_off,
+        )
+        .ok()?
+            != byte_len
+        {
             return None;
         }
-        if compute_posting_csum32(entry.tri, &scratch.raw_buf) != expected_csum {
+        if compute_posting_csum32(entry.tri, &scratch.raw_buf) != expected_csum
+        {
             return None;
         }
         let df = entry.doc_freq as usize;
         if df <= num_words.saturating_mul(2).max(64) {
             let mut out = std::mem::take(&mut scratch.spare_ids);
             out.clear();
-            if !decode_posting_nibrle_checked(&scratch.raw_buf, &mut out, df, num_chunks) || out.len() != df {
+            if !decode_posting_nibrle_checked(
+                &scratch.raw_buf,
+                &mut out,
+                df,
+                num_chunks,
+            ) || out.len() != df
+            {
                 return None;
             }
             Some(EvalSet::Sparse(out))
@@ -1631,27 +1982,44 @@ impl LoadedIndex {
         }
     }
 
-    fn estimated_doc_freq(&self, plan: &TrigramPlan, tri_cache: &mut super::TriBucketCache) -> Option<usize> {
+    fn estimated_posting_cost(
+        &self,
+        plan: &TrigramPlan,
+    ) -> Option<(usize, usize)> {
         let all_chunks = self.hdr.num_chunks as usize;
         Some(match plan {
-            TrigramPlan::All => all_chunks,
-            TrigramPlan::Tri(t) => match self.lookup_tri_entry(pack_tri(*t), tri_cache)? {
-                Some((_, e)) => e.doc_freq as usize,
-                None => 0,
-            },
+            TrigramPlan::All => (all_chunks, usize::MAX),
+            TrigramPlan::Tri(t) => {
+                match self.lookup_tri_entry(pack_tri(*t))? {
+                    Some((_, e)) if !e.is_valid(self.hdr.num_chunks) => {
+                        return None;
+                    }
+                    Some((_, e)) if e.is_elided() => (all_chunks, usize::MAX),
+                    Some((_, e)) => (e.doc_freq as usize, e.post_len as usize),
+                    None => (0, 0),
+                }
+            }
             TrigramPlan::And(ch) | TrigramPlan::FileAnd(ch) => {
-                let mut best = all_chunks;
+                let mut best = (all_chunks, usize::MAX);
                 for c in ch {
-                    best = best.min(self.estimated_doc_freq(c, tri_cache)?);
+                    let cost = self.estimated_posting_cost(c)?;
+                    if cost.0 == 0 {
+                        return Some((0, 0));
+                    }
+                    if cost < best {
+                        best = cost;
+                    }
                 }
                 best
             }
             TrigramPlan::Or(ch) => {
-                let mut sum = 0usize;
+                let (mut sum_df, mut sum_bytes) = (0usize, 0usize);
                 for c in ch {
-                    sum = sum.saturating_add(self.estimated_doc_freq(c, tri_cache)?);
+                    let (df, bytes) = self.estimated_posting_cost(c)?;
+                    sum_df = sum_df.saturating_add(df);
+                    sum_bytes = sum_bytes.saturating_add(bytes);
                 }
-                sum.min(all_chunks)
+                (sum_df.min(all_chunks), sum_bytes)
             }
         })
     }
@@ -1659,17 +2027,17 @@ impl LoadedIndex {
     fn rank_conjunction<'a>(
         &self,
         children: &'a [TrigramPlan],
-        tri_cache: &mut super::TriBucketCache,
     ) -> Option<Vec<(usize, &'a TrigramPlan)>> {
         let mut ranked = Vec::with_capacity(children.len());
         for c in children {
-            ranked.push((self.estimated_doc_freq(c, tri_cache)?, c));
+            let cost = self.estimated_posting_cost(c)?;
+            if cost.0 == 0 {
+                return Some(Vec::new());
+            }
+            ranked.push((cost, c));
         }
-        ranked.sort_by_key(|&(df, _)| df);
-        if ranked.first().is_some_and(|&(df, _)| df == 0) {
-            return Some(Vec::new());
-        }
-        Some(ranked)
+        ranked.sort_by_key(|&(cost, _)| cost);
+        Some(ranked.into_iter().map(|((df, _), c)| (df, c)).collect())
     }
 
     /// Shared `And`/`FileAnd` (cheapest child first, stop once empty or saturated) and `Or`
@@ -1697,17 +2065,24 @@ impl LoadedIndex {
             }
             return Some(acc);
         }
-        let ranked = self.rank_conjunction(children, &mut scratch.tri_cache)?;
+        let ranked = self.rank_conjunction(children)?;
         if ranked.is_empty() {
             return Some(EvalSet::Sparse(Vec::new()));
         }
         let all_chunks = self.hdr.num_chunks as usize;
         let mut acc = EvalSet::All;
         for (idx_i, (df, c)) in ranked.into_iter().enumerate() {
-            if idx_i >= 1 && df == all_chunks && matches!(c, TrigramPlan::Tri(_)) && !matches!(acc, EvalSet::All) {
+            if idx_i >= 1
+                && df == all_chunks
+                && matches!(c, TrigramPlan::Tri(_))
+                && !matches!(acc, EvalSet::All)
+            {
                 break;
             }
-            if idx_i >= 2 && df >= 256 && matches!(acc, EvalSet::Sparse(ref s) if s.len() <= 2) {
+            if idx_i >= 2
+                && df >= 256
+                && matches!(acc, EvalSet::Sparse(ref s) if s.len() <= 2)
+            {
                 break;
             }
             let nxt = eval(c, scratch)?;
@@ -1728,13 +2103,14 @@ impl LoadedIndex {
         match plan {
             TrigramPlan::All | TrigramPlan::FileAnd(_) => Some(EvalSet::All),
             TrigramPlan::Tri(t) => self.decode_tri_set(*t, scratch),
-            TrigramPlan::And(children) | TrigramPlan::Or(children) => self.eval_combinator(
-                children,
-                matches!(plan, TrigramPlan::Or(_)),
-                num_words,
-                scratch,
-                |c, sc| self.eval_chunk_plan_inner(c, num_words, sc),
-            ),
+            TrigramPlan::And(children) | TrigramPlan::Or(children) => self
+                .eval_combinator(
+                    children,
+                    matches!(plan, TrigramPlan::Or(_)),
+                    num_words,
+                    scratch,
+                    |c, sc| self.eval_chunk_plan_inner(c, num_words, sc),
+                ),
         }
     }
 
@@ -1756,18 +2132,11 @@ impl LoadedIndex {
             }
             EvalSet::Sparse(cids) if cids.len() <= 64 => {
                 let mut fids = Vec::with_capacity(cids.len());
-                let c2f = if self.chunks_buf.get().is_some() {
-                    Some(self.try_chunk_to_file()?)
-                } else {
-                    None
-                };
                 for cid in cids {
-                    let packed = match c2f {
-                        Some(s) => *s.get(cid as usize)?,
-                        None => self.read_chunk_span(cid as usize)?,
-                    };
-                    let (start, cnt) = unpack_chunk_span(packed);
-                    let end = start.checked_add(cnt).filter(|&e| e <= num_files)?;
+                    let (start, cnt) =
+                        unpack_chunk_span(self.read_chunk_span(cid as usize)?);
+                    let end =
+                        start.checked_add(cnt).filter(|&e| e <= num_files)?;
                     fids.extend(start as u32..end as u32);
                 }
                 fids.sort_unstable();
@@ -1777,27 +2146,38 @@ impl LoadedIndex {
             EvalSet::Bits(mut cbits) if identity_chunks => {
                 cbits.resize(num_words, 0);
                 let rem = num_files & 63;
-                if rem != 0 && let Some(last) = cbits.last_mut() {
+                if rem != 0
+                    && let Some(last) = cbits.last_mut()
+                {
                     *last &= (1u64 << rem) - 1;
                 }
                 Some(EvalSet::Bits(cbits))
             }
             EvalSet::Bits(cbits) => {
-                let (c2f, mut fbits) = (self.try_chunk_to_file()?, vec![0u64; num_words]);
+                let (c2f, mut fbits) =
+                    (self.try_chunk_to_file()?, vec![0u64; num_words]);
                 for (w_idx, &word) in cbits.iter().enumerate() {
                     let mut m = word;
                     while m != 0 {
-                        let packed = *c2f.get(w_idx * 64 + m.trailing_zeros() as usize)?;
-                        mark_chunk_span_bits(packed, num_files, &mut fbits).then_some(())?;
+                        let packed = *c2f
+                            .get(w_idx * 64 + m.trailing_zeros() as usize)?;
+                        mark_chunk_span_bits(packed, num_files, &mut fbits)
+                            .then_some(())?;
                         m &= m - 1;
                     }
                 }
                 Some(EvalSet::Bits(fbits))
             }
             EvalSet::Sparse(cids) => {
-                let (c2f, mut fbits) = (self.try_chunk_to_file()?, vec![0u64; num_words]);
+                let (c2f, mut fbits) =
+                    (self.try_chunk_to_file()?, vec![0u64; num_words]);
                 for cid in cids {
-                    mark_chunk_span_bits(*c2f.get(cid as usize)?, num_files, &mut fbits).then_some(())?;
+                    mark_chunk_span_bits(
+                        *c2f.get(cid as usize)?,
+                        num_files,
+                        &mut fbits,
+                    )
+                    .then_some(())?;
                 }
                 Some(EvalSet::Bits(fbits))
             }
@@ -1814,7 +2194,13 @@ impl LoadedIndex {
         identity_chunks: bool,
     ) -> Option<EvalSet> {
         let mut scratch = EvalScratch::default();
-        self.eval_plan_files_in(plan, num_files, num_words, identity_chunks, &mut scratch)
+        self.eval_plan_files_in(
+            plan,
+            num_files,
+            num_words,
+            identity_chunks,
+            &mut scratch,
+        )
     }
 
     pub(super) fn eval_plan_files_in(
@@ -1831,19 +2217,32 @@ impl LoadedIndex {
         if !plan.has_file_and() {
             let chunk_words = (self.hdr.num_chunks as usize).div_ceil(64);
             let cs = self.eval_chunk_plan_inner(plan, chunk_words, scratch)?;
-            return self.chunk_set_to_file_set(cs, num_files, num_words, identity_chunks);
+            return self.chunk_set_to_file_set(
+                cs,
+                num_files,
+                num_words,
+                identity_chunks,
+            );
         }
         match plan {
             TrigramPlan::All | TrigramPlan::Tri(_) => Some(EvalSet::All),
-            TrigramPlan::And(children) | TrigramPlan::FileAnd(children) | TrigramPlan::Or(children) => {
-                self.eval_combinator(
-                    children,
-                    matches!(plan, TrigramPlan::Or(_)),
-                    num_words,
-                    scratch,
-                    |c, sc| self.eval_plan_files_in(c, num_files, num_words, identity_chunks, sc),
-                )
-            }
+            TrigramPlan::And(children)
+            | TrigramPlan::FileAnd(children)
+            | TrigramPlan::Or(children) => self.eval_combinator(
+                children,
+                matches!(plan, TrigramPlan::Or(_)),
+                num_words,
+                scratch,
+                |c, sc| {
+                    self.eval_plan_files_in(
+                        c,
+                        num_files,
+                        num_words,
+                        identity_chunks,
+                        sc,
+                    )
+                },
+            ),
         }
     }
 
@@ -1855,18 +2254,27 @@ impl LoadedIndex {
         identity_chunks: bool,
         allow_all: bool,
     ) -> Option<(Vec<u64>, bool)> {
-        match self.eval_plan_files(plan, num_files, num_words, identity_chunks)? {
+        match self.eval_plan_files(
+            plan,
+            num_files,
+            num_words,
+            identity_chunks,
+        )? {
             EvalSet::All if allow_all => {
                 let mut bits = vec![!0u64; num_words];
                 let rem = num_files & 63;
-                if rem != 0 && let Some(last) = bits.last_mut() {
+                if rem != 0
+                    && let Some(last) = bits.last_mut()
+                {
                     *last &= (1u64 << rem) - 1;
                 }
                 Some((bits, true))
             }
             EvalSet::All => None,
             EvalSet::Bits(b) => Some((b, false)),
-            EvalSet::Sparse(sp) => Some((sparse_to_bits(&sp, num_words), false)),
+            EvalSet::Sparse(sp) => {
+                Some((sparse_to_bits(&sp, num_words), false))
+            }
         }
     }
 }
@@ -1875,7 +2283,9 @@ impl LoadedIndex {
 mod eval_set_tests {
     use std::collections::BTreeSet;
 
-    use super::{EvalSet, intersect_eval_sets, sparse_to_bits, union_eval_sets};
+    use super::{
+        EvalSet, intersect_eval_sets, sparse_to_bits, union_eval_sets,
+    };
 
     /// 12,000 seeded draws over list-length ratios, id strides, and overlaps, checked against
     /// `BTreeSet` in every `Sparse`/`Bits` representation. Half of the needles sit at gallop
@@ -1895,14 +2305,23 @@ mod eval_set_tests {
             match s {
                 EvalSet::All => panic!("finite operands never yield All"),
                 EvalSet::Sparse(v) => v,
-                EvalSet::Bits(b) => (0..b.len() as u32 * 64).filter(|&i| b[i as usize / 64] >> (i % 64) & 1 == 1).collect(),
+                EvalSet::Bits(b) => (0..b.len() as u32 * 64)
+                    .filter(|&i| b[i as usize / 64] >> (i % 64) & 1 == 1)
+                    .collect(),
             }
         };
         let (mut spare, mut galloped, mut hits) = (Vec::new(), 0usize, 0usize);
         for round in 0..ROUNDS {
             // Straddles the `n > 64` and `n > 8 * short` switches to the galloping search.
-            let long_len = [below(4), 60 + below(10), below(300), 300 + below(1_500)][below(4)];
-            let short_len = [below(3), long_len / 8 + below(3), below(long_len + 1), long_len / 64][below(4)];
+            let long_len =
+                [below(4), 60 + below(10), below(300), 300 + below(1_500)]
+                    [below(4)];
+            let short_len = [
+                below(3),
+                long_len / 8 + below(3),
+                below(long_len + 1),
+                long_len / 64,
+            ][below(4)];
             let stride = 1 + below(6);
             let mut long = Vec::with_capacity(long_len);
             let mut next = below(5) as u32;
@@ -1914,35 +2333,80 @@ mod eval_set_tests {
             let mut at = 0usize;
             for _ in 0..short_len {
                 if below(2) == 0 && at < long.len() {
-                    at = (at + (1usize << below(11)) + below(3)).saturating_sub(2).min(long.len());
+                    at = (at + (1usize << below(11)) + below(3))
+                        .saturating_sub(2)
+                        .min(long.len());
                     short.insert(long.get(at).copied().unwrap_or(next));
                 } else {
                     short.insert(below(next as usize + 3) as u32);
                 }
             }
             if below(4) == 0 {
-                short.extend(long.first().into_iter().chain(long.last()).copied());
+                short.extend(
+                    long.first().into_iter().chain(long.last()).copied(),
+                );
             }
             let long_set: BTreeSet<u32> = long.iter().copied().collect();
             let short: Vec<u32> = short.into_iter().collect();
-            galloped += usize::from(long.len() > 64 && long.len() > short.len() * 8);
+            galloped +=
+                usize::from(long.len() > 64 && long.len() > short.len() * 8);
 
-            let both: Vec<u32> = short.iter().copied().filter(|x| long_set.contains(x)).collect();
-            let either: Vec<u32> = long_set.iter().copied().chain(short.iter().copied()).collect::<BTreeSet<_>>().into_iter().collect();
+            let both: Vec<u32> = short
+                .iter()
+                .copied()
+                .filter(|x| long_set.contains(x))
+                .collect();
+            let either: Vec<u32> = long_set
+                .iter()
+                .copied()
+                .chain(short.iter().copied())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
             hits += both.len();
             let words = (next as usize + 3).div_ceil(64);
-            let ctx = || format!("round {round}: short {short:?} long {long:?}");
-            let set = |v: &[u32], bits: bool| if bits { EvalSet::Bits(sparse_to_bits(v, words)) } else { EvalSet::Sparse(v.to_vec()) };
-            let (a, b) = (set(&short, round & 1 != 0), set(&long, round & 2 != 0));
+            let ctx =
+                || format!("round {round}: short {short:?} long {long:?}");
+            let set = |v: &[u32], bits: bool| {
+                if bits {
+                    EvalSet::Bits(sparse_to_bits(v, words))
+                } else {
+                    EvalSet::Sparse(v.to_vec())
+                }
+            };
+            let (a, b) =
+                (set(&short, round & 1 != 0), set(&long, round & 2 != 0));
             let (a, b) = if round & 4 != 0 { (b, a) } else { (a, b) };
             if round & 8 != 0 {
-                assert_eq!(ids(intersect_eval_sets(a, b, &mut spare)), both, "intersect, {}", ctx());
+                assert_eq!(
+                    ids(intersect_eval_sets(a, b, &mut spare)),
+                    both,
+                    "intersect, {}",
+                    ctx()
+                );
             } else {
-                assert_eq!(ids(union_eval_sets(a, b, words)), either, "union, {}", ctx());
+                assert_eq!(
+                    ids(union_eval_sets(a, b, words)),
+                    either,
+                    "union, {}",
+                    ctx()
+                );
             }
-            assert_eq!(ids(intersect_eval_sets(set(&short, false), set(&long, false), &mut spare)), both, "{}", ctx());
+            assert_eq!(
+                ids(intersect_eval_sets(
+                    set(&short, false),
+                    set(&long, false),
+                    &mut spare
+                )),
+                both,
+                "{}",
+                ctx()
+            );
         }
-        assert!(galloped > ROUNDS / 4 && hits > ROUNDS, "weak draws: {galloped} galloped, {hits} hits");
+        assert!(
+            galloped > ROUNDS / 4 && hits > ROUNDS,
+            "weak draws: {galloped} galloped, {hits} hits"
+        );
     }
 
     #[test]
@@ -1951,34 +2415,44 @@ mod eval_set_tests {
         // exponential-probe landing indices (1, 3, 7, 15, 31, 63, 127, 255) and misses.
         let sb: Vec<u32> = (0u32..512).map(|i| i * 2 + 1).collect();
         let sa: Vec<u32> = vec![
-            1,   // idx 0 (exact sb[j])
-            3,   // idx 1 (exact gallop hi = j + 1)
-            6,   // miss between idx 2 and 3
-            7,   // idx 3 (exact gallop hi)
-            15,  // idx 7 (exact gallop hi)
-            31,  // idx 15 (exact gallop hi)
-            63,  // idx 31 (exact gallop hi)
-            127, // idx 63 (exact gallop hi)
-            255, // idx 127 (exact gallop hi)
-            511, // idx 255 (exact gallop hi)
+            1,    // idx 0 (exact sb[j])
+            3,    // idx 1 (exact gallop hi = j + 1)
+            6,    // miss between idx 2 and 3
+            7,    // idx 3 (exact gallop hi)
+            15,   // idx 7 (exact gallop hi)
+            31,   // idx 15 (exact gallop hi)
+            63,   // idx 31 (exact gallop hi)
+            127,  // idx 63 (exact gallop hi)
+            255,  // idx 127 (exact gallop hi)
+            511,  // idx 255 (exact gallop hi)
             1023, // last element (idx 511)
             2000, // beyond end
         ];
         let mut spare = Vec::new();
-        let res = intersect_eval_sets(EvalSet::Sparse(sa.clone()), EvalSet::Sparse(sb.clone()), &mut spare);
-        let EvalSet::Sparse(got) = res else { panic!("expected sparse result") };
-        let expected: Vec<u32> = sa.into_iter().filter(|x| sb.binary_search(x).is_ok()).collect();
+        let res = intersect_eval_sets(
+            EvalSet::Sparse(sa.clone()),
+            EvalSet::Sparse(sb.clone()),
+            &mut spare,
+        );
+        let EvalSet::Sparse(got) = res else {
+            panic!("expected sparse result")
+        };
+        let expected: Vec<u32> =
+            sa.into_iter().filter(|x| sb.binary_search(x).is_ok()).collect();
         assert_eq!(got, expected);
 
         // Also test similar-density two-pointer merge path.
         let a2: Vec<u32> = (0u32..100).map(|i| i * 3).collect();
         let b2: Vec<u32> = (0u32..100).map(|i| i * 5).collect();
-        let EvalSet::Sparse(got2) =
-            intersect_eval_sets(EvalSet::Sparse(a2.clone()), EvalSet::Sparse(b2.clone()), &mut spare)
-        else {
+        let EvalSet::Sparse(got2) = intersect_eval_sets(
+            EvalSet::Sparse(a2.clone()),
+            EvalSet::Sparse(b2.clone()),
+            &mut spare,
+        ) else {
             panic!("expected sparse result");
         };
-        let exp2: Vec<u32> = a2.into_iter().filter(|x| b2.binary_search(x).is_ok()).collect();
+        let exp2: Vec<u32> =
+            a2.into_iter().filter(|x| b2.binary_search(x).is_ok()).collect();
         assert_eq!(got2, exp2);
     }
 }
