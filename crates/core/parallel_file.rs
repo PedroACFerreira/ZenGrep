@@ -21,7 +21,9 @@ use std::{
 
 use {
     grep::{
-        matcher::Matcher,
+        matcher::{
+            LineMatchKind, LineTerminator, Match, Matcher, NoCaptures, NoError,
+        },
         searcher::{
             Searcher, Sink, SinkFinish, SinkMatch, scan_nul_and_count_lf,
         },
@@ -42,7 +44,7 @@ const OVERLAP: usize = 32 * 1024;
 const BINARY_HEADER_CHECK: usize = 64 * 1024;
 const MAX_WORKER_BATCH_CHUNKS: usize = 8;
 const MAX_BUFFERED_MATCH_BYTES: usize = 4 * 1024 * 1024;
-const MAX_BIN_OVERFLOW_BYTES: usize = 8 * 1024 * 1024;
+const MAX_LINE_OVERFLOW_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BinMode {
@@ -91,25 +93,68 @@ impl Sink for FoundAnySink {
     }
 }
 
-struct BinaryNoticeSink<'a, S> {
-    inner: &'a mut S,
-    nul_offset: u64,
-}
+/// Reports the line starting at the given offset (`0`, or `1` when the byte
+/// before the line is kept as look-behind) without searching it again.
+struct ReplayMatcher(usize);
 
-impl<S: Sink> Sink for BinaryNoticeSink<'_, S> {
-    type Error = S::Error;
+impl Matcher for ReplayMatcher {
+    type Captures = NoCaptures;
+    type Error = NoError;
 
-    fn begin(&mut self, searcher: &Searcher) -> Result<bool, Self::Error> {
-        Ok(self.inner.begin(searcher)?
-            && self.inner.binary_data(searcher, self.nul_offset)?)
+    fn find_at(&self, _: &[u8], _: usize) -> Result<Option<Match>, NoError> {
+        Ok(None)
     }
 
+    fn new_captures(&self) -> Result<NoCaptures, NoError> {
+        Ok(NoCaptures::new())
+    }
+
+    fn line_terminator(&self) -> Option<LineTerminator> {
+        Some(LineTerminator::byte(b'\n'))
+    }
+
+    #[inline]
+    fn find_candidate_line(
+        &self,
+        _: &[u8],
+    ) -> Result<Option<LineMatchKind>, NoError> {
+        Ok(Some(LineMatchKind::Confirmed(self.0)))
+    }
+}
+
+/// Forwards one replayed line to `inner`, whose `begin` and `finish` calls
+/// bracket the whole file rather than each line.
+struct ReplaySink<'a, S> {
+    inner: &'a mut S,
+    keep_going: bool,
+}
+
+impl<S: Sink> Sink for ReplaySink<'_, S> {
+    type Error = S::Error;
+
+    #[inline]
     fn matched(
         &mut self,
         searcher: &Searcher,
         mat: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error> {
-        self.inner.matched(searcher, mat)
+        self.keep_going = self.inner.matched(searcher, mat)?;
+        Ok(false)
+    }
+}
+
+/// Lets `Searcher::finish_sink_only` finish a sink that already began.
+struct FinishSink<'a, S>(&'a mut S);
+
+impl<S: Sink> Sink for FinishSink<'_, S> {
+    type Error = S::Error;
+
+    fn matched(
+        &mut self,
+        _: &Searcher,
+        _: &SinkMatch<'_>,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
     }
 
     fn finish(
@@ -117,8 +162,42 @@ impl<S: Sink> Sink for BinaryNoticeSink<'_, S> {
         searcher: &Searcher,
         finish: &SinkFinish,
     ) -> Result<(), Self::Error> {
-        self.inner.finish(searcher, finish)
+        self.0.finish(searcher, finish)
     }
+}
+
+/// Replay collected `(buffer, line offset, line number)` triples in order.
+///
+/// Every line past file offset 0 is preceded in `buffer` by its true previous
+/// byte, so look-behind (`-w`, `\b`, `^`) agrees with a sequential search.
+fn replay_lines<'a, S: Sink>(
+    searcher: &mut Searcher,
+    lines: impl Iterator<Item = (&'a [u8], u64, Option<u64>)>,
+    total_bytes: u64,
+    binary_nul_offset: Option<u64>,
+    sink: &mut S,
+) -> Result<(), S::Error> {
+    let mut go = sink.begin(searcher)?;
+    if go && let Some(nul_offset) = binary_nul_offset {
+        go = sink.binary_data(searcher, nul_offset)?;
+    }
+    if go {
+        for (buffer, line_start, line_number) in lines {
+            let before = usize::from(line_start > 0);
+            let mut one = ReplaySink { inner: &mut *sink, keep_going: true };
+            searcher.search_slice_with_offsets(
+                ReplayMatcher(before),
+                buffer,
+                &mut one,
+                line_start - before as u64,
+                line_number.map(|n| n - before as u64),
+            )?;
+            if !one.keep_going {
+                break;
+            }
+        }
+    }
+    searcher.finish_sink_only(total_bytes, FinishSink(sink), |_| {})
 }
 
 #[derive(Default)]
@@ -183,10 +262,15 @@ impl Sink for ChunkCollectorSink<'_> {
         let added = b.len() + 24;
         if self.buffered_bytes.fetch_add(added, Ordering::Relaxed) + added
             > MAX_BUFFERED_MATCH_BYTES
-            || self.arena.len().saturating_add(b.len()) > u32::MAX as usize
+            || self.arena.len().saturating_add(b.len()) >= u32::MAX as usize
         {
             self.hit_binary_in_match.store(true, Ordering::Relaxed);
             return Ok(false);
+        }
+        // Line terminators end every line but the file's last, so only the
+        // first line of an arena still lacks its preceding byte.
+        if self.arena.is_empty() && mat.absolute_byte_offset() > 0 {
+            self.arena.push(b'\n');
         }
         let start = self.arena.len() as u32;
         self.arena.extend_from_slice(b);
@@ -413,8 +497,7 @@ impl SliceCtx<'_> {
             let mut cur_len = n;
             let mut found_end = None;
             while (nominal_start + cur_len as u64) < self.file_len {
-                if self.convert_nul_to_lf && cur_len >= MAX_BIN_OVERFLOW_BYTES
-                {
+                if cur_len >= MAX_LINE_OVERFLOW_BYTES {
                     self.fallback_to_seq.store(true, Ordering::Relaxed);
                     return 0;
                 }
@@ -514,11 +597,9 @@ impl SliceCtx<'_> {
         }
 
         let has_any_local = local_match_count > 0 || !local_spans.is_empty();
-        let check_nul_now =
-            self.check_binary_nul && !(self.stop_after_first && has_any_local);
         let count_lf_now = self.need_line_numbers && (c + 1) < self.num_chunks;
         let (has_nul, newline_count) =
-            scan_nul_and_count_lf(slice, check_nul_now, count_lf_now);
+            scan_nul_and_count_lf(slice, self.check_binary_nul, count_lf_now);
         if has_nul && self.bin_mode == BinMode::Quit {
             self.earliest_nul_chunk.fetch_min(c, Ordering::Relaxed);
         }
@@ -637,7 +718,10 @@ where
                 ScanOutcome::FallbackSeq
             });
         }
-        let can_parallel_bin_convert = !line_in_bom_probe
+        // Under `--mmap`, ripgrep searches explicit files as a single read-only
+        // slice without converting NUL bytes to `\n`, so `^` after NUL differs.
+        let can_parallel_bin_convert = !args.mmap_is_enabled()
+            && !line_in_bom_probe
             && !need_bin_even_on_zero
             && !check_gnu_utf8
             && !check_gnu_utf8_only_match
@@ -858,14 +942,10 @@ where
     let (mut base_line, mut total_count, mut saw_any_nul, mut has_any_spans) =
         (1u64, 0u64, false, false);
     for (idx, out) in vec_outcomes.iter_mut().enumerate() {
+        // Whether a NUL past the header ends the search depends on how the file is read (`--mmap`
+        // only inspects matching lines), so leave that call to the sequential searcher.
         if stop_after_first && out.has_nul && !has_any_spans {
-            return Ok(
-                if bin_mode == BinMode::Quit && !need_bin_even_on_zero {
-                    ScanOutcome::ZeroMatch
-                } else {
-                    ScanOutcome::FallbackSeq
-                },
-            );
+            return Ok(ScanOutcome::FallbackSeq);
         }
         saw_any_nul |= out.has_nul;
         total_count += out.match_count;
@@ -874,6 +954,18 @@ where
         if !out.spans.is_empty() {
             has_any_spans = true;
             if stop_after_first {
+                // A NUL in the 64 KiB read holding the match hides the match.
+                if bin_mode == BinMode::Quit {
+                    let mut tail = vec![0u8; BINARY_HEADER_CHECK];
+                    let n = crate::trigram_index::read_at_full(
+                        file,
+                        &mut tail,
+                        out.spans[0].0,
+                    )?;
+                    if memchr::memchr(0, &tail[..n]).is_some() {
+                        return Ok(ScanOutcome::FallbackSeq);
+                    }
+                }
                 out.spans.truncate(1);
                 vec_outcomes.truncate(idx + 1);
                 break;
@@ -883,13 +975,14 @@ where
     if stop_any_chunk && !has_any_spans {
         return Ok(ScanOutcome::ZeroMatch);
     }
-    if !stop_after_first && saw_any_nul {
-        if total_count > 0 || has_any_spans || need_bin_even_on_zero {
-            return Ok(ScanOutcome::FallbackSeq);
-        }
-        if bin_mode == BinMode::Quit {
-            return Ok(ScanOutcome::ZeroMatch);
-        }
+    if !stop_after_first
+        && saw_any_nul
+        && (total_count > 0
+            || has_any_spans
+            || need_bin_even_on_zero
+            || bin_mode == BinMode::Quit)
+    {
+        return Ok(ScanOutcome::FallbackSeq);
     }
     Ok(ScanOutcome::Replay {
         outcomes: vec_outcomes,
@@ -950,8 +1043,9 @@ fn replay_with_concrete_matcher<M: Matcher, W: WriteColor>(
             let base = out.base_line;
             let arena = out.arena.as_slice();
             out.spans.iter().map(move |&(abs_off, line_in_chunk, s, e)| {
+                let from = s as usize - usize::from(abs_off > 0);
                 (
-                    &arena[s as usize..e as usize],
+                    &arena[from..e as usize],
                     abs_off,
                     need_line_numbers.then_some(base + line_in_chunk),
                 )
@@ -960,7 +1054,7 @@ fn replay_with_concrete_matcher<M: Matcher, W: WriteColor>(
     };
     match *printer {
         Printer::Standard(ref mut p) => {
-            if let Some(nul_offset) = binary_nul_offset {
+            if binary_nul_offset.is_some() {
                 let has_match = outcomes.iter().any(|o| !o.spans.is_empty());
                 if !has_match {
                     return Ok(SearchResult::new(false, None));
@@ -970,21 +1064,15 @@ fn replay_with_concrete_matcher<M: Matcher, W: WriteColor>(
                     crate::messages::eprint_gnu_binary_match(path);
                     return Ok(SearchResult::new(true, None));
                 }
-                let mut sink = p.sink_with_path(matcher, path);
-                let mut wrapped =
-                    BinaryNoticeSink { inner: &mut sink, nul_offset };
-                searcher.replay_matched_iter(
-                    iter(),
-                    total_bytes,
-                    &mut wrapped,
-                )?;
-                return Ok(SearchResult::new(
-                    sink.has_match(),
-                    sink.stats().cloned(),
-                ));
             }
             let mut sink = p.sink_with_path(matcher, path);
-            searcher.replay_matched_iter(iter(), total_bytes, &mut sink)?;
+            replay_lines(
+                searcher,
+                iter(),
+                total_bytes,
+                binary_nul_offset,
+                &mut sink,
+            )?;
             Ok(SearchResult::new(sink.has_match(), sink.stats().cloned()))
         }
         Printer::Summary(ref mut p) => {
@@ -994,17 +1082,13 @@ fn replay_with_concrete_matcher<M: Matcher, W: WriteColor>(
                     s.add_precounted_matches(cnt)
                 })?;
             } else {
-                searcher.replay_matched_iter(
-                    iter(),
-                    total_bytes,
-                    &mut sink,
-                )?;
+                replay_lines(searcher, iter(), total_bytes, None, &mut sink)?;
             }
             Ok(SearchResult::new(sink.has_match(), sink.stats().cloned()))
         }
         Printer::JSON(ref mut p) => {
             let mut sink = p.sink_with_path(matcher, path);
-            searcher.replay_matched_iter(iter(), total_bytes, &mut sink)?;
+            replay_lines(searcher, iter(), total_bytes, None, &mut sink)?;
             Ok(SearchResult::new(sink.has_match(), Some(sink.stats().clone())))
         }
     }

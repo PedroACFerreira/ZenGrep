@@ -424,23 +424,46 @@ fn ascii_lowercase_in_place(buf: &mut [u8]) {
 unsafe fn ascii_lower_avx512(buf: &mut [u8]) {
     use core::arch::x86_64::{
         _mm512_add_epi8, _mm512_cmplt_epu8_mask, _mm512_loadu_si512,
-        _mm512_mask_add_epi8, _mm512_set1_epi8, _mm512_storeu_si512,
+        _mm512_mask_add_epi8, _mm512_mask_storeu_epi8,
+        _mm512_maskz_loadu_epi8, _mm512_set1_epi8, _mm512_storeu_si512,
     };
     let sub_a = _mm512_set1_epi8((0u8.wrapping_sub(b'A')) as i8);
     let span_26 = _mm512_set1_epi8(26);
     let bit_20 = _mm512_set1_epi8(0x20);
+    macro_rules! lower_vec {
+        ($v:expr) => {{
+            let v = $v;
+            let is_upper =
+                _mm512_cmplt_epu8_mask(_mm512_add_epi8(v, sub_a), span_26);
+            _mm512_mask_add_epi8(v, is_upper, v, bit_20)
+        }};
+    }
     let (ptr, len, mut off) = (buf.as_mut_ptr(), buf.len(), 0usize);
+    while off + 256 <= len {
+        let p = ptr.add(off);
+        let v0 = _mm512_loadu_si512(p.cast());
+        let v1 = _mm512_loadu_si512(p.add(64).cast());
+        let v2 = _mm512_loadu_si512(p.add(128).cast());
+        let v3 = _mm512_loadu_si512(p.add(192).cast());
+        _mm512_storeu_si512(p.cast(), lower_vec!(v0));
+        _mm512_storeu_si512(p.add(64).cast(), lower_vec!(v1));
+        _mm512_storeu_si512(p.add(128).cast(), lower_vec!(v2));
+        _mm512_storeu_si512(p.add(192).cast(), lower_vec!(v3));
+        off += 256;
+    }
     while off + 64 <= len {
-        let v = _mm512_loadu_si512(ptr.add(off).cast());
-        let is_upper =
-            _mm512_cmplt_epu8_mask(_mm512_add_epi8(v, sub_a), span_26);
-        _mm512_storeu_si512(
-            ptr.add(off).cast(),
-            _mm512_mask_add_epi8(v, is_upper, v, bit_20),
-        );
+        let p = ptr.add(off);
+        let v = _mm512_loadu_si512(p.cast());
+        _mm512_storeu_si512(p.cast(), lower_vec!(v));
         off += 64;
     }
-    buf[off..].make_ascii_lowercase();
+    let rem = len - off;
+    if rem != 0 {
+        let k: u64 = (1u64 << rem) - 1;
+        let p = ptr.add(off).cast();
+        let v = _mm512_maskz_loadu_epi8(k, p);
+        _mm512_mask_storeu_epi8(p, k, lower_vec!(v));
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -2331,24 +2354,25 @@ mod simd_lower_tests {
             pack_chunk_span,
         };
 
-        let mut pat = Vec::with_capacity(520);
-        for round in 0..2u8 {
+        let mut pat = Vec::with_capacity(513);
+        for round in 0..3u8 {
             for b in 0..=255u8 {
+                if pat.len() == 513 {
+                    break;
+                }
                 pat.push(b.wrapping_add(round.wrapping_mul(17)));
             }
         }
-        for len in
-            [0usize, 1, 15, 31, 32, 33, 63, 64, 65, 127, 128, 193, 257, 512]
-        {
+        for len in 0..=513usize {
             let expected = pat[..len].to_ascii_lowercase();
             let mut got = pat[..len].to_vec();
             super::ascii_lowercase_in_place(&mut got);
-            assert_eq!(got, expected);
+            assert_eq!(got, expected, "len={len}");
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx2") {
                 let mut got_avx2 = pat[..len].to_vec();
                 unsafe { super::ascii_lower_avx2(&mut got_avx2) };
-                assert_eq!(got_avx2, expected);
+                assert_eq!(got_avx2, expected, "avx2 len={len}");
             }
             #[cfg(target_arch = "x86_64")]
             if std::is_x86_feature_detected!("avx512f")
@@ -2356,7 +2380,7 @@ mod simd_lower_tests {
             {
                 let mut got_avx512 = pat[..len].to_vec();
                 unsafe { super::ascii_lower_avx512(&mut got_avx512) };
-                assert_eq!(got_avx512, expected);
+                assert_eq!(got_avx512, expected, "avx512 len={len}");
             }
         }
 

@@ -1402,30 +1402,28 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         }
 
         let bin = self.searcher.binary_detection();
-        if let Some(byte) = bin.quit_byte() {
-            if let Some(path) = self.path() {
-                self.write_path_hyperlink(path)?;
-                self.write(b": ")?;
+        let (byte, msg) = if let Some(byte) = bin.quit_byte() {
+            // GNU `grep -I` never mentions binary files.
+            if std::env::var_os("ZRG_GNU_GREP_COMPAT")
+                .is_some_and(|v| v == "1")
+            {
+                return Ok(());
             }
-            let remainder = format!(
-                "WARNING: stopped searching binary file after match \
-                 (found {:?} byte around offset {})\n",
-                [byte].as_bstr(),
-                offset,
-            );
-            self.write(remainder.as_bytes())?;
+            (byte, "WARNING: stopped searching binary file after match")
         } else if let Some(byte) = bin.convert_byte() {
-            if let Some(path) = self.path() {
-                self.write_path_hyperlink(path)?;
-                self.write(b": ")?;
-            }
-            let remainder = format!(
-                "binary file matches (found {:?} byte around offset {})\n",
-                [byte].as_bstr(),
-                offset,
-            );
-            self.write(remainder.as_bytes())?;
+            (byte, "binary file matches")
+        } else {
+            return Ok(());
+        };
+        if let Some(path) = self.path() {
+            self.write_path_hyperlink(path)?;
+            self.write(b": ")?;
         }
+        let remainder = format!(
+            "{msg} (found {:?} byte around offset {offset})\n",
+            [byte].as_bstr(),
+        );
+        self.write(remainder.as_bytes())?;
         Ok(())
     }
 

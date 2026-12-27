@@ -695,25 +695,26 @@ impl RegexMatcher {
     ///
     /// A DFA gives up on such a regex at the first non-ASCII byte, and a much slower engine then
     /// rescans everything it was handed. No match contains `term`, so windows that stop at one find the
-    /// same match while only those holding non-ASCII text pay for it.
+    /// same match while only those holding non-ASCII text pay for it. Callers resume after every
+    /// matching line, so nothing past the window under search may be inspected: windows start small and
+    /// double only across match-free ASCII text.
     fn shortest_match_by_lines(
         &self,
         haystack: &[u8],
         term: u8,
     ) -> Option<usize> {
         let re = self.regex.as_ref().unwrap();
-        if haystack.is_ascii() {
-            return re
-                .search_half(&Input::new(haystack))
-                .map(|hm| hm.offset());
-        }
-        const WINDOW: usize = 1024;
-        let mut start = 0;
+        const MIN_WINDOW: usize = 1024;
+        const MAX_WINDOW: usize = 64 * 1024;
+        let (mut start, mut size) = (0, MIN_WINDOW);
         loop {
             let rest = &haystack[start..];
-            let line_end = rest.get(..WINDOW).and_then(|window| {
+            if size > MIN_WINDOW && !rest[..size.min(rest.len())].is_ascii() {
+                size = MIN_WINDOW;
+            }
+            let line_end = rest.get(..size).and_then(|window| {
                 memchr::memrchr(term, window).or_else(|| {
-                    memchr::memchr(term, &rest[WINDOW..]).map(|i| WINDOW + i)
+                    memchr::memchr(term, &rest[size..]).map(|i| size + i)
                 })
             });
             let end = line_end.map_or(haystack.len(), |i| start + i);
@@ -723,6 +724,7 @@ impl RegexMatcher {
                 return Some(hm.offset());
             }
             start += line_end? + 1;
+            size = (size * 2).min(MAX_WINDOW);
         }
     }
 }

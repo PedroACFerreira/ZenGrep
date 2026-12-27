@@ -53,11 +53,12 @@ impl RawFileItem {
 
 /// Posting-merge shards. Extraction buckets each chunk's trigrams by shard once, so every merge
 /// worker walks only the trigrams it owns.
-const MERGE_SHARDS: usize = 4;
+const MERGE_SHARDS: usize = 16;
+const MERGE_SHARD_SHIFT: u32 = 28;
 
 #[inline]
 fn shard_of(tri: u32) -> usize {
-    (tri.wrapping_mul(0x9E37_79B9) >> 30) as usize
+    (tri.wrapping_mul(0x9E37_79B9) >> MERGE_SHARD_SHIFT) as usize
 }
 
 #[derive(Default)]
@@ -212,7 +213,7 @@ fn extract_window_tris_into(
                 if distinct > MAX_CHUNK_TRIGRAMS {
                     return false;
                 }
-                out[(h >> 30) as usize].push(roll);
+                out[(h >> MERGE_SHARD_SHIFT) as usize].push(roll);
                 return true;
             }
             idx = (idx + 1) & TABLE_MASK;
@@ -320,10 +321,17 @@ impl ExtractWorkerState {
             .ok()
             .is_some_and(|pm| StatStamp::from_meta(&pm) == item.stamp);
         drop(f);
+        let ts_racy = |sec: i64, nsec: i64, now_s: i64, now_ns: i64| {
+            (sec, nsec) >= (now_s, now_ns) || (nsec == 0 && sec >= now_s)
+        };
         let racy = current_vfs_coarse_time().is_some_and(|(now_s, now_ns)| {
-            (item.stamp.mtime_sec, item.stamp.mtime_nsec) >= (now_s, now_ns)
-                || (item.stamp.mtime_nsec == 0
-                    && item.stamp.mtime_sec >= now_s)
+            ts_racy(item.stamp.mtime_sec, item.stamp.mtime_nsec, now_s, now_ns)
+                || ts_racy(
+                    item.stamp.ctime_sec,
+                    item.stamp.ctime_nsec,
+                    now_s,
+                    now_ns,
+                )
         });
         if n_read != Some(target_len) || !post_ok || racy {
             out.set_always_scan();
@@ -811,6 +819,7 @@ fn try_match_incremental(
     let old_c2f = old_idx.try_chunk_to_file()?;
 
     let mut raw_plans = vec![ReusedRawPlan::ExtractFresh; grouped_raw.len()];
+    let mut old_had_chunk = vec![false; old_files.len()];
     let (mut ci, mut prev_fid) = (0usize, 0usize);
     while ci < old_c2f.len() {
         let (fid, count) = zidx_codec::unpack_chunk_span(old_c2f[ci]);
@@ -821,6 +830,7 @@ fn try_match_incremental(
             return None;
         }
         prev_fid = fid;
+        old_had_chunk[fid..fid + count].fill(true);
         if count == 1 {
             let start_ci = ci as u32;
             while ci < old_c2f.len()
@@ -864,11 +874,22 @@ fn try_match_incremental(
         }
     }
 
+    const BUNDLE_MIN_BYTES: u64 = (MAX_CHUNK_TRIGRAMS as u64) + 3;
     for (ni_idx, &ofid) in reused_old_fid.iter().enumerate() {
-        if ofid != u32::MAX
-            && matches!(raw_plans[ni_idx], ReusedRawPlan::ExtractFresh)
-            && (old_files[ofid as usize].flags & FILE_FLAG_ALWAYS_SCAN) != 0
+        if ofid == u32::MAX
+            || !matches!(raw_plans[ni_idx], ReusedRawPlan::ExtractFresh)
         {
+            continue;
+        }
+        let of = &old_files[ofid as usize];
+        let is_always_scan = (of.flags & FILE_FLAG_ALWAYS_SCAN) != 0;
+        let reuse_empty = (of.flags & FILE_FLAG_BINARY_NUL) != 0
+            || (!is_always_scan
+                && (of.size < 3
+                    || ((of.flags & FILE_FLAG_SYMLINK) != 0
+                        && !old_had_chunk[ofid as usize])))
+            || (is_always_scan && of.size >= BUNDLE_MIN_BYTES);
+        if reuse_empty {
             raw_plans[ni_idx] =
                 ReusedRawPlan::ReusedNoChunks { old_fid: ofid };
         }
@@ -1583,7 +1604,7 @@ pub(crate) fn build_index_for_root_opts(
         return Ok(());
     };
 
-    let worker_threads = threads.clamp(1, 12);
+    let worker_threads = threads.clamp(1, MERGE_SHARDS);
     let prep = prepare_repo_scan(canon_root, worker_threads);
 
     let num_raw = prep.grouped_raw.len();
@@ -1711,24 +1732,64 @@ pub(crate) fn build_index_for_root_opts(
     Ok(())
 }
 
+/// Computes for every suffix `grouped_raw[i..]` a tight, sound upper bound on the number of chunks
+/// it can emit starting from an empty [`SuperchunkPacker`].
+fn compute_suffix_chunk_upper(grouped_raw: &[RawFileItem]) -> Vec<u32> {
+    let n = grouped_raw.len();
+    let mut dp = vec![0u32; n + 1];
+    for i in (0..n).rev() {
+        let item = &grouped_raw[i];
+        let sz = item.stamp.size;
+        if sz > MAX_INDEXED_FILE_SIZE {
+            dp[i] = dp[i + 1];
+        } else if sz > zidx_codec::SUPERCHUNK_MAX_BYTES {
+            dp[i] = (sz as usize).div_ceil(CHUNK_WINDOW) as u32 + dp[i + 1];
+        } else {
+            let mut best = dp[i + 1];
+            let (mut count, mut bytes) = (1u32, sz);
+            let mut j = i + 1;
+            loop {
+                if j == n
+                    || grouped_raw[j].dir_idx != item.dir_idx
+                    || grouped_raw[j].stamp.size
+                        > zidx_codec::SUPERCHUNK_MAX_BYTES
+                {
+                    best = best.max(1 + dp[j]);
+                    break;
+                }
+                let sz_j = grouped_raw[j].stamp.size;
+                if bytes + sz_j > zidx_codec::SUPERCHUNK_MAX_BYTES {
+                    best = best.max(1 + dp[j]);
+                    break;
+                }
+                if sz_j > 0 {
+                    best = best.max(1 + dp[j + 1]);
+                }
+                count += 1;
+                bytes += sz_j;
+                if count == zidx_codec::SUPERCHUNK_MAX_FILES {
+                    best = best.max(1 + dp[j + 1]);
+                    break;
+                }
+                j += 1;
+            }
+            dp[i] = best;
+        }
+    }
+    dp
+}
+
 fn execute_full_write(
     meta_ctx: &mut BuildMetaCtx<'_>,
     ectx: ExtractCtx<'_>,
     grouped_raw: &[RawFileItem],
 ) -> anyhow::Result<()> {
     let num_raw = grouped_raw.len();
-    let chunk_upper: usize = grouped_raw
-        .iter()
-        .map(|it| {
-            if it.stamp.size > MAX_INDEXED_FILE_SIZE {
-                1
-            } else {
-                (it.stamp.size as usize).div_ceil(CHUNK_WINDOW).max(1)
-            }
-        })
-        .sum();
+    let rem_chunk_upper = compute_suffix_chunk_upper(grouped_raw);
+    let initial_chunk_upper = rem_chunk_upper[0] as usize;
     let mut disk_files: Vec<DiskFileRec> = Vec::with_capacity(num_raw);
     let mut chunk_to_file: Vec<u32> = Vec::with_capacity(num_raw / 2 + 16);
+    let chunks_so_far = std::cell::Cell::new(0usize);
     let mut sc_packer = SuperchunkPacker::default();
     let mut shards: [MergeShard<PostingAccum>; MERGE_SHARDS] =
         Default::default();
@@ -1760,8 +1821,11 @@ fn execute_full_write(
                     spans.borrow_mut().push((raw_i, chunk_id, k));
                 },
             );
+            chunks_so_far.set(chunk_to_file.len());
         },
         |base, batch| {
+            let live_chunk_upper = chunks_so_far.get()
+                + rem_chunk_upper[base + batch.len()] as usize;
             merge_batch(
                 &mut shards,
                 &mut spans.borrow_mut(),
@@ -1769,12 +1833,19 @@ fn execute_full_write(
                 ectx.worker_threads,
                 PostingAccum::new,
                 |acc, cid| {
-                    acc.push(cid, chunk_upper);
+                    acc.push(cid, live_chunk_upper);
                     Ok(())
                 },
             );
         },
     )?;
+    debug_assert!(
+        chunk_to_file.len() <= initial_chunk_upper,
+        "chunk_upper {} underestimated actual total_chunks {}",
+        initial_chunk_upper,
+        chunk_to_file.len(),
+    );
+    drop(rem_chunk_upper);
     if let Some(err) = shards.iter_mut().find_map(|sh| sh.err.take()) {
         return Err(err);
     }

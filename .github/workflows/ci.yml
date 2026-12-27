@@ -124,8 +124,8 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Install musl toolchain
         run: sudo apt-get update && sudo apt-get install -y musl-tools
-      - name: Check formatting (grep-shim)
-        run: cargo fmt -p zrg-grep-shim -- --check
+      - name: Check formatting (workspace)
+        run: cargo fmt --all -- --check
       - name: Check Clippy on zrg-grep-shim
         run: cargo clippy -p zrg-grep-shim --all-targets -- -D warnings
       - name: Check rustdoc intra-doc links

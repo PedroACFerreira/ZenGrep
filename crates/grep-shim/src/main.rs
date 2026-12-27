@@ -737,7 +737,8 @@ fn posix_to_rust_regex(
             }
             (false, '{') if !is_bre => {
                 let &nxt = b.get(i + 1)?;
-                if nxt == b',' || (has_atom && nxt == b'}') {
+                // GNU's DFA and regex engines disagree on `{[`, so only it knows the answer.
+                if matches!(nxt, b',' | b'[') || (has_atom && nxt == b'}') {
                     return None;
                 }
                 if nxt.is_ascii_digit() {
@@ -1165,6 +1166,8 @@ fn translate_to_zrg_with(
         (opts.files_without_match, "files_without_match"),
         (opts.only_matching && opts.invert_match, "only_matching_invert"),
         (opts.only_matching && has_context, "only_matching_context"),
+        // GNU also prints a blank line for each empty line here.
+        (opts.only_matching && opts.word_regexp && opts.line_regexp, "only_matching_word_line"),
         (
             ctx_slots.iter().any(|o| o.as_deref().is_some_and(|v| v.parse::<u64>() == Ok(0))),
             "zero_context_flag",
@@ -1602,6 +1605,9 @@ mod tests {
             &["-ov", "needle", "Cargo.toml"][..],
             &["-L", "needle", "Cargo.toml"][..],
             &["-Eo", "a|ab", "Cargo.toml"][..],
+            &["-wxo", "needle", "Cargo.toml"][..],
+            &["-E", "{[^a]", "Cargo.toml"][..],
+            &["-E", "a{[1]}", "Cargo.toml"][..],
             &["-o", "^", "Cargo.toml"][..],
             &["-rn", "--exclude-dir=.", "needle", "."][..],
             &["-rn", "--exclude-dir=..", "needle", "."][..],

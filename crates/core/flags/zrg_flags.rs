@@ -146,7 +146,7 @@ const SPECS: &[ZrgFlagSpec] = &[
         &["zrg-index"],
         ZrgAction::Index,
         "Force or disable ZenGrep's self-verifying trigram index cache.",
-        "\nForce synchronous creation and use of ZenGrep's self-verifying 64 KiB\nsuperchunked ZRGIDX10 trigram catalog in \\fB$XDG_CACHE_HOME/zrg/v2\\fP or\n\\fB$HOME/.cache/zrg/v2\\fP (or \\fB$ZRG_CACHE_DIR\\fP; alias: \\fB\\-\\-zrg\\-index\\fP).\nBy default, ZenGrep maintains this cache automatically for eligible repositories\nand verifies nanosecond file/directory metadata on every query so results are\nnever stale. Pass \\fB\\-\\-no\\-index\\fP to bypass the index cache.\n",
+        "\nForce synchronous creation and use of ZenGrep's self-verifying 64 KiB\nsuperchunked ZRGIDX10 trigram catalog in \\fB$XDG_CACHE_HOME/zrg/v2\\fP or\n\\fB$HOME/.cache/zrg/v2\\fP (or \\fB$ZRG_CACHE_DIR\\fP; alias: \\fB\\-\\-zrg\\-index\\fP).\nBy default, ZenGrep maintains this cache automatically for eligible repositories\nand verifies nanosecond file/directory metadata on every query so results stay\nfresh (watched queries track all in-tree changes, while external out-of-tree\nhardlinks added after indexing and post-close MAP_SHARED writes bypass Linux\ninotify). Pass \\fB\\-\\-no\\-index\\fP to bypass the index cache.\n",
     ),
     ZrgFlagSpec::switch(
         "watch",
@@ -154,7 +154,7 @@ const SPECS: &[ZrgFlagSpec] = &[
         &["zrg-watch"],
         ZrgAction::Watch,
         "Enable or disable ZenGrep's ephemeral OS file-change watcher.",
-        "\nEnable or disable ZenGrep's ephemeral kernel file-change watcher for indexed\nrepositories (default: enabled; set \\fBZRG_WATCH=0\\fP or pass \\fB\\-\\-no\\-watch\\fP\nto force per-query metadata stat checks instead; alias: \\fB\\-\\-zrg\\-watch\\fP).\nEach watcher monitors only an actively queried repository via kernel directory\nevents and exits automatically after 15 minutes of inactivity\n(\\fBZRG_WATCH_IDLE_SECS\\fP) or when caches are cleared.\n",
+        "\nEnable or disable ZenGrep's ephemeral kernel file-change watcher for indexed\nrepositories (default: enabled; set \\fBZRG_WATCH=0\\fP or pass \\fB\\-\\-no\\-watch\\fP\nto force per-query metadata stat checks instead; alias: \\fB\\-\\-zrg\\-watch\\fP).\nEach watcher monitors only an actively queried repository via kernel directory\nevents, tracking all in-tree changes (including newly created in-repo hardlinks\nand swapped ancestor directories), while external out-of-tree hardlinks added\nafter indexing and post-close MAP_SHARED writes bypass Linux inotify. Watchers\nexit automatically after 15 minutes of inactivity (\\fBZRG_WATCH_IDLE_SECS\\fP)\nor when caches are cleared.\n",
     ),
     ZrgFlagSpec::switch(
         "zrg-clear-cache",

@@ -634,6 +634,9 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
                     None => return WalkState::Continue,
                 },
                 Err(err) => {
+                    if haystack::gnu_file_globs_skip_error(&err) {
+                        return WalkState::Continue;
+                    }
                     if let Some(ref ordered_vec) = *gnu_ordered_chunks {
                         let (rank, key_bytes) =
                             messages::extract_ignore_error_path(&err)

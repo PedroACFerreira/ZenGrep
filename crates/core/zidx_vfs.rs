@@ -694,11 +694,22 @@ unsafe fn errno_ptr() -> *mut libc::c_int {
     unsafe {
         libc::__errno_location()
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+    ))]
     unsafe {
         libc::__error()
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "dragonfly",
+    )))]
     unsafe {
         libc::__errno()
     }
@@ -1598,7 +1609,12 @@ impl BuildMetaCtx<'_> {
         disk_files: &[DiskFileRec],
         chunk_to_file: &[u32],
         max_tris: usize,
-    ) -> io::Result<(File, usize)> {
+    ) -> anyhow::Result<(File, usize)> {
+        anyhow::ensure!(
+            disk_files.len() <= (zidx_codec::CHUNK_FILE_MASK as usize) + 1,
+            "zidx file count {} exceeds 27-bit chunk_to_file limit",
+            disk_files.len(),
+        );
         if self.str_pool.last() != Some(&0) {
             self.str_pool.push(0);
         }

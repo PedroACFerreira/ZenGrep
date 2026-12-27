@@ -706,13 +706,16 @@ impl MultiAltCaseFoldPrefilter {
             }
             mask &= mask - 1;
         }
+        // A branch starting before `hit` is still unseen only if its probed triple lies past the
+        // lanes checked so far, so it cannot start more than `max_triple_idx` before their end.
+        let start =
+            (base + lanes_a.len()).saturating_sub(self.teddy.max_triple_idx);
         if let Some(hit) = best
-            && hit > 0
-            && hit + self.teddy.max_triple_idx >= base + lanes_a.len()
+            && start < hit
         {
             let lim = (hit + self.teddy.max_branch_len).min(haystack.len());
-            if let Some(earlier) = self.find_scalar(&haystack[..lim]) {
-                return Some(earlier.min(hit));
+            if let Some(earlier) = self.find_scalar(&haystack[start..lim]) {
+                return Some((start + earlier).min(hit));
             }
         }
         best
@@ -1726,6 +1729,15 @@ mod tests {
                 Some(p),
                 "failed cross-window leftmost at p={p}"
             );
+        }
+        // Far from the start, only a short stretch before the hit is
+        // rescanned. It must still reach a match from the previous window.
+        for p in 1000..1130 {
+            let mut hay = vec![b'.'; 1300];
+            hay[p..p + 23].copy_from_slice(b"AAAAAJXZAAAAAAAAAAAAJXZ");
+            assert_eq!(pf_xwin.find_candidate(&hay), Some(p), "p={p}");
+            hay[p..p + 20].fill(b'.');
+            assert_eq!(pf_xwin.find_candidate(&hay), Some(p + 20), "p={p}");
         }
     }
 }

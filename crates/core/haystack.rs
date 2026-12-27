@@ -108,6 +108,18 @@ fn gnu_file_globs_allow(path: &Path) -> bool {
     decision.unwrap_or(globs.default_include)
 }
 
+/// Whether GNU grep's `--include`/`--exclude` rules make it skip the entry
+/// behind this walk error before ever opening it.
+///
+/// Command line arguments (depth 0) are opened before the rules apply, and
+/// the rules never cover directories, so both are still reported.
+pub(crate) fn gnu_file_globs_skip_error(err: &ignore::Error) -> bool {
+    has_gnu_file_globs()
+        && err.depth().is_some_and(|depth| depth > 0)
+        && crate::messages::extract_ignore_error_path(err)
+            .is_some_and(|p| !gnu_file_globs_allow(p) && !p.is_dir())
+}
+
 /// A builder for constructing things to search over.
 #[derive(Clone, Debug)]
 pub(crate) struct HaystackBuilder {
@@ -128,7 +140,9 @@ impl HaystackBuilder {
         match result {
             Ok(dent) => self.build(dent),
             Err(err) => {
-                if !crate::messages::try_emit_gnu_loop_warning(&err) {
+                if !gnu_file_globs_skip_error(&err)
+                    && !crate::messages::try_emit_gnu_loop_warning(&err)
+                {
                     err_message!("{}", crate::messages::stderr_error(err));
                 }
                 None

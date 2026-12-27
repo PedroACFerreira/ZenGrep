@@ -166,7 +166,7 @@ impl MmapChoice {
     }
 
     /// Whether this strategy may employ memory maps or not.
-    pub(crate) fn is_enabled(&self) -> bool {
+    pub fn is_enabled(&self) -> bool {
         matches!(self.0, MmapChoiceImpl::Auto)
     }
 }

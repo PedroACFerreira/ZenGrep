@@ -183,8 +183,16 @@ impl RegexMatcherBuilder {
         } else {
             None
         };
-        let line_terminator =
-            self.effective_line_terminator(patterns, gnu_compat);
+        // An empty `-w` match can sit on either side of a `\n` that precedes
+        // invalid UTF-8, so a whole-buffer search may skip lines that match
+        // on their own. The word look-arounds always hold on an empty
+        // haystack, so this asks whether any pattern can match empty.
+        let word_can_match_empty = self.word
+            && !self.whole_line
+            && regex.is_match(b"").unwrap_or(true);
+        let line_terminator = self
+            .effective_line_terminator(patterns, gnu_compat)
+            .filter(|_| !word_can_match_empty);
         Ok(RegexMatcher {
             regex,
             names,

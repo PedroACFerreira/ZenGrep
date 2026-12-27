@@ -1131,6 +1131,10 @@ impl HiArgs {
         self.binary.is_none()
     }
 
+    pub(crate) fn mmap_is_enabled(&self) -> bool {
+        self.mmap_choice.is_enabled()
+    }
+
     pub(crate) fn include_zero(&self) -> bool {
         self.include_zero
     }

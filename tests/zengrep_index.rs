@@ -2032,3 +2032,274 @@ fn edits_through_external_hard_links_are_never_missed() {
     assert!(!many.has_flag(RawZidx::BOUNDED_HARDLINKS));
     check("LINK_TWIN", "src/a.txt\n");
 }
+
+/// Creating a new cross-directory hard link inside a watched repo (or moving one in) and editing
+/// through the new link never returns stale results for the original path.
+#[cfg(target_os = "linux")]
+#[test]
+fn watched_query_catches_new_cross_dir_in_repo_hardlink() {
+    let env = TestEnv::new("zidx_new_in_repo_hl");
+    let (repo, outside) = (env.path("repo"), env.path("outside"));
+    init_git_stub(&repo);
+    fs::create_dir_all(&outside).unwrap();
+    write_tree(
+        &repo,
+        &[
+            ("d3/f3.txt", "CROSS_HL_BEFORE\n"),
+            ("d4/anchor.txt", "ANCHOR_OK\n"),
+            ("d5/f5.txt", "MOVE_HL_BEFORE\n"),
+        ],
+    );
+    for i in 0..24 {
+        let rel = format!("fill/f{i:02}.txt");
+        write_tree(&repo, &[(&rel, "FILLER_LINE\n")]);
+        set_mtime(&repo.join(&rel), 1_700_000_000);
+    }
+    for rel in ["d3/f3.txt", "d4/anchor.txt", "d5/f5.txt"] {
+        set_mtime(&repo.join(rel), 1_700_000_000);
+    }
+    std::thread::sleep(Duration::from_millis(20));
+
+    let watched = |args: &[&str]| {
+        env.cmd_in(&repo)
+            .env("ZRG_WATCH", "1")
+            .env("ZRG_WATCH_IDLE_SECS", "20")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let wait_watcher = || {
+        let active = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(20));
+            String::from_utf8_lossy(&watched(&["--zrg-status", "."]).stdout)
+                .contains("Active ephemeral OS watchers: 1")
+        });
+        assert!(active, "watcher did not attach");
+    };
+    assert!(watched(&["--zrg-warm", "."]).status.success());
+    wait_watcher();
+    assert!(RawZidx::read(&env.cache).has_flag(RawZidx::NO_MULTI_HARDLINK));
+
+    let check_token = |token: &str, want: &str| {
+        for args in [
+            &["-l", "--sort", "path", token][..],
+            &["--files", "--sort", "path"],
+        ] {
+            let warm = watched(args);
+            let cold = env.run_in(&repo, &[&["--no-index"], args].concat());
+            assert_eq!(
+                (warm.status.code(), String::from_utf8_lossy(&warm.stdout)),
+                (cold.status.code(), String::from_utf8_lossy(&cold.stdout)),
+                "{args:?}"
+            );
+            if args[0] == "-l" {
+                assert_eq!(String::from_utf8_lossy(&warm.stdout), want);
+            }
+        }
+    };
+    check_token("CROSS_HL_BEFORE", "d3/f3.txt\n");
+
+    // IN_CREATE of a cross-dir hard link when HDR_FLAG_NO_MULTI_HARDLINK was set.
+    fs::hard_link(repo.join("d3/f3.txt"), repo.join("d4/new.txt")).unwrap();
+    fs::write(repo.join("d4/new.txt"), "CROSS_HL_AFTER\n").unwrap();
+    check_token("CROSS_HL_AFTER", "d3/f3.txt\nd4/new.txt\n");
+    check_token("CROSS_HL_BEFORE", "");
+
+    // IN_MOVED_TO of a hard link into d4/ from outside the repo.
+    let _ = env.run_in(&repo, &["--zrg-watch-internal", "--stop-all"]);
+    assert!(watched(&["--zrg-warm", "."]).status.success());
+    wait_watcher();
+    let staged = outside.join("staged_hl.txt");
+    fs::hard_link(repo.join("d5/f5.txt"), &staged).unwrap();
+    fs::rename(&staged, repo.join("d4/moved_hl.txt")).unwrap();
+    fs::write(repo.join("d4/moved_hl.txt"), "MOVE_HL_AFTER\n").unwrap();
+    check_token("MOVE_HL_AFTER", "d4/moved_hl.txt\nd5/f5.txt\n");
+    check_token("MOVE_HL_BEFORE", "");
+    let _ = env.run_in(&repo, &["--zrg-watch-internal", "--stop-all"]);
+}
+
+/// Renaming/swapping an ancestor directory above the watched root changes the root `(st_dev, st_ino)`
+/// without firing inotify on the watched subtree; Q, E, and F must detect the swap immediately.
+#[cfg(target_os = "linux")]
+#[test]
+fn watched_query_detects_swapped_ancestor_directory() {
+    let env = TestEnv::new("zidx_ancestor_swap");
+    let parent_live = env.path("parent_live");
+    let parent_old = env.path("parent_old");
+    let parent_alt = env.path("parent_alt");
+    let repo_live = parent_live.join("repo");
+    let repo_alt = parent_alt.join("repo");
+    init_git_stub(&repo_live);
+    init_git_stub(&repo_alt);
+    write_tree(&repo_live, &[("src/a.rs", "fn ANCESTOR_TREE_ALPHA() {}\n")]);
+    write_tree(&repo_alt, &[("src/b.rs", "fn ANCESTOR_TREE_BETA() {}\n")]);
+    set_mtime(&repo_live.join("src/a.rs"), 1_700_000_000);
+    set_mtime(&repo_alt.join("src/b.rs"), 1_700_000_000);
+    std::thread::sleep(Duration::from_millis(20));
+
+    let watched = |args: &[&str]| {
+        env.cmd_in(&repo_live)
+            .env("ZRG_WATCH", "1")
+            .env("ZRG_WATCH_IDLE_SECS", "20")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(watched(&["--zrg-warm", "."]).status.success());
+    let active = (0..100).any(|_| {
+        std::thread::sleep(Duration::from_millis(20));
+        String::from_utf8_lossy(&watched(&["--zrg-status", "."]).stdout)
+            .contains("Active ephemeral OS watchers: 1")
+    });
+    assert!(active, "watcher did not attach");
+    assert_eq!(
+        String::from_utf8_lossy(
+            &watched(&["-l", "ANCESTOR_TREE_ALPHA"]).stdout
+        ),
+        "src/a.rs\n"
+    );
+
+    // Swap the ancestor folder so `repo_live` now points to a different `(dev, ino)` tree.
+    fs::rename(&parent_live, &parent_old).unwrap();
+    fs::rename(&parent_alt, &parent_live).unwrap();
+
+    for (args, want) in [
+        (&["-l", "ANCESTOR_TREE_BETA"][..], "src/b.rs\n"),
+        (&["-l", "ANCESTOR_TREE_ALPHA"][..], ""),
+        (&["--files", "--sort", "path"][..], "src/b.rs\n"),
+        (&["--stats", "-l", "ANCESTOR_TREE_BETA"][..], "src/b.rs\n"),
+    ] {
+        let warm = watched(args);
+        let cold = env.run_in(&repo_live, &[&["--no-index"], args].concat());
+        let warm_out = String::from_utf8_lossy(&warm.stdout);
+        let cold_out = String::from_utf8_lossy(&cold.stdout);
+        assert_eq!(
+            (warm.status.code(), warm_out.lines().next()),
+            (cold.status.code(), cold_out.lines().next()),
+            "{args:?}: warm={warm_out:?} cold={cold_out:?}"
+        );
+        if !args.contains(&"--stats") {
+            assert_eq!(warm_out, want, "{args:?}");
+        } else {
+            assert!(warm_out.starts_with(want), "{args:?}: {warm_out:?}");
+        }
+    }
+    let _ = env.run_in(&repo_live, &["--zrg-watch-internal", "--stop-all"]);
+}
+
+/// Tight `chunk_upper >= total_chunks` holds across superchunks + alternating BOM / tiny / binary /
+/// symlink files, and incremental builds reuse chunkless unchanged files while recovering racy ones.
+#[cfg(unix)]
+#[test]
+fn chunk_upper_and_incremental_reused_no_chunks_parity() {
+    use std::os::unix::fs::symlink;
+
+    let env = TestEnv::new("zidx_chunk_upper_reuse");
+    let repo = env.path("repo");
+    init_git_stub(&repo);
+
+    // Build 20 dirs x 100 files with alternating BOM, tiny (<3B), 0B, binary-NUL, and normal
+    // files containing a stop trigram (`the`) so total_chunks >= 512 and superchunks + flushes mix.
+    for d in 0..20usize {
+        let dir = repo.join(format!("d{d:02}"));
+        fs::create_dir_all(&dir).unwrap();
+        for f in 0..100usize {
+            let p = dir.join(format!("f{f:03}.txt"));
+            match f % 10 {
+                1 => fs::write(&p, "\u{feff}the BOM_MIX_TOKEN\n").unwrap(),
+                3 => fs::write(&p, "x\n").unwrap(),
+                5 => fs::write(&p, b"").unwrap(),
+                7 => fs::write(&p, b"BIN\0MIX_NUL_PAYLOAD\n").unwrap(),
+                _ => fs::write(
+                    &p,
+                    format!("the common stop phrase d{d:02} f{f:03}\n"),
+                )
+                .unwrap(),
+            }
+            set_mtime(&p, 1_700_000_000);
+        }
+    }
+    let target = repo.join("sym_target.txt");
+    fs::write(&target, "the SYMLINK_REUSE_NEEDLE\n").unwrap();
+    set_mtime(&target, 1_700_000_000);
+
+    let mix = repo.join("mix");
+    fs::create_dir_all(&mix).unwrap();
+    fs::write(mix.join("a_neighbor.txt"), "the NEIGHBOR_BEFORE\n").unwrap();
+    fs::write(mix.join("b_bin.dat"), b"MIX\0BINARY_REUSE\n").unwrap();
+    fs::write(mix.join("c_tiny.txt"), "y\n").unwrap();
+    fs::write(mix.join("d_zero.txt"), b"").unwrap();
+    symlink(&target, mix.join("e_link.txt")).unwrap();
+    // High-entropy bundle >= 40_003 bytes stays ALWAYS_SCAN across incremental builds.
+    let mut rng = 0x9e37_79b9_7f4a_7c15u64;
+    let bundle_body: String = std::iter::repeat_with(|| {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        char::from(b'!' + (rng >> 32) as u8 % 94)
+    })
+    .take(50_000)
+    .collect();
+    fs::write(
+        mix.join("f_bundle.min.js"),
+        format!("{bundle_body} BUNDLE_REUSE_TOKEN\n"),
+    )
+    .unwrap();
+    for name in [
+        "a_neighbor.txt",
+        "b_bin.dat",
+        "c_tiny.txt",
+        "d_zero.txt",
+        "f_bundle.min.js",
+    ] {
+        set_mtime(&mix.join(name), 1_700_000_000);
+    }
+    std::thread::sleep(Duration::from_millis(20));
+
+    // Write a freshly-timestamped small file right before warm #1 so it may enter racy ALWAYS_SCAN.
+    fs::write(mix.join("g_small.rs"), "fn SMALL_RECOVERY_NEEDLE() {}\n")
+        .unwrap();
+
+    let full = warm(&env, &repo);
+    assert!(full.num_chunks() >= 512, "chunks={}", full.num_chunks());
+    assert_eq!(full.tri(b"the").map(|t| t[1]), Some(RawZidx::ELIDED));
+
+    let check_all = |stage: &str| {
+        for args in [
+            &["-l", "--sort", "path", "the"][..],
+            &["-l", "--sort", "path", "BOM_MIX_TOKEN"][..],
+            &["-l", "--sort", "path", "BUNDLE_REUSE_TOKEN"][..],
+            &["-l", "--sort", "path", "SMALL_RECOVERY_NEEDLE"][..],
+            &["-l", "--sort", "path", "BINARY_REUSE"][..],
+            &["-L", "-l", "--sort", "path", "SYMLINK_REUSE_NEEDLE"][..],
+            &["--files", "--sort", "path"][..],
+        ] {
+            let hits = env.index_parity_in(&repo, args);
+            if args.contains(&"BINARY_REUSE") {
+                assert!(hits.is_empty(), "{stage} {args:?}: {hits}");
+            } else {
+                assert!(!hits.is_empty(), "{stage} {args:?}");
+            }
+        }
+    };
+    check_all("full");
+
+    // Sleep past coarse VFS tick, then mutate neighbor to break the `mix/` superchunk and trigger
+    // incremental `ReusedNoChunks` + racy small-file recovery.
+    std::thread::sleep(Duration::from_millis(20));
+    fs::write(mix.join("a_neighbor.txt"), "the NEIGHBOR_AFTER\n").unwrap();
+    set_mtime(&mix.join("a_neighbor.txt"), 1_700_000_005);
+    std::thread::sleep(Duration::from_millis(20));
+
+    let inc = warm(&env, &repo);
+    // 200 BOM files (20 dirs x 10) + 1 high-entropy bundle = 201 ALWAYS_SCAN; g_small.rs recovered.
+    assert_eq!(inc.files_flagged(RawZidx::FILE_ALWAYS_SCAN), 201);
+    check_all("incremental");
+    assert_eq!(
+        env.index_parity_in(
+            &repo,
+            &["-l", "--sort", "path", "NEIGHBOR_AFTER"]
+        ),
+        "mix/a_neighbor.txt\n"
+    );
+}

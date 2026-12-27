@@ -1,3 +1,5 @@
+use bstr::ByteSlice;
+
 use crate::hay::SHERLOCK;
 use crate::util::{Dir, TestCommand, cmd_exists, sort_lines};
 
@@ -1959,5 +1961,153 @@ rgtest!(r_zrg_invert_multiline_and_fifo, |dir: Dir, mut cmd: TestCommand| {
             cmd4.args(&["-n", "needle", "link.fifo"]).stdout()
         );
         writer2.join().unwrap();
+    }
+});
+
+/// Runs `args` with one thread and with the parallel file slicer, checks that
+/// both agree, and returns the exit code and stdout.
+fn sliced_like_sequential(dir: &Dir, args: &[&str]) -> (i32, Vec<u8>) {
+    let run = |threads: &str| {
+        let out =
+            dir.command().args(&[threads]).args(args).cmd().output().unwrap();
+        (out.status.code().unwrap(), out.stdout)
+    };
+    let (sequential, sliced) = (run("-j1"), run("-j8"));
+    assert!(
+        sequential == sliced,
+        "{args:?}\n-j1: {:?}\n-j8: {:?}",
+        (sequential.0, sequential.1.as_bstr()),
+        (sliced.0, sliced.1.as_bstr()),
+    );
+    sliced
+}
+
+// `-w` looks at the character before a match. On a line that starts with a
+// stray continuation byte, that needs the preceding `\n` when the slicer
+// replays the line.
+rgtest!(r_zrg_slicer_word_after_continuation_byte, |dir: Dir, _| {
+    let filler = "some filler text here\n".repeat(20_000);
+    let mut hay = b"\x80foo bar\n".to_vec();
+    for _ in 0..3 {
+        hay.extend_from_slice(filler.as_bytes());
+        hay.extend_from_slice(b"\xBFfoo foo\n");
+    }
+    dir.create_bytes("cont", &hay);
+    let run = |args: &[&str]| {
+        let args = [args, &["-a", "-w", "foo", "cont"]].concat();
+        sliced_like_sequential(&dir, &args)
+    };
+    // The first line has no preceding byte, so the default engine loses its
+    // -w match. PCRE2 does not.
+    let total = if dir.is_pcre2() { 7 } else { 6 };
+    let count = format!("{total}\n").into_bytes();
+    assert_eq!(run(&["--count-matches"]), (0, count));
+    let (code, out) = run(&["-n", "-o"]);
+    assert_eq!((code, out.lines().count()), (0, total));
+    let (code, out) = run(&["-n", "-r", "Z"]);
+    assert_eq!((code, out.find_iter(b"\xBFZ Z\n").count()), (0, 3));
+    let (code, out) = run(&["--column"]);
+    assert_eq!((code, out.find_iter(b":2:\xBFfoo foo\n").count()), (0, 3));
+});
+
+// Walked files stop at a NUL byte. The slicer must decide that exactly like
+// the sequential searcher does, for buffered reads and for memory maps.
+rgtest!(r_zrg_slicer_nul_in_walked_files, |dir: Dir, _| {
+    let filler = "filler line of plain text here\n".repeat(23_000);
+    dir.create_bytes(
+        "near.bin",
+        format!("{filler}needle\nx\0y\n{filler}").as_bytes(),
+    );
+    dir.create_bytes(
+        "after.bin",
+        format!("{filler}x\0y\n{filler}needle\n").as_bytes(),
+    );
+    let run = |args: &[&str], name: &str| {
+        let args =
+            [args, &["--sort", "path", "-g", name, "needle", "."]].concat();
+        sliced_like_sequential(&dir, &args)
+    };
+    for mode in ["-l", "-q", "-c", "-n", "-o", "--files-without-match"] {
+        for map in ["--no-mmap", "--mmap"] {
+            for name in ["near.bin", "after.bin"] {
+                run(&[mode, map], name);
+            }
+        }
+    }
+    // The NUL shares a read buffer with the match, which hides the match.
+    assert_eq!(run(&["-l", "--no-mmap"], "near.bin"), (1, vec![]));
+    // A memory map only looks for NUL near the start and in matched lines.
+    assert_eq!(
+        run(&["-c", "--mmap"], "after.bin"),
+        (0, b"./after.bin:1\n".to_vec())
+    );
+});
+
+rgtest!(r_zrg_slicer_newline_free_span, |dir: Dir, _| {
+    let mut hay = vec![b'x'; 10 << 20];
+    hay.extend_from_slice(b" needle\nneedle\n");
+    dir.create_bytes("wide", &hay);
+    for (args, want) in
+        [(["-c"], "2\n"), (["-l"], "wide\n"), (["--count-matches"], "2\n")]
+    {
+        let args = [&args[..], &["needle", "wide"]].concat();
+        assert_eq!(
+            sliced_like_sequential(&dir, &args),
+            (0, want.as_bytes().to_vec())
+        );
+    }
+});
+
+// Each search call used to scan the rest of the file for non-ASCII bytes, so
+// one memory map with many matching lines took quadratic time.
+rgtest!(r_zrg_word_boundary_mmap_is_linear, |dir: Dir, _| {
+    let line = "alpha of an abcdef or a bc de\n";
+    let n = (4 << 20) / line.len();
+    dir.create("many", &line.repeat(n));
+    let start = std::time::Instant::now();
+    for args in [&[r"\b\w{6}\b"][..], &["-w", r"\w{6}"]] {
+        let args = [&["-j1", "--mmap", "-c"], args, &["many"]].concat();
+        eqnice!(format!("{n}\n"), dir.command().args(&args).stdout());
+    }
+    let took = start.elapsed();
+    assert!(took.as_secs() < 20, "took {took:?}");
+});
+
+// An empty `-w` match next to invalid UTF-8 depends on where the haystack
+// starts, so these lines must be searched one at a time.
+rgtest!(r_zrg_pcre2_word_empty_match_invalid_utf8, |dir: Dir, _| {
+    if !dir.is_pcre2() {
+        return;
+    }
+    dir.create_bytes("inv", b"\xE2\x82_\xC3\nfoo\n\x80foo_\nfoo\n-\n");
+    for args in
+        [&["-F", ""][..], &[""], &["x*"], &["a?"], &["(x)?"], &[r"\Bx*"]]
+    {
+        let args = [&["-a", "-P", "-w", "-n"], args, &["inv"]].concat();
+        let out = dir.command().args(&args).cmd().output().unwrap().stdout;
+        assert_eq!(
+            out.as_bstr(),
+            b"1:\xE2\x82_\xC3\n3:\x80foo_\n5:-\n".as_bstr(),
+            "{args:?}"
+        );
+    }
+});
+
+// An explicit file with a NUL in the first 64 KiB converts NUL to `\n` for
+// buffered reads, whereas `--mmap` searches the raw slice without converting
+// NUL to `\n`. Parallel slicing must match sequential search for both.
+rgtest!(r_zrg_slicer_explicit_early_nul_mmap_parity, |dir: Dir, _| {
+    let filler = "filler line of plain text here\n".repeat(40_000);
+    dir.create_bytes(
+        "early_nul.bin",
+        format!("prefix\0needle\n{filler}").as_bytes(),
+    );
+    for mode in ["-c", "-l", "-q", "-n"] {
+        for map in ["--no-mmap", "--mmap"] {
+            sliced_like_sequential(
+                &dir,
+                &[mode, map, "^needle", "early_nul.bin"],
+            );
+        }
     }
 });

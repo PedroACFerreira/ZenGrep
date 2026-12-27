@@ -658,3 +658,74 @@ fn shim_merged_streams_binary_utf8_and_dev_full_write_errors() {
             .output();
     }
 }
+
+/// Dangling links that `--include`/`--exclude` skip, late NUL bytes under
+/// `-I`, `-w -x -o`, and ERE `{[` all behave like GNU grep.
+#[test]
+fn shim_skipped_links_binary_notice_and_delegated_patterns() {
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_gnu_gaps");
+    let Some(lay) = layout(&dir) else { return };
+    let tree = dir.path().join("t");
+    let filler = "filler line here\n".repeat(20_000);
+    write_tree(
+        &tree,
+        &[
+            ("links/a.md", "needle\n"),
+            ("links/a.txt", "needle\n"),
+            ("late/late.bin", &format!("needle\n{filler}x\0y\n{filler}")),
+            ("late/plain.txt", "needle\n"),
+            ("words.txt", "foo\n\nfoo bar\n-foo\n\nx\na{\na{1}\na{[1]}\n"),
+        ],
+    );
+    for link in ["gone.txt", "gone.md"] {
+        symlink("nope", tree.join("links").join(link)).unwrap();
+    }
+    symlink("loop.txt", tree.join("links/loop.txt")).unwrap();
+
+    // Compares exit code, stdout and stderr, ignoring order and the name
+    // that each program reports for itself.
+    let check = |args: &[&str]| {
+        let run = |prog: &Path, force: bool| {
+            run_prog_lc(prog, Some(&tree), &lay.path, "C", force, args)
+        };
+        let (got, exp) = (run(&lay.grep, true), run(&lay.sys, false));
+        let ctx = format!("{args:?}");
+        assert_same(&got, &exp, true, &ctx);
+        let errs = |o: &Output, prog: &Path| {
+            let name = format!("{}: ", prog.display());
+            sort_lines(&String::from_utf8_lossy(&o.stderr).replace(&name, ""))
+        };
+        assert_eq!(errs(&got, &lay.grep), errs(&exp, &lay.sys), "{ctx}");
+        got
+    };
+
+    // Single root exercises the parallel walk (`main.rs`); two roots exercise
+    // the sequential walk (`haystack.rs`).
+    for roots in [&["links"][..], &["links", "links"][..]] {
+        let a = [&["-R", "--include=a.*", "needle"][..], roots].concat();
+        let skipped = check(&a);
+        assert_eq!(
+            (skipped.status.code(), skipped.stderr.len()),
+            (Some(0), 0)
+        );
+        let b = [&["-R", "--include=*.md", "needle"][..], roots].concat();
+        check(&b);
+        let c = [&["-R", "--exclude=gone*", "needle"][..], roots].concat();
+        check(&c);
+    }
+    // A link named on the command line is opened before the rules apply.
+    check(&["-r", "--include=*.md", "needle", "links/gone.txt"]);
+
+    for mode in ["-rI", "-rIn", "-rIc", "-rIl", "-rIo", "-rIh"] {
+        check(&[mode, "needle", "late"]);
+    }
+    for pat in [".*", ".", "foo", "x*", "-*"] {
+        check(&["-w", "-x", "-o", "-n", pat, "words.txt"]);
+    }
+    for pat in ["{[^a]", "a{[1]}", "a{[^b]", "({[1])"] {
+        check(&["-E", "-n", pat, "words.txt"]);
+    }
+}

@@ -1204,8 +1204,14 @@ mod imp {
         Some(out)
     }
 
+    fn dir_dev_ino(path: &Path) -> Option<(u64, u64)> {
+        let m = fs::symlink_metadata(path).ok()?;
+        m.is_dir().then_some((m.dev(), m.ino()))
+    }
+
     struct ActiveRepoWatch {
         canon_root: PathBuf,
+        root_dev_ino: (u64, u64),
         idx: LoadedIndex,
         inotify_fd: OwnedFd,
         wd_map: HashMap<i32, WatchKind>,
@@ -1290,6 +1296,7 @@ mod imp {
             .filter(|(_, d)| d.is_hidden_default());
         let mut watch = ActiveRepoWatch {
             canon_root: canon_root.to_path_buf(),
+            root_dev_ino: (0, 0),
             inotify_fd,
             wd_map: HashMap::from([(cache_wd, WatchKind::CacheDir)]),
             new_dirs: HashMap::new(),
@@ -1316,6 +1323,7 @@ mod imp {
         }
         watch.drain_events();
         (!watch.invalidated
+            && dir_dev_ino(canon_root) == Some(watch.root_dev_ino)
             && FileIdStamp::from_path(idx_path) == Some(zidx_stamp))
         .then_some(watch)
     }
@@ -1337,7 +1345,9 @@ mod imp {
             if hides_remote_changes(root_fd) {
                 return Err(false);
             }
-            let root_dev = root_file.metadata().map_err(|_| true)?.dev();
+            let root_meta = root_file.metadata().map_err(|_| true)?;
+            let root_dev = root_meta.dev();
+            self.root_dev_ino = (root_dev, root_meta.ino());
             let known_ig_rels =
                 ignore_stamps_match(idx, root_fd).ok_or(true)?;
             let (dirs, files) = (idx.dirs(), all_files(idx).ok_or(true)?);
@@ -1526,8 +1536,15 @@ mod imp {
                     if is_ignore_or_git(entry.file_name().as_bytes()) {
                         return false;
                     }
-                    if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                        pending.push(entry.path());
+                    if let Ok(ft) = entry.file_type() {
+                        if ft.is_dir() {
+                            pending.push(entry.path());
+                        } else if ft.is_file()
+                            && fs::symlink_metadata(entry.path())
+                                .is_ok_and(|m| m.is_file() && m.nlink() > 1)
+                        {
+                            return false;
+                        }
                     }
                 }
                 self.new_dirs.insert(wd, dir);
@@ -1536,6 +1553,42 @@ mod imp {
                 }
             }
             true
+        }
+
+        /// Returns `true` when `name` created or moved into `wd`/`di` is a hard-linked regular
+        /// file (`st_nlink > 1`), which could alias an indexed file in another directory whose own
+        /// folder watch will not fire on edits through this new link.
+        fn entry_is_new_hardlink(
+            &self,
+            wd: i32,
+            di: u32,
+            name: &[u8],
+        ) -> bool {
+            if name.is_empty() || name.contains(&0) {
+                return false;
+            }
+            let dir_path = if let Some(parent) = self.new_dirs.get(&wd) {
+                parent.clone()
+            } else {
+                let Some(drec) = self.idx.dirs().get(di as usize) else {
+                    return true;
+                };
+                let Some(rel) = self.idx.str_at(drec.rel_off, drec.rel_len())
+                else {
+                    return true;
+                };
+                zidx_vfs::join_rel(&self.canon_root, rel)
+            };
+            let full = dir_path.join(OsStr::from_bytes(name));
+            let Ok(cpath) = CString::new(full.as_os_str().as_bytes()) else {
+                return false;
+            };
+            zidx_vfs::fstatat_entry(libc::AT_FDCWD, &cpath, false).is_some_and(
+                |st| {
+                    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                        && st.st_nlink > 1
+                },
+            )
         }
 
         /// Handles folder `name` having been created in the folder behind `wd`.
@@ -1690,8 +1743,12 @@ mod imp {
                     let is_dir_event = |bits: u32| {
                         (mask & libc::IN_ISDIR) != 0 && (mask & bits) != 0
                     };
+                    let new_hardlink = (mask & libc::IN_ISDIR) == 0
+                        && (mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0
+                        && self.entry_is_new_hardlink(wd, di, name);
                     let lost = self_gone
                         || is_ignore_or_git(name)
+                        || new_hardlink
                         || is_dir_event(
                             libc::IN_DELETE
                                 | libc::IN_MOVED_FROM
@@ -1796,13 +1853,18 @@ mod imp {
     ) -> Option<&'a mut ActiveRepoWatch> {
         let active = active_slot.as_mut()?;
         active.drain_events();
-        if !only_when_replaced || active.zidx_replaced {
+        let root_swapped =
+            dir_dev_ino(canon_root) != Some(active.root_dev_ino);
+        if root_swapped || !only_when_replaced || active.zidx_replaced {
             let cur_stamp = FileIdStamp::from_path(idx_path)?;
-            if cur_stamp == active.zidx_stamp
+            if !root_swapped
+                && cur_stamp == active.zidx_stamp
                 && want_csum
                     .is_none_or(|w| w == active.idx.hdr.header_checksum)
             {
                 active.zidx_replaced = false;
+            } else if root_swapped && cur_stamp == active.zidx_stamp {
+                active.invalidated = true;
             } else {
                 // Drop old watch (and its inotify fd + index buffers) before building the replacement
                 // so reloads never hold two full index snapshots or double watch counts simultaneously.
