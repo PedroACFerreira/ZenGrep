@@ -464,11 +464,11 @@ fn exec_real_grep(
 
 #[cfg(test)]
 pub fn bre_to_rust_regex(pat: &str) -> Option<String> {
-    posix_to_rust_regex(pat, true, true, true, false)
+    posix_to_rust_regex(pat, true, true, true, false, false)
 }
 #[cfg(test)]
 pub fn ere_to_rust_regex(pat: &str) -> Option<String> {
-    posix_to_rust_regex(pat, false, true, true, false)
+    posix_to_rust_regex(pat, false, true, true, false, false)
 }
 
 /// The character starting at byte offset `i` of `s`, plus its UTF-8 length.
@@ -678,6 +678,7 @@ fn posix_to_rust_regex(
     allow_classes: bool,
     allow_ranges: bool,
     icase: bool,
+    word_regexp: bool,
 ) -> Option<String> {
     let (b, n, mut out) = (pat.as_bytes(), pat.len(), String::with_capacity(pat.len() + 8));
     let (mut i, mut has_atom, mut bre_anchor_ok, mut groups) =
@@ -766,6 +767,9 @@ fn posix_to_rust_regex(
                     out.push_str(&pat[i..=j]);
                     (has_atom, i) = (false, j + 1);
                     continue;
+                }
+                if word_regexp {
+                    return None;
                 }
                 mark(&mut has_atom, &mut groups);
                 out.push_str(r"\{");
@@ -1382,6 +1386,7 @@ fn translate_to_zrg_with(
                     allow_posix_classes,
                     allow_ranges,
                     opts.ignore_case,
+                    opts.word_regexp,
                 )
                 .ok_or(Some(if is_bre { "bre_complex" } else { "ere_complex" }))?;
                 if needs_gnu_utf8_icase {
@@ -1454,12 +1459,7 @@ fn translate_to_zrg_with(
         }
     }
     for ed in opts.exclude_dirs {
-        out.extend([
-            OsString::from("-g"),
-            OsString::from(format!("!{ed}/**")),
-            OsString::from("-g"),
-            OsString::from(format!("!**/{ed}/**")),
-        ]);
+        out.extend([OsString::from("-g"), OsString::from(format!("!{ed}/"))]);
     }
     for tp in translated_patterns {
         out.extend([OsString::from("-e"), OsString::from(tp)]);
@@ -1576,23 +1576,22 @@ mod tests {
             ["-rlZ", "--exclude-dir=.git", "needle", "crates"].iter().map(OsString::from).collect();
         let out = translate_to_zrg("grep", &args).unwrap();
         let strs: Vec<&str> = out.args.iter().map(|s| s.to_str().unwrap()).collect();
-        for expected in
-            ["--no-config", "--hidden", "--no-ignore", "--null", "-l", "!.git/**", "!**/.git/**"]
-        {
+        for expected in ["--no-config", "--hidden", "--no-ignore", "--null", "-l", "!.git/"] {
             assert!(strs.contains(&expected), "missing {expected}");
         }
         assert_eq!(
-            posix_to_rust_regex(r"\(^a\)", true, true, true, false).as_deref(),
+            posix_to_rust_regex(r"\(^a\)", true, true, true, false, false).as_deref(),
             Some("(^a)")
         );
         assert_eq!(
-            posix_to_rust_regex(r"\(a\|^b\)", true, true, true, false).as_deref(),
+            posix_to_rust_regex(r"\(a\|^b\)", true, true, true, false, false).as_deref(),
             Some("(a|^b)")
         );
         assert_eq!(
-            posix_to_rust_regex(r"\\(^a", true, true, true, false).as_deref(),
+            posix_to_rust_regex(r"\\(^a", true, true, true, false, false).as_deref(),
             Some(r"\\\(\^a")
         );
+        assert_eq!(posix_to_rust_regex("{x", false, true, true, false, true), None);
     }
 
     #[test]

@@ -677,7 +677,10 @@ fn shim_skipped_links_binary_notice_and_delegated_patterns() {
             ("links/a.txt", "needle\n"),
             ("late/late.bin", &format!("needle\n{filler}x\0y\n{filler}")),
             ("late/plain.txt", "needle\n"),
-            ("words.txt", "foo\n\nfoo bar\n-foo\n\nx\na{\na{1}\na{[1]}\n"),
+            (
+                "words.txt",
+                "foo\n\nfoo bar\n-foo\n\nx\na{\na{1}\na{[1]}\nbar{x\n {x\n{x\n",
+            ),
         ],
     );
     for link in ["gone.txt", "gone.md"] {
@@ -727,5 +730,20 @@ fn shim_skipped_links_binary_notice_and_delegated_patterns() {
     }
     for pat in ["{[^a]", "a{[1]}", "a{[^b]", "({[1])"] {
         check(&["-E", "-n", pat, "words.txt"]);
+    }
+    check(&["-E", "-w", "-n", "{x", "words.txt"]);
+
+    #[cfg(unix)]
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let pg = tree.join("pgdata");
+        std::fs::create_dir_all(&pg).unwrap();
+        std::fs::write(pg.join("secret.txt"), "needle\n").unwrap();
+        std::fs::set_permissions(&pg, std::fs::Permissions::from_mode(0o000))
+            .unwrap();
+        let ex = check(&["-rn", "--exclude-dir=pgdata", "needle", "."]);
+        std::fs::set_permissions(&pg, std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        assert_eq!((ex.status.code(), ex.stderr.len()), (Some(0), 0));
     }
 }

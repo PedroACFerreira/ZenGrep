@@ -2115,6 +2115,19 @@ fn watched_query_catches_new_cross_dir_in_repo_hardlink() {
     fs::write(repo.join("d4/moved_hl.txt"), "MOVE_HL_AFTER\n").unwrap();
     check_token("MOVE_HL_AFTER", "d4/moved_hl.txt\nd5/f5.txt\n");
     check_token("MOVE_HL_BEFORE", "");
+
+    // Transient `link` + `write` + `unlink` before `drain_events` (file already ENOENT at stat).
+    fs::remove_file(repo.join("d4/new.txt")).unwrap();
+    fs::remove_file(repo.join("d4/moved_hl.txt")).unwrap();
+    let _ = env.run_in(&repo, &["--zrg-watch-internal", "--stop-all"]);
+    assert!(watched(&["--zrg-warm", "."]).status.success());
+    wait_watcher();
+    let transient = repo.join("d4/tmp_hl.txt");
+    fs::hard_link(repo.join("d3/f3.txt"), &transient).unwrap();
+    fs::write(&transient, "TRANSIENT_HL_AFTER_UNLINK\n").unwrap();
+    fs::remove_file(&transient).unwrap();
+    check_token("TRANSIENT_HL_AFTER_UNLINK", "d3/f3.txt\n");
+
     let _ = env.run_in(&repo, &["--zrg-watch-internal", "--stop-all"]);
 }
 

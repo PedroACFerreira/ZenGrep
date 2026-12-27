@@ -203,11 +203,21 @@ fn replay_lines<'a, S: Sink>(
 #[derive(Default)]
 struct ChunkOutcome {
     has_nul: bool,
+    may_grow_linebuf: bool,
     newline_count: u64,
     match_count: u64,
     base_line: u64,
     arena: Vec<u8>,
     spans: Vec<(u64, u64, u32, u32)>,
+}
+
+/// Pigeonhole bound: if every 16 KiB block in `slice` contains at least one
+/// `\n`, no line inside `slice` can exceed 32 KiB (< 64 KiB `LineBuffer` cap).
+#[inline]
+fn slice_may_exceed_64k_line(slice: &[u8]) -> bool {
+    const STEP: usize = 16 * 1024;
+    slice.len() > BINARY_HEADER_CHECK
+        && slice.chunks(STEP).any(|blk| memchr::memchr(b'\n', blk).is_none())
 }
 
 struct DisjointOutcomes(Box<[std::cell::UnsafeCell<ChunkOutcome>]>);
@@ -600,6 +610,9 @@ impl SliceCtx<'_> {
         let count_lf_now = self.need_line_numbers && (c + 1) < self.num_chunks;
         let (has_nul, newline_count) =
             scan_nul_and_count_lf(slice, self.check_binary_nul, count_lf_now);
+        let may_grow = self.stop_after_first
+            && self.bin_mode == BinMode::Quit
+            && (ov.used || slice_may_exceed_64k_line(slice));
         if has_nul && self.bin_mode == BinMode::Quit {
             self.earliest_nul_chunk.fetch_min(c, Ordering::Relaxed);
         }
@@ -636,10 +649,11 @@ impl SliceCtx<'_> {
             self.fallback_to_seq.store(true, Ordering::Relaxed);
             return slice_len;
         }
-        if has_nul || newline_count > 0 || has_any_local {
+        if has_nul || newline_count > 0 || has_any_local || may_grow {
             // SAFETY: `c` is uniquely owned by this thread.
             let slot = unsafe { &mut *self.outcomes.0[c].get() };
             slot.has_nul = has_nul;
+            slot.may_grow_linebuf = may_grow;
             slot.newline_count = newline_count;
             slot.match_count = local_match_count;
             if !local_spans.is_empty() {
@@ -939,8 +953,13 @@ where
             vec_outcomes.truncate(nul_c + 1);
         }
     }
-    let (mut base_line, mut total_count, mut saw_any_nul, mut has_any_spans) =
-        (1u64, 0u64, false, false);
+    let (
+        mut base_line,
+        mut total_count,
+        mut saw_any_nul,
+        mut has_any_spans,
+        mut saw_long_line,
+    ) = (1u64, 0u64, false, false, false);
     for (idx, out) in vec_outcomes.iter_mut().enumerate() {
         // Whether a NUL past the header ends the search depends on how the file is read (`--mmap`
         // only inspects matching lines), so leave that call to the sequential searcher.
@@ -948,19 +967,33 @@ where
             return Ok(ScanOutcome::FallbackSeq);
         }
         saw_any_nul |= out.has_nul;
+        saw_long_line |= out.may_grow_linebuf;
         total_count += out.match_count;
         out.base_line = base_line;
         base_line += out.newline_count;
         if !out.spans.is_empty() {
             has_any_spans = true;
             if stop_after_first {
-                // A NUL in the 64 KiB read holding the match hides the match.
+                // A NUL in the sequential read block holding the match hides
+                // the match (`64 KiB`, or `96 KiB` in GNU compat mode, or a
+                // grown `LineBuffer` if any earlier line exceeded 64 KiB).
                 if bin_mode == BinMode::Quit {
-                    let mut tail = vec![0u8; BINARY_HEADER_CHECK];
+                    let seq_read_cap = if crate::messages::is_gnu_grep_compat()
+                    {
+                        96 * 1024
+                    } else {
+                        BINARY_HEADER_CHECK
+                    };
+                    let (span_abs, _, s, e) = out.spans[0];
+                    let span_len = (e - s) as usize;
+                    if idx + 1 < num_chunks
+                        && (saw_long_line || span_len >= seq_read_cap)
+                    {
+                        return Ok(ScanOutcome::FallbackSeq);
+                    }
+                    let mut tail = vec![0u8; seq_read_cap];
                     let n = crate::trigram_index::read_at_full(
-                        file,
-                        &mut tail,
-                        out.spans[0].0,
+                        file, &mut tail, span_abs,
                     )?;
                     if memchr::memchr(0, &tail[..n]).is_some() {
                         return Ok(ScanOutcome::FallbackSeq);

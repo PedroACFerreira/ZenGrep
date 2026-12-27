@@ -2111,3 +2111,34 @@ rgtest!(r_zrg_slicer_explicit_early_nul_mmap_parity, |dir: Dir, _| {
         }
     }
 });
+
+// Walked binary NUL detection must also agree with sequential `-j1` when an
+// earlier >64 KiB line grew `LineBuffer` or the matching line itself >64 KiB.
+rgtest!(r_zrg_slicer_grown_linebuf_nul_parity, |dir: Dir, _| {
+    let filler = "filler line of plain text here\n".repeat(16_000);
+    let big_line = "a".repeat(70_000);
+    dir.create_bytes(
+        "big_match.bin",
+        format!("{filler}{big_line}needle\n1234567890\0{filler}").as_bytes(),
+    );
+    let long_early = "b".repeat(300_000);
+    dir.create_bytes(
+        "grown.bin",
+        format!(
+            "{long_early}\n{filler}needle\n{}\0{filler}",
+            "c".repeat(80_000)
+        )
+        .as_bytes(),
+    );
+    for name in ["big_match.bin", "grown.bin"] {
+        for mode in ["-l", "-q", "-c"] {
+            assert_eq!(
+                sliced_like_sequential(
+                    &dir,
+                    &[mode, "--no-mmap", "-g", name, "needle", "."],
+                ),
+                (1, vec![]),
+            );
+        }
+    }
+});

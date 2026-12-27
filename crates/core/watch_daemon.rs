@@ -1555,40 +1555,38 @@ mod imp {
             true
         }
 
-        /// Returns `true` when `name` created or moved into `wd`/`di` is a hard-linked regular
-        /// file (`st_nlink > 1`), which could alias an indexed file in another directory whose own
-        /// folder watch will not fire on edits through this new link.
-        fn entry_is_new_hardlink(
+        /// Classifies `name` created or moved into `wd`/`di`:
+        /// - `Some(true)`: regular file with `st_nlink > 1` (hard link).
+        /// - `Some(false)`: still exists with a single link (or non-regular).
+        /// - `None`: already vanished (`ENOENT`) before `drain_events` inspected it.
+        fn classify_new_entry(
             &self,
             wd: i32,
             di: u32,
             name: &[u8],
-        ) -> bool {
+        ) -> Option<bool> {
             if name.is_empty() || name.contains(&0) {
-                return false;
+                return Some(false);
             }
             let dir_path = if let Some(parent) = self.new_dirs.get(&wd) {
                 parent.clone()
             } else {
                 let Some(drec) = self.idx.dirs().get(di as usize) else {
-                    return true;
+                    return Some(true);
                 };
                 let Some(rel) = self.idx.str_at(drec.rel_off, drec.rel_len())
                 else {
-                    return true;
+                    return Some(true);
                 };
                 zidx_vfs::join_rel(&self.canon_root, rel)
             };
             let full = dir_path.join(OsStr::from_bytes(name));
             let Ok(cpath) = CString::new(full.as_os_str().as_bytes()) else {
-                return false;
+                return Some(false);
             };
-            zidx_vfs::fstatat_entry(libc::AT_FDCWD, &cpath, false).is_some_and(
-                |st| {
-                    (st.st_mode & libc::S_IFMT) == libc::S_IFREG
-                        && st.st_nlink > 1
-                },
-            )
+            zidx_vfs::fstatat_entry(libc::AT_FDCWD, &cpath, false).map(|st| {
+                (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_nlink > 1
+            })
         }
 
         /// Handles folder `name` having been created in the folder behind `wd`.
@@ -1668,6 +1666,11 @@ mod imp {
                 )
             };
             let hdr_sz = std::mem::size_of::<libc::inotify_event>();
+            // Tracks files created/moved-in that already vanished (`ENOENT`) by drain time:
+            // atomic saves (`rename`) clear the entry on `IN_MOVED_FROM`, whereas transient
+            // `link` + `write` + `unlink` leaves it unrenamed (`IN_DELETE`) and invalidates.
+            let mut vanished_creations: HashSet<(i32, Box<[u8]>)> =
+                HashSet::new();
             loop {
                 let n = unsafe {
                     libc::read(
@@ -1697,16 +1700,30 @@ mod imp {
                     } else {
                         &[][..]
                     };
-                    self.handle_one_event(ev.wd, ev.mask, name_bytes);
+                    self.handle_one_event(
+                        ev.wd,
+                        ev.mask,
+                        name_bytes,
+                        &mut vanished_creations,
+                    );
                     if next_off > n {
                         break;
                     }
                     off = next_off;
                 }
             }
+            if !vanished_creations.is_empty() {
+                self.invalidated = true;
+            }
         }
 
-        fn handle_one_event(&mut self, wd: i32, mask: u32, name: &[u8]) {
+        fn handle_one_event(
+            &mut self,
+            wd: i32,
+            mask: u32,
+            name: &[u8],
+            vanished_creations: &mut HashSet<(i32, Box<[u8]>)>,
+        ) {
             if (mask & (libc::IN_Q_OVERFLOW | libc::IN_UNMOUNT)) != 0 {
                 self.invalidated = true;
                 return;
@@ -1743,9 +1760,25 @@ mod imp {
                     let is_dir_event = |bits: u32| {
                         (mask & libc::IN_ISDIR) != 0 && (mask & bits) != 0
                     };
-                    let new_hardlink = (mask & libc::IN_ISDIR) == 0
-                        && (mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0
-                        && self.entry_is_new_hardlink(wd, di, name);
+                    let mut new_hardlink = false;
+                    if (mask & libc::IN_ISDIR) == 0 {
+                        if (mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0
+                        {
+                            match self.classify_new_entry(wd, di, name) {
+                                Some(true) => new_hardlink = true,
+                                Some(false) => {}
+                                None => {
+                                    vanished_creations
+                                        .insert((wd, Box::from(name)));
+                                }
+                            }
+                        }
+                        if (mask & libc::IN_MOVED_FROM) != 0
+                            && !vanished_creations.is_empty()
+                        {
+                            vanished_creations.remove(&(wd, Box::from(name)));
+                        }
+                    }
                     let lost = self_gone
                         || is_ignore_or_git(name)
                         || new_hardlink
