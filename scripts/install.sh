@@ -632,15 +632,23 @@ elif [[ -n "$ROOT_DIR" ]] && is_zengrep_cargo_toml "$ROOT_DIR/Cargo.toml"; then
   fi
   LOCKED_ARGS=(); [[ ! -f "$ROOT_DIR/Cargo.lock" ]] || LOCKED_ARGS=(--locked)
   EXTRA_RUSTFLAGS="${RUSTFLAGS:-}"; [[ "$NATIVE_CPU" -eq 0 ]] || EXTRA_RUSTFLAGS="${EXTRA_RUSTFLAGS:+$EXTRA_RUSTFLAGS }-C target-cpu=native"
+  BUILD_TARGET_DIR="${CARGO_TARGET_DIR:-${CARGO_BUILD_TARGET_DIR:-$ROOT_DIR/target}}"
+  BUILD_PROFILE_DIR="$BUILD_TARGET_DIR${CARGO_BUILD_TARGET:+/$CARGO_BUILD_TARGET}/release-lto"
   echo "[1/4] Building ZenGrep (mode=$MODE) with LTO ..."
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    echo "[dry-run] (cd $ROOT_DIR && TMPDIR=$SCRATCH_DIR PCRE2_SYS_STATIC=1 RUSTFLAGS='$EXTRA_RUSTFLAGS' cargo build ${LOCKED_ARGS[*]+"${LOCKED_ARGS[*]}"} --profile release-lto ${FEATURES_ARGS[*]+"${FEATURES_ARGS[*]}"})"
-    [[ "$MODE" != "full" ]] || echo "[dry-run] (cd $ROOT_DIR && TMPDIR=$SCRATCH_DIR PCRE2_SYS_STATIC=1 RUSTFLAGS='$EXTRA_RUSTFLAGS' cargo build ${LOCKED_ARGS[*]+"${LOCKED_ARGS[*]}"} --profile release-lto -p zrg-grep-shim ${SHIM_FEATURES_ARGS[*]+"${SHIM_FEATURES_ARGS[*]}"})"
+    echo "[dry-run] (cd $ROOT_DIR && TMPDIR=$SCRATCH_DIR PCRE2_SYS_STATIC=1 RUSTFLAGS='$EXTRA_RUSTFLAGS' cargo build --target-dir $BUILD_TARGET_DIR ${LOCKED_ARGS[*]+"${LOCKED_ARGS[*]}"} --profile release-lto --bin zrg ${FEATURES_ARGS[*]+"${FEATURES_ARGS[*]}"})"
+    [[ "$MODE" != "full" ]] || echo "[dry-run] (cd $ROOT_DIR && TMPDIR=$SCRATCH_DIR PCRE2_SYS_STATIC=1 RUSTFLAGS='$EXTRA_RUSTFLAGS' cargo build --target-dir $BUILD_TARGET_DIR ${LOCKED_ARGS[*]+"${LOCKED_ARGS[*]}"} --profile release-lto -p zrg-grep-shim --bin zrg-grep-shim ${SHIM_FEATURES_ARGS[*]+"${SHIM_FEATURES_ARGS[*]}"})"
+    ZRG_SRC_BIN="$BUILD_PROFILE_DIR/zrg${EXE_EXT}"; SHIM_SRC_BIN="$BUILD_PROFILE_DIR/zrg-grep-shim${EXE_EXT}"
   else
-    (cd "$ROOT_DIR" && TMPDIR="$SCRATCH_DIR" PCRE2_SYS_STATIC="${PCRE2_SYS_STATIC:-1}" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --profile release-lto ${FEATURES_ARGS[@]+"${FEATURES_ARGS[@]}"} && \
-      { [[ "$MODE" != "full" ]] || TMPDIR="$SCRATCH_DIR" PCRE2_SYS_STATIC="${PCRE2_SYS_STATIC:-1}" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --profile release-lto -p zrg-grep-shim ${SHIM_FEATURES_ARGS[@]+"${SHIM_FEATURES_ARGS[@]}"}; })
+    _CARGO_MSG_LOG="$SCRATCH_DIR/cargo-build-artifacts.$$.jsonl"
+    (cd "$ROOT_DIR" && TMPDIR="$SCRATCH_DIR" PCRE2_SYS_STATIC="${PCRE2_SYS_STATIC:-1}" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build --target-dir "$BUILD_TARGET_DIR" --message-format=json-render-diagnostics ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --profile release-lto --bin zrg ${FEATURES_ARGS[@]+"${FEATURES_ARGS[@]}"} >"$_CARGO_MSG_LOG" && \
+      { [[ "$MODE" != "full" ]] || TMPDIR="$SCRATCH_DIR" PCRE2_SYS_STATIC="${PCRE2_SYS_STATIC:-1}" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build --target-dir "$BUILD_TARGET_DIR" --message-format=json-render-diagnostics ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --profile release-lto -p zrg-grep-shim --bin zrg-grep-shim ${SHIM_FEATURES_ARGS[@]+"${SHIM_FEATURES_ARGS[@]}"} >>"$_CARGO_MSG_LOG"; })
+    ZRG_SRC_BIN="$(grep '"reason":"compiler-artifact"' "$_CARGO_MSG_LOG" 2>/dev/null | grep '"kind":\["bin"\]' | grep '"name":"zrg"' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1 || true)"
+    SHIM_SRC_BIN="$(grep '"reason":"compiler-artifact"' "$_CARGO_MSG_LOG" 2>/dev/null | grep '"kind":\["bin"\]' | grep '"name":"zrg-grep-shim"' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1 || true)"
+    rm -f "$_CARGO_MSG_LOG"
+    [[ -n "$ZRG_SRC_BIN" ]] || ZRG_SRC_BIN="$BUILD_PROFILE_DIR/zrg${EXE_EXT}"
+    [[ -n "$SHIM_SRC_BIN" ]] || SHIM_SRC_BIN="$BUILD_PROFILE_DIR/zrg-grep-shim${EXE_EXT}"
   fi
-  ZRG_SRC_BIN="$ROOT_DIR/target/release-lto/zrg${EXE_EXT}"; SHIM_SRC_BIN="$ROOT_DIR/target/release-lto/zrg-grep-shim${EXE_EXT}"
 elif [[ -f "$ROOT_DIR/zrg.exe" ]]; then
   echo "[1/4] Using prebuilt Windows release binaries in $ROOT_DIR ..."
   EXE_EXT=".exe"; ZRG_SRC_BIN="$ROOT_DIR/zrg.exe"; [[ ! -f "$ROOT_DIR/zrg-grep-shim.exe" ]] || SHIM_SRC_BIN="$ROOT_DIR/zrg-grep-shim.exe"
