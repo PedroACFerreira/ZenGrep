@@ -5,8 +5,8 @@ use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -46,11 +46,99 @@ pub fn cmd_exists(program: &str) -> bool {
         .is_ok_and(|o| o.status.success())
 }
 
+#[derive(Debug)]
+struct DirCleanup {
+    test_root: PathBuf,
+    outer: PathBuf,
+    cache: PathBuf,
+    telemetry: PathBuf,
+    zrg_exe: PathBuf,
+}
+
+#[cfg(unix)]
+fn make_tree_writable(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(md) = fs::symlink_metadata(path)
+        && md.is_dir()
+    {
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        if let Ok(rd) = fs::read_dir(path) {
+            for ent in rd.flatten() {
+                make_tree_writable(&ent.path());
+            }
+        }
+    }
+}
+
+fn drain_test_cache_children(cdir: &Path, zrg_exe: &Path) {
+    let Ok(rd) = fs::read_dir(cdir) else { return };
+    let mut has_wsock = false;
+    let mut lock_paths = Vec::new();
+    for ent in rd.flatten() {
+        let p = ent.path();
+        match p.extension().and_then(OsStr::to_str) {
+            Some("wsock") => has_wsock = true,
+            Some("lock" | "wlock") => lock_paths.push(p),
+            _ => {}
+        }
+    }
+    if has_wsock && zrg_exe.is_file() {
+        let _ = cmd_for_bin(zrg_exe)
+            .args(["--zrg-watch-internal", "--stop-all"])
+            .env("ZRG_CACHE_DIR", cdir)
+            .env("ZRG_TELEMETRY", "0")
+            .stdin(process::Stdio::null())
+            .stdout(process::Stdio::null())
+            .stderr(process::Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        for lp in lock_paths {
+            if let Ok(f) =
+                fs::OpenOptions::new().read(true).write(true).open(&lp)
+            {
+                unsafe {
+                    let _ = libc::flock(f.as_raw_fd(), libc::LOCK_EX);
+                }
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = lock_paths;
+}
+
+impl Drop for DirCleanup {
+    fn drop(&mut self) {
+        if env::var_os("ZRG_KEEP_TEST_DIRS")
+            .is_some_and(|v| !v.is_empty() && v != "0")
+        {
+            return;
+        }
+        for cdir in [&self.cache, &self.outer.join("work/cache")] {
+            if cdir.is_dir() {
+                drain_test_cache_children(cdir, &self.zrg_exe);
+            }
+        }
+        if fs::remove_dir_all(&self.outer).is_err() {
+            #[cfg(unix)]
+            make_tree_writable(&self.outer);
+            let _ = fs::remove_dir_all(&self.outer);
+        }
+        if let Some(parent) = self.outer.parent() {
+            let _ = fs::remove_dir(parent);
+        }
+        let _ = fs::remove_dir(&self.test_root);
+    }
+}
+
 /// Dir represents a directory in which tests should be run.
 #[derive(Clone, Debug)]
 pub struct Dir {
     root: PathBuf,
     dir: PathBuf,
+    cleanup: Arc<DirCleanup>,
     pcre2: bool,
 }
 
@@ -76,15 +164,30 @@ impl Dir {
         } else {
             env::temp_dir()
         };
-        let dir = base_tmp
-            .join(TEST_DIR)
-            .join(name)
-            .join(format!("{}-{id}", process::id()));
-        if dir.exists() {
-            nice_err(&dir, fs::remove_dir_all(&dir));
+        let test_root = base_tmp.join(TEST_DIR);
+        let outer =
+            test_root.join(name).join(format!("{}-{id}", process::id()));
+        if outer.exists() {
+            nice_err(&outer, fs::remove_dir_all(&outer));
         }
+        let dir = outer.join("work");
+        let cache = outer.join("cache");
+        let telemetry = outer.join("telemetry");
         nice_err(&dir, repeat(|| fs::create_dir_all(&dir)));
-        Dir { root, dir, pcre2: false }
+        let zrg_exe = env::var_os("CARGO_BIN_EXE_zrg")
+            .or_else(|| env::var_os("CARGO_BIN_EXE_rg"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                root.join(format!("../zrg{}", env::consts::EXE_SUFFIX))
+            });
+        let cleanup = Arc::new(DirCleanup {
+            test_root,
+            outer,
+            cache,
+            telemetry,
+            zrg_exe,
+        });
+        Dir { root, dir, cleanup, pcre2: false }
     }
 
     pub fn pcre2(&mut self, yes: bool) {
@@ -139,9 +242,8 @@ impl Dir {
         let mut cmd = self.bin();
         cmd.env_remove("RIPGREP_CONFIG_PATH");
         cmd.env("ZRG_WATCH_IDLE_SECS", "2");
-        if let Some(parent) = self.dir.parent() {
-            cmd.env("ZRG_TELEMETRY_DIR", parent.join(".zrg-test-telemetry"));
-        }
+        cmd.env("ZRG_CACHE_DIR", &self.cleanup.cache);
+        cmd.env("ZRG_TELEMETRY_DIR", &self.cleanup.telemetry);
         cmd.current_dir(&self.dir);
         cmd.arg("--path-separator").arg("/");
         if self.is_pcre2() {
@@ -474,6 +576,7 @@ impl TestEnv {
         let mut cmd = cmd_for_bin(&self.zrg);
         cmd.current_dir(cwd)
             .env("HOME", &self.home)
+            .env_remove("XDG_CACHE_HOME")
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("GIT_CONFIG_GLOBAL")
             .env("GIT_CONFIG_NOSYSTEM", "1")

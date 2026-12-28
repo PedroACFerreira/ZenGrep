@@ -2,24 +2,38 @@ name: ci
 on:
   pull_request:
     paths-ignore:
+      - "AGENTS.md"
+      - "CLAUDE.md"
       - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
       - "GUIDE.md"
       - "FAQ.md"
+      - "SECURITY.md"
       - "COPYING"
       - "LICENSE-MIT"
       - "UNLICENSE"
+      - "assets/**"
       - "skills/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/RELEASE-CHECKLIST.md"
   push:
     branches:
       - main
     paths-ignore:
+      - "AGENTS.md"
+      - "CLAUDE.md"
       - "CHANGELOG.md"
+      - "CONTRIBUTING.md"
       - "GUIDE.md"
       - "FAQ.md"
+      - "SECURITY.md"
       - "COPYING"
       - "LICENSE-MIT"
       - "UNLICENSE"
+      - "assets/**"
       - "skills/**"
+      - ".github/ISSUE_TEMPLATE/**"
+      - ".github/RELEASE-CHECKLIST.md"
 
 env:
   CARGO_TERM_COLOR: always
@@ -133,19 +147,19 @@ jobs:
       - name: Check formatting (workspace)
         run: cargo fmt --all -- --check
       - name: Check Clippy on zrg-grep-shim
-        run: cargo clippy -p zrg-grep-shim --all-targets -- -D warnings
+        run: cargo clippy --locked -p zrg-grep-shim --all-targets -- -D warnings
       - name: Check rustdoc intra-doc links
         env:
           RUSTDOCFLAGS: -D warnings
-        run: cargo doc --no-deps --document-private-items --workspace --features pcre2
+        run: cargo doc --locked --no-deps --document-private-items --workspace --features pcre2
       - name: Check static Linux musl build
         env:
           CC_x86_64_unknown_linux_musl: /usr/bin/musl-gcc
         run: cargo build --locked --target x86_64-unknown-linux-musl --features pcre2 --bin zrg --bin zrg-grep-shim -p zengrep -p zrg-grep-shim
       - name: Check WASI portability build
-        run: cargo check --workspace --exclude grep-pcre2 --target wasm32-wasip1 --no-default-features
+        run: cargo check --locked --workspace --exclude grep-pcre2 --target wasm32-wasip1 --no-default-features
       - name: Check 32-bit x86 portability build
-        run: cargo check --workspace --exclude grep-pcre2 --target i686-unknown-linux-gnu --no-default-features
+        run: cargo check --locked --workspace --exclude grep-pcre2 --target i686-unknown-linux-gnu --no-default-features
       - name: Check Windows ARM64 portability build
         run: cargo check --locked --workspace --exclude grep-pcre2 --target aarch64-pc-windows-msvc --no-default-features
       - name: Check Linux ARM64 musl shim

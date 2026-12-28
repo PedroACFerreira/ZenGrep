@@ -18,6 +18,14 @@ fn is_gnu_grep_compat() -> bool {
     })
 }
 
+#[inline]
+fn supports_inline_ascii_bsd() -> bool {
+    static OK: OnceLock<bool> = OnceLock::new();
+    *OK.get_or_init(|| {
+        RegexBuilder::new().utf(true).ucp(true).build("(?aD)").is_ok()
+    })
+}
+
 /// A builder for configuring the compilation of a PCRE2 regex.
 #[derive(Clone, Debug)]
 pub struct RegexMatcherBuilder {
@@ -33,6 +41,7 @@ pub struct RegexMatcherBuilder {
     whole_line: bool,
     utf: bool,
     ucp: bool,
+    ascii_bsd: bool,
     gnu_record_term: u8,
 }
 
@@ -97,6 +106,7 @@ impl RegexMatcherBuilder {
             whole_line: false,
             utf: false,
             ucp: false,
+            ascii_bsd: false,
             gnu_record_term: b'\n',
         }
     }
@@ -107,18 +117,23 @@ impl RegexMatcherBuilder {
         self.build_many(&[pattern])
     }
 
-    fn assemble_alt(&self, hoisted: &str, bodies: Vec<String>) -> String {
+    fn assemble_alt(
+        &self,
+        hoisted: &str,
+        prefix: &str,
+        bodies: Vec<String>,
+    ) -> String {
         let alt = if bodies.is_empty() {
             r"[^\S\s]".to_string()
         } else {
             bodies.join("|")
         };
         if self.whole_line {
-            format!(r"{hoisted}(?m:^)(?:{alt})(?m:$)")
+            format!(r"{hoisted}{prefix}(?m:^)(?:{alt})(?m:$)")
         } else if self.word {
-            format!(r"(?<!\w)(?:{alt})(?!\w)")
-        } else if !hoisted.is_empty() {
-            format!("{hoisted}{alt}")
+            format!(r"{hoisted}{prefix}(?<!\w)(?:{alt})(?!\w)")
+        } else if !hoisted.is_empty() || !prefix.is_empty() {
+            format!("{hoisted}{prefix}{alt}")
         } else {
             alt
         }
@@ -158,16 +173,26 @@ impl RegexMatcherBuilder {
                 builder.build(p.as_ref()).map_err(Error::regex)?;
             }
         }
+        let use_ascii_bsd = (self.ascii_bsd || gnu_compat)
+            && !self.fixed_strings
+            && supports_inline_ascii_bsd();
+        let prefix = if use_ascii_bsd { "(?aD)" } else { "" };
         let mut hoisted_verbs = String::new();
         let mut pats = Vec::with_capacity(patterns.len());
         for p in patterns {
             let s = p.as_ref();
             if self.fixed_strings {
                 pats.push(format!("(?:{})", pcre2::escape(s)));
-            } else if gnu_compat && !self.word {
+            } else if (gnu_compat && !self.word)
+                || (use_ascii_bsd && !gnu_word)
+            {
                 let (verbs, body) = split_leading_pcre2_option_verbs(s);
                 hoisted_verbs.push_str(verbs);
-                pats.push(format!("(?:{body})"));
+                if gnu_word && patterns.len() == 1 {
+                    pats.push(body.to_string());
+                } else {
+                    pats.push(format!("(?:{body})"));
+                }
             } else if gnu_word && patterns.len() == 1 {
                 // `assemble_alt` supplies the only group GNU puts around it.
                 pats.push(s.to_string());
@@ -175,7 +200,7 @@ impl RegexMatcherBuilder {
                 pats.push(format!("(?:{s})"));
             }
         }
-        let singlepat = self.assemble_alt(&hoisted_verbs, pats);
+        let singlepat = self.assemble_alt(&hoisted_verbs, prefix, pats);
         log::trace!("final regex: {:?}", singlepat);
         let regex = builder.build(&singlepat).map_err(Error::regex)?;
         let names: HashMap<String, usize> = regex
@@ -333,6 +358,13 @@ impl RegexMatcherBuilder {
     pub fn utf(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
         self.utf = yes;
         self.builder.utf(yes);
+        self
+    }
+
+    /// Restrict `\d` and `\D` to ASCII `[0-9]` / `[^0-9]` even when `ucp` is
+    /// enabled (`PCRE2_EXTRA_ASCII_BSD` / `(?aD)`), matching GNU `grep -P`.
+    pub fn ascii_bsd(&mut self, yes: bool) -> &mut RegexMatcherBuilder {
+        self.ascii_bsd = yes;
         self
     }
 
@@ -1068,5 +1100,38 @@ mod tests {
                 .line_terminator(),
             Some(LineTerminator::byte(b'\n')),
         );
+    }
+
+    #[test]
+    fn ascii_bsd_restricts_digits_while_preserving_ucp_words() {
+        if !super::supports_inline_ascii_bsd() {
+            return;
+        }
+        let m = RegexMatcherBuilder::new()
+            .utf(true)
+            .ucp(true)
+            .ascii_bsd(true)
+            .build(r"\d+")
+            .unwrap();
+        assert!(m.is_match(b"7").unwrap());
+        assert!(!m.is_match("\u{0662}".as_bytes()).unwrap());
+
+        let m_non_digit = RegexMatcherBuilder::new()
+            .utf(true)
+            .ucp(true)
+            .ascii_bsd(true)
+            .build(r"^\D+$")
+            .unwrap();
+        assert!(m_non_digit.is_match("\u{0662}".as_bytes()).unwrap());
+        assert!(!m_non_digit.is_match(b"7").unwrap());
+
+        let m_word = RegexMatcherBuilder::new()
+            .utf(true)
+            .ucp(true)
+            .ascii_bsd(true)
+            .word(true)
+            .build(r"\w+")
+            .unwrap();
+        assert!(m_word.is_match("café".as_bytes()).unwrap());
     }
 }

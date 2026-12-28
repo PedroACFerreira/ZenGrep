@@ -330,6 +330,13 @@ impl HiArgs {
             ColorChoice::Auto if !state.is_terminal_stdout => {
                 ColorChoice::Never
             }
+            ColorChoice::Auto if crate::messages::is_gnu_grep_compat() => {
+                if std::env::var_os("TERM").is_some_and(|t| t == "dumb") {
+                    ColorChoice::Never
+                } else {
+                    ColorChoice::Always
+                }
+            }
             _ => low.color,
         };
         let column = low.column.unwrap_or(low.vimgrep);
@@ -659,6 +666,9 @@ impl HiArgs {
             }
             if !self.no_unicode {
                 builder.utf(true).ucp(true);
+            }
+            if crate::messages::is_gnu_grep_compat() {
+                builder.ascii_bsd(true);
             }
             if self.multiline {
                 builder.dotall(self.multiline_dotall);
@@ -1135,6 +1145,10 @@ impl HiArgs {
                     && !self.quit_after_match))
             && !self.stop_on_nonmatch
             && self.max_bytes.is_none()
+    }
+
+    pub(crate) fn encoding_is_disabled(&self) -> bool {
+        matches!(self.encoding, EncodingMode::Disabled)
     }
 
     pub(crate) fn invert_match(&self) -> bool {

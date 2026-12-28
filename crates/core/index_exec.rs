@@ -880,6 +880,25 @@ fn search_candidate_entry<W: termcolor::WriteColor + Send + 'static>(
     }
 }
 
+fn candidates_exceed_byte_floor(
+    display_paths: &[CandidatePathEntry],
+    floor: u64,
+) -> bool {
+    let mut total = 0u64;
+    for &(ref path, _, is_explicit) in display_paths {
+        let len = if is_explicit {
+            fs::metadata(path).map_or(0, |m| m.len())
+        } else {
+            fs::symlink_metadata(path).map_or(0, |m| m.len())
+        };
+        total = total.saturating_add(len);
+        if total >= floor {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn execute_candidate_search(
     args: &HiArgs,
     mode: SearchMode,
@@ -889,9 +908,15 @@ pub(super) fn execute_candidate_search(
     pruned_bytes: u64,
 ) -> anyhow::Result<bool> {
     let started_at = Instant::now();
+    let heavy_small_batch = display_paths.len() >= 2
+        && display_paths.len() <= 24
+        && !args.has_file_separator()
+        && args.threads() > 1
+        && candidates_exceed_byte_floor(display_paths, 512 * 1024);
     let single_thread = display_paths.is_empty()
         || args.threads() == 1
         || (display_paths.len() <= 24
+            && !heavy_small_batch
             && (!args.has_file_separator() || display_paths.len() == 1));
     if single_thread {
         let mut matched = false;
@@ -951,7 +976,7 @@ pub(super) fn execute_candidate_search(
         args.printer(mode, bufwtr.buffer()),
     )?;
     let thread_cap = if display_paths.len() >= 512 { 8 } else { 4 };
-    let scaled_threads = if args.has_file_separator() {
+    let scaled_threads = if args.has_file_separator() || heavy_small_batch {
         display_paths.len()
     } else {
         display_paths.len().div_ceil(8).max(2)
@@ -1253,9 +1278,15 @@ fn status_report_inner(
                 let sz = fs::metadata(&idx_path).map(|m| m.len()).unwrap_or(0)
                     as f64
                     / (1024.0 * 1024.0);
+                let state_tag =
+                    if (idx.hdr.flags & super::HDR_FLAG_HAS_NON_UTF8) != 0 {
+                        "BYPASSED (non_utf8_filename)"
+                    } else {
+                        "INDEXED"
+                    };
                 writeln!(
                     out,
-                    "Target root: {disp_root} -> INDEXED ({} files, {} chunks, {} trigrams, {sz:.2} MiB at {})",
+                    "Target root: {disp_root} -> {state_tag} ({} files, {} chunks, {} trigrams, {sz:.2} MiB at {})",
                     idx.hdr.num_files,
                     idx.hdr.num_chunks,
                     idx.hdr.num_tris,

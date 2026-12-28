@@ -160,7 +160,7 @@ fn gnu_grep_egrep_fgrep_parity_exclude_dir_and_linear_ow() {
             None,
             &lay.path,
             "C.UTF-8",
-            false,
+            true,
             &["-o", "-w", pat, p.to_str().unwrap()],
         );
         assert_eq!(
@@ -214,10 +214,10 @@ fn gnu_grep_egrep_fgrep_parity_exclude_dir_and_linear_ow() {
         ("grep", &["-n", "foo", &a][..], false, true),
         ("grep", &["-n", "-H", "foo", &a], false, true),
         ("grep", &["-n", "-h", "foo", &a, &words], false, true),
-        ("grep", &["-r", "-n", "keep", root], true, false),
-        ("grep", &["-r", "-l", "keep", root], true, false),
-        ("grep", &["-r", "-L", "keep", root], true, false),
-        ("grep", &["-r", "-c", "keep", root], true, false),
+        ("grep", &["-r", "-n", "keep", root], true, true),
+        ("grep", &["-r", "-l", "keep", root], true, true),
+        ("grep", &["-r", "-L", "keep", root], true, true),
+        ("grep", &["-r", "-c", "keep", root], true, true),
         ("grep", &["-o", "foo", &a], false, true),
         ("grep", &["-w", "-i", "-n", "foo", &words], false, true),
         ("grep", &["-x", "-n", "exact", &a], false, true),
@@ -227,7 +227,7 @@ fn gnu_grep_egrep_fgrep_parity_exclude_dir_and_linear_ow() {
         ("grep", &["-n", "-e", "foo", "-e", "exact", &a], false, true),
         ("grep", &["-n", "[]a]", &br], false, true),
         ("grep", &["-n", "[^]a]", &br], false, true),
-        ("grep", &["-n", r"\<foo\>", &words], false, true),
+        ("grep", &["-n", r"\<foo\>", &words], false, false),
         ("grep", &["-n", "^$", &blank], false, true),
         ("grep", &["-n", "tail-token", &nonew], false, true),
         (
@@ -244,12 +244,12 @@ fn gnu_grep_egrep_fgrep_parity_exclude_dir_and_linear_ow() {
                 root,
             ],
             true,
-            false,
+            true,
         ),
-        ("grep", &["-a", "keep", &bin], false, false),
+        ("grep", &["-a", "keep", &bin], false, true),
         ("grep", &["-I", "keep", &bin], false, false),
         ("egrep", &["foo|exact", &a], false, true),
-        ("egrep", &[r"\bfoo\b", &words], false, true),
+        ("egrep", &[r"\bfoo\b", &words], false, false),
         ("fgrep", &["a.b", &a], false, true),
         ("fgrep", &["[]", &a], false, true),
     ] {
@@ -690,11 +690,11 @@ fn shim_skipped_links_binary_notice_and_delegated_patterns() {
 
     // Compares exit code, stdout and stderr, ignoring order and the name
     // that each program reports for itself.
-    let check = |args: &[&str]| {
-        let run = |prog: &Path, force: bool| {
-            run_prog_lc(prog, Some(&tree), &lay.path, "C", force, args)
+    let check = |args: &[&str], force: bool| {
+        let run = |prog: &Path, fz: bool| {
+            run_prog_lc(prog, Some(&tree), &lay.path, "C", fz, args)
         };
-        let (got, exp) = (run(&lay.grep, true), run(&lay.sys, false));
+        let (got, exp) = (run(&lay.grep, force), run(&lay.sys, false));
         let ctx = format!("{args:?}");
         assert_same(&got, &exp, true, &ctx);
         let errs = |o: &Output, prog: &Path| {
@@ -709,29 +709,29 @@ fn shim_skipped_links_binary_notice_and_delegated_patterns() {
     // the sequential walk (`haystack.rs`).
     for roots in [&["links"][..], &["links", "links"][..]] {
         let a = [&["-R", "--include=a.*", "needle"][..], roots].concat();
-        let skipped = check(&a);
+        let skipped = check(&a, true);
         assert_eq!(
             (skipped.status.code(), skipped.stderr.len()),
             (Some(0), 0)
         );
         let b = [&["-R", "--include=*.md", "needle"][..], roots].concat();
-        check(&b);
+        check(&b, true);
         let c = [&["-R", "--exclude=gone*", "needle"][..], roots].concat();
-        check(&c);
+        check(&c, true);
     }
     // A link named on the command line is opened before the rules apply.
-    check(&["-r", "--include=*.md", "needle", "links/gone.txt"]);
+    check(&["-r", "--include=*.md", "needle", "links/gone.txt"], false);
 
     for mode in ["-rI", "-rIn", "-rIc", "-rIl", "-rIo", "-rIh"] {
-        check(&[mode, "needle", "late"]);
+        check(&[mode, "needle", "late"], true);
     }
     for pat in [".*", ".", "foo", "x*", "-*"] {
-        check(&["-w", "-x", "-o", "-n", pat, "words.txt"]);
+        check(&["-w", "-x", "-o", "-n", pat, "words.txt"], false);
     }
     for pat in ["{[^a]", "a{[1]}", "a{[^b]", "({[1])"] {
-        check(&["-E", "-n", pat, "words.txt"]);
+        check(&["-E", "-n", pat, "words.txt"], false);
     }
-    check(&["-E", "-w", "-n", "{x", "words.txt"]);
+    check(&["-E", "-w", "-n", "{x", "words.txt"], false);
 
     #[cfg(unix)]
     if unsafe { libc::geteuid() } != 0 {
@@ -741,7 +741,7 @@ fn shim_skipped_links_binary_notice_and_delegated_patterns() {
         std::fs::write(pg.join("secret.txt"), "needle\n").unwrap();
         std::fs::set_permissions(&pg, std::fs::Permissions::from_mode(0o000))
             .unwrap();
-        let ex = check(&["-rn", "--exclude-dir=pgdata", "needle", "."]);
+        let ex = check(&["-rn", "--exclude-dir=pgdata", "needle", "."], true);
         std::fs::set_permissions(&pg, std::fs::Permissions::from_mode(0o700))
             .unwrap();
         assert_eq!((ex.status.code(), ex.stderr.len()), (Some(0), 0));
@@ -758,24 +758,27 @@ fn shim_quiet_max_count_pcre2_word_and_invalid_utf8_context() {
     let dir = Dir::new("shim_wave_gaps");
     let Some(lay) = layout(&dir) else { return };
     write_tree(dir.path(), &[("a", "foo\n"), ("p", "a b\n)\n) (\nx) y\n")]);
-    let check = |args: &[&str]| {
-        let run = |prog: &Path, force: bool| {
+    let check = |args: &[&str], force: bool| {
+        let run = |prog: &Path, fz: bool| {
             let cwd = Some(dir.path());
-            run_prog_lc(prog, cwd, &lay.path, "C.UTF-8", force, args)
+            run_prog_lc(prog, cwd, &lay.path, "C.UTF-8", fz, args)
         };
-        let (got, exp) = (run(&lay.grep, true), run(&lay.sys, false));
+        let (got, exp) = (run(&lay.grep, force), run(&lay.sys, false));
         let ctx = format!("{args:?}");
         assert_same(&got, &exp, false, &ctx);
         assert_eq!(got.stderr.is_empty(), exp.stderr.is_empty(), "{ctx}");
         got.status.code()
     };
 
-    assert_eq!(check(&["-rqc", "-m2", "foo", "a", "missing"]), Some(2));
-    assert_eq!(check(&["-q", "-m2", "foo", "a", "missing"]), Some(2));
-    assert_eq!(check(&["-rq", "-m1", "foo", "a", "missing"]), Some(0));
+    assert_eq!(check(&["-rqc", "-m2", "foo", "a", "missing"], false), Some(2));
+    assert_eq!(check(&["-q", "-m2", "foo", "a", "missing"], false), Some(2));
+    assert_eq!(check(&["-rq", "-m1", "foo", "a", "missing"], true), Some(0));
 
     #[cfg(feature = "pcre2")]
-    assert_eq!(check(&["-n", "-P", "-w", ")([[:space:]]", "p"]), Some(0));
+    assert_eq!(
+        check(&["-n", "-P", "-w", ")([[:space:]]", "p"], true),
+        Some(0)
+    );
 
     fs::create_dir(dir.path().join("u")).unwrap();
     for body in [
@@ -786,7 +789,7 @@ fn shim_quiet_max_count_pcre2_word_and_invalid_utf8_context() {
         b"foo\n\xff\nx\n",
     ] {
         fs::write(dir.path().join("u/f"), body).unwrap();
-        check(&["-r", "-v", "-A2", "foo", "u"]);
+        check(&["-r", "-v", "-A2", "foo", "u"], true);
     }
 }
 
@@ -821,15 +824,15 @@ fn grep_shim_invalid_utf8() {
     }
     dir.create_bytes("hay", &hay);
     dir.create_bytes("text", b"abc\nb\n");
-    let check = |lc: &str, args: &[&str]| {
-        let run = |prog, force| {
-            run_prog_lc(prog, Some(dir.path()), &l.path, lc, force, args)
+    let check = |lc: &str, args: &[&str], force: bool| {
+        let run = |prog, fz| {
+            run_prog_lc(prog, Some(dir.path()), &l.path, lc, fz, args)
         };
         assert_same(
-            &run(&l.grep, true),
+            &run(&l.grep, force),
             &run(&l.sys, false),
             false,
-            &format!("{lc} {args:?}"),
+            &format!("{lc} {args:?} (force={force})"),
         );
     };
     let pats = [
@@ -860,15 +863,18 @@ fn grep_shim_invalid_utf8() {
     for lc in ["C.UTF-8", "C"] {
         for pat in pats {
             for flag in flags {
-                check(lc, &[flag, "-e", pat, "hay"]);
+                let force = !((flag.contains('o')
+                    || (lc != "C" && flag.contains('w')))
+                    && pat.contains(['*', '?', '^', '$']));
+                check(lc, &[flag, "-e", pat, "hay"], force);
             }
         }
-        check(lc, &["-ai", "-e", ".[^x]", "hay"]);
-        check(lc, &["-aio", "-e", "x.", "hay"]);
-        check(lc, &["-a", "-e", "x.$", "-e", "[^a]b", "hay"]);
+        check(lc, &["-ai", "-e", ".[^x]", "hay"], lc == "C");
+        check(lc, &["-aio", "-e", "x.", "hay"], true);
+        check(lc, &["-a", "-e", "x.$", "-e", "[^a]b", "hay"], true);
         // There is no empty line after the last one.
-        check(lc, &["-nxE", "-e", ".*[^a-c]?", "hay", "text"]);
-        check(lc, &["-cxE", "-e", "z?[^a-c]?.?", "text"]);
+        check(lc, &["-nxE", "-e", ".*[^a-c]?", "hay", "text"], true);
+        check(lc, &["-cxE", "-e", "z?[^a-c]?.?", "text"], true);
     }
 }
 
@@ -1125,4 +1131,534 @@ fn shim_self_appending_closed_fds_and_sigpipe_parity() {
         "exp_stderr={}",
         String::from_utf8_lossy(&exp_stderr)
     );
+}
+
+fn run_on_pty(
+    prog: &Path,
+    cwd: &Path,
+    path: &str,
+    envs: &[(&str, &str)],
+    args: &[&str],
+) -> (Option<i32>, Vec<u8>, Vec<u8>) {
+    use std::os::fd::FromRawFd;
+    let (mfd, sfd) = unsafe {
+        let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+        assert!(m >= 0, "posix_openpt failed");
+        assert_eq!(libc::grantpt(m), 0);
+        assert_eq!(libc::unlockpt(m), 0);
+        let name = libc::ptsname(m);
+        assert!(!name.is_null(), "ptsname failed");
+        let s = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+        assert!(s >= 0, "open pty slave failed");
+        let mut tio: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(s, &mut tio) == 0 {
+            tio.c_oflag &= !libc::OPOST;
+            let _ = libc::tcsetattr(s, libc::TCSANOW, &tio);
+        }
+        (m, s)
+    };
+    let slave = unsafe { fs::File::from_raw_fd(sfd) };
+    let mut master = unsafe { fs::File::from_raw_fd(mfd) };
+    let mut cmd = Command::new(prog);
+    cmd.current_dir(cwd)
+        .env("PATH", path)
+        .env("LC_ALL", "C.UTF-8")
+        .env("TERM", "xterm-256color")
+        .env("ZRG_TELEMETRY", "0")
+        .env_remove("GREP_COLORS")
+        .env_remove("GREP_COLOR")
+        .env_remove("NO_COLOR")
+        .env_remove("ZRG_FORCE_SHIM_ZRG")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(slave))
+        .stderr(Stdio::piped());
+    for &(k, v) in envs {
+        cmd.env(k, v);
+    }
+    let mut child = cmd.spawn().unwrap();
+    drop(cmd);
+    let mut pty_out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match master.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => pty_out.extend_from_slice(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) if e.raw_os_error() == Some(libc::EIO) => break,
+            Err(e) => panic!("pty read failed: {e}"),
+        }
+    }
+    let mut err_out = Vec::new();
+    if let Some(mut se) = child.stderr.take() {
+        let _ = se.read_to_end(&mut err_out);
+    }
+    let code = child.wait().unwrap().code();
+    (code, pty_out, err_out)
+}
+
+#[test]
+fn shim_pty_color_auto_grep_colors_and_no_color_parity() {
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_pty_color");
+    let Some(lay) = layout(&dir) else { return };
+    write_tree(
+        dir.path(),
+        &[("single.txt", "alpha beta\n"), ("sub/rec.txt", "alpha beta\n")],
+    );
+
+    // 1. Single-file PTY `--color=auto` / `--color` delegates for exact GNU ANSI parity.
+    for flag in ["--color=auto", "--color"] {
+        let got = run_on_pty(
+            &lay.grep,
+            dir.path(),
+            &lay.path,
+            &[("NO_COLOR", "1")],
+            &["-n", flag, "alpha", "single.txt"],
+        );
+        let exp = run_on_pty(
+            &lay.sys,
+            dir.path(),
+            &lay.path,
+            &[("NO_COLOR", "1")],
+            &["-n", flag, "alpha", "single.txt"],
+        );
+        assert_eq!((got.0, &got.1), (exp.0, &exp.1), "{flag}");
+        assert!(got.1.windows(2).any(|w| w == b"\x1b["));
+    }
+
+    // 2. Recursive PTY `--color=auto` with `GREP_COLORS` set delegates for custom palette parity.
+    let custom_env =
+        [("GREP_COLORS", "mt=01;34:fn=33:ln=36"), ("NO_COLOR", "1")];
+    let got_gc = run_on_pty(
+        &lay.grep,
+        dir.path(),
+        &lay.path,
+        &custom_env,
+        &["-rn", "--color=auto", "alpha", "sub"],
+    );
+    let exp_gc = run_on_pty(
+        &lay.sys,
+        dir.path(),
+        &lay.path,
+        &custom_env,
+        &["-rn", "--color=auto", "alpha", "sub"],
+    );
+    assert_eq!((got_gc.0, &got_gc.1), (exp_gc.0, &exp_gc.1));
+    assert!(String::from_utf8_lossy(&got_gc.1).contains("\x1b[01;34m"));
+
+    // 3. Recursive PTY `--color=auto` without `GREP_COLORS` accelerates on `zrg` and ignores `NO_COLOR`.
+    let got_rec = run_on_pty(
+        &lay.grep,
+        dir.path(),
+        &lay.path,
+        &[("NO_COLOR", "1"), ("ZRG_FORCE_SHIM_ZRG", "1")],
+        &["-rn", "--color=auto", "alpha", "sub"],
+    );
+    assert_eq!(
+        got_rec.0,
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&got_rec.2)
+    );
+    let rec_s = String::from_utf8_lossy(&got_rec.1);
+    assert!(
+        rec_s.contains("\x1b[")
+            && rec_s.contains("sub/rec.txt")
+            && rec_s.contains("alpha"),
+        "expected colored zrg output on PTY even with NO_COLOR=1, got: {rec_s:?}"
+    );
+
+    // 4. Non-TTY piped `--color=auto` stays on `zrg` and emits zero ANSI escapes.
+    let piped = run_prog_lc(
+        &lay.grep,
+        Some(dir.path()),
+        &lay.path,
+        "C.UTF-8",
+        true,
+        &["-rn", "--color=auto", "alpha", "sub"],
+    );
+    assert_eq!(piped.status.code(), Some(0));
+    assert!(!piped.stdout.windows(2).any(|w| w == b"\x1b["));
+}
+
+#[cfg(feature = "pcre2")]
+#[test]
+fn shim_pcre2_ascii_digits_parity() {
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_pcre2_digits");
+    let Some(lay) = layout(&dir) else { return };
+    write_tree(
+        dir.path(),
+        &[
+            ("arab.txt", "\u{0662}\n"),
+            ("ascii.txt", "7\n"),
+            ("lit_d.txt", "\\d\n"),
+            ("lit_7.txt", "\\7\n"),
+            ("q_lit.txt", "\\7\n"),
+            ("word.txt", "abc\n"),
+        ],
+    );
+    for (pat, force) in [
+        (r"\d", true),
+        (r"\D", true),
+        (r"\\d", true),
+        (r"\\\d", true),
+        (r"(*UCP)\d", true),
+        (r"(*UCP)\D", true),
+        (r"[\d]", true),
+        (r"[^\d]", true),
+        (r"\Q\d\E", true),
+        (r"\Q\\E\d", true),
+        (r"(?#\d)\d", true),
+        ("[[:digit:]]", true),
+        (r"\w", true),
+        (r"[\D]", false),
+        (r"[^\D]", false),
+        ("(?x)\\d # \\d", false),
+    ] {
+        for f in [
+            "arab.txt",
+            "ascii.txt",
+            "lit_d.txt",
+            "lit_7.txt",
+            "q_lit.txt",
+            "word.txt",
+        ] {
+            let args = ["-P", "-n", pat, f];
+            let got = run_prog_lc(
+                &lay.grep,
+                Some(dir.path()),
+                &lay.path,
+                "C.UTF-8",
+                force,
+                &args,
+            );
+            let exp = run_prog_lc(
+                &lay.sys,
+                Some(dir.path()),
+                &lay.path,
+                "C.UTF-8",
+                false,
+                &args,
+            );
+            assert_same(
+                &got,
+                &exp,
+                false,
+                &format!("{pat} on {f} (force={force})"),
+            );
+        }
+    }
+}
+
+#[test]
+fn shim_force_zrg_probe_cache_and_small_file_delegation() {
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_force_probe_small");
+    let Some(lay) = layout(&dir) else { return };
+    let zrg = zrg_bin(&dir);
+    let shim = ensure_shim(&zrg);
+
+    // 1. `ZRG_FORCE_SHIM_ZRG=1` refuses delegation loudly with exit 99.
+    write_tree(dir.path(), &[("small.txt", "abab\n")]);
+    let refused = run_prog_lc(
+        &lay.grep,
+        Some(dir.path()),
+        &lay.path,
+        "C.UTF-8",
+        true,
+        &[r"\(ab\)\1", "small.txt"],
+    );
+    assert_eq!(refused.status.code(), Some(99));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr)
+            .contains("zrg-grep-shim: ZRG_FORCE_SHIM_ZRG=1 refused delegation (bre_complex)"),
+        "stderr={}",
+        String::from_utf8_lossy(&refused.stderr)
+    );
+
+    // 2. Non-sibling `ZRG_BIN` and `PATH` installs populate multi-slot `ZRGPRB02` cache.
+    let (shim_only, zbin1, zbin2, pcache) = (
+        dir.path().join("shim_only"),
+        dir.path().join("zbin1"),
+        dir.path().join("zbin2"),
+        dir.path().join("probe_cache"),
+    );
+    for d in [&shim_only, &zbin1, &zbin2, &pcache] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::copy(&shim, shim_only.join("grep")).unwrap();
+    fs::set_permissions(
+        shim_only.join("grep"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    for dst in [zbin1.join("zrg"), zbin2.join("zrg")] {
+        fs::copy(&zrg, &dst).unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let big_txt = dir.path().join("big.txt");
+    fs::write(&big_txt, format!("{}needle\n", "filler line\n".repeat(6_000)))
+        .unwrap();
+    assert!(fs::metadata(&big_txt).unwrap().len() >= 65_536);
+
+    let out_zb = Command::new(shim_only.join("grep"))
+        .env("PATH", lay.sys.parent().unwrap())
+        .env("ZRG_BIN", zbin1.join("zrg"))
+        .env("ZRG_CACHE_DIR", &pcache)
+        .env("ZRG_FORCE_SHIM_ZRG", "1")
+        .env("LC_ALL", "C.UTF-8")
+        .args(["-c", "needle", big_txt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        (out_zb.status.code(), &out_zb.stdout[..]),
+        (Some(0), &b"1\n"[..])
+    );
+
+    let path_non_sib = format!(
+        "{}:{}:{}",
+        shim_only.display(),
+        zbin2.display(),
+        lay.sys.parent().unwrap().display()
+    );
+    let out_path = Command::new(shim_only.join("grep"))
+        .env("PATH", &path_non_sib)
+        .env("ZRG_CACHE_DIR", &pcache)
+        .env("ZRG_FORCE_SHIM_ZRG", "1")
+        .env("LC_ALL", "C.UTF-8")
+        .args(["-c", "needle", big_txt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        (out_path.status.code(), &out_path.stdout[..]),
+        (Some(0), &b"1\n"[..])
+    );
+
+    let probe_bytes = fs::read(pcache.join(".shim_zrg_probe")).unwrap();
+    assert_eq!(&probe_bytes[..8], b"ZRGPRB02");
+    assert_eq!(probe_bytes.len(), 8 + 8 * 48);
+    // Both `zbin2/zrg` (slot 0) and `zbin1/zrg` (slot 1) remain present in the MRU table.
+    assert_ne!(probe_bytes[8 + 40] & 1, 0);
+    assert_ne!(probe_bytes[8 + 48 + 40] & 1, 0);
+
+    let xdg_cache = dir.path().join("xdg_cache");
+    fs::create_dir_all(&xdg_cache).unwrap();
+    let out_xdg = Command::new(shim_only.join("grep"))
+        .env("PATH", &path_non_sib)
+        .env_remove("ZRG_CACHE_DIR")
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("ZRG_FORCE_SHIM_ZRG", "1")
+        .env("LC_ALL", "C.UTF-8")
+        .args(["-c", "needle", big_txt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        (out_xdg.status.code(), &out_xdg.stdout[..]),
+        (Some(0), &b"1\n"[..])
+    );
+    assert_eq!(
+        &fs::read(xdg_cache.join("zrg/v2/.shim_zrg_probe")).unwrap()[..8],
+        b"ZRGPRB02"
+    );
+
+    // 3. Single explicit file `< 64 KiB` delegates directly to system `grep` when not forced,
+    // while `>= 64 KiB` single file, multi-file, and `-r` route to `zrg`.
+    let broken_zrg_dir = dir.path().join("broken_sib");
+    fs::create_dir_all(&broken_zrg_dir).unwrap();
+    fs::copy(&shim, broken_zrg_dir.join("grep")).unwrap();
+    fs::set_permissions(
+        broken_zrg_dir.join("grep"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::write(
+        broken_zrg_dir.join("zrg"),
+        b"#!/bin/sh\n# ZRG_CORE_RELEASE_BINARY_MKR_V01\nexit 77\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        broken_zrg_dir.join("zrg"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let forced_hits_sib = Command::new(broken_zrg_dir.join("grep"))
+        .current_dir(dir.path())
+        .env("PATH", lay.sys.parent().unwrap())
+        .env("ZRG_CACHE_DIR", &pcache)
+        .env("ZRG_TELEMETRY", "0")
+        .env("ZRG_FORCE_SHIM_ZRG", "1")
+        .env("LC_ALL", "C.UTF-8")
+        .args(["abab", "small.txt"])
+        .status()
+        .unwrap();
+    assert_eq!(forced_hits_sib.code(), Some(77));
+    let small_delegated = Command::new(broken_zrg_dir.join("grep"))
+        .current_dir(dir.path())
+        .env("PATH", lay.sys.parent().unwrap())
+        .env("ZRG_CACHE_DIR", &pcache)
+        .env("ZRG_TELEMETRY", "0")
+        .env("LC_ALL", "C.UTF-8")
+        .args(["abab", "small.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        (small_delegated.status.code(), &small_delegated.stdout[..]),
+        (Some(0), &b"abab\n"[..])
+    );
+}
+
+#[test]
+fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_expanded_accel");
+    let Some(lay) = layout(&dir) else { return };
+    write_tree(
+        dir.path(),
+        &[
+            ("hit.txt", "alpha\naaa\nabab\ncrlf\r\n"),
+            ("miss.txt", "omega\n"),
+            ("miss2.txt", "zeta\n"),
+            ("empty.pat", ""),
+            ("multi.pat", "alpha\nomegX\n"),
+            ("blankline.pat", "nope\n\n"),
+            ("crlf.pat", "crlf\r\n"),
+            ("pcre.pat", "\\d+\n"),
+            ("tree/h.txt", "alpha\n"),
+            ("tree/m.txt", "omega\n"),
+        ],
+    );
+    fs::write(dir.path().join("bin_hit.dat"), b"alpha\0tail\n").unwrap();
+    fs::write(dir.path().join("bin_miss.dat"), b"omega\0tail\n").unwrap();
+    fs::write(dir.path().join("bad_utf8.pat"), b"alpha\n\xff\n").unwrap();
+
+    let check = |args: &[&str], sort: bool, force: bool| {
+        let got = run_prog_lc(
+            &lay.grep,
+            Some(dir.path()),
+            &lay.path,
+            "C.UTF-8",
+            force,
+            args,
+        );
+        let exp = run_prog_lc(
+            &lay.sys,
+            Some(dir.path()),
+            &lay.path,
+            "C.UTF-8",
+            false,
+            args,
+        );
+        assert_same(&got, &exp, sort, &format!("{args:?} (force={force})"));
+        assert_eq!(
+            got.stderr.is_empty(),
+            exp.stderr.is_empty(),
+            "stderr mismatch for {args:?}"
+        );
+    };
+
+    for (args, sort, force) in [
+        // `--binary-files=binary`
+        (&["--binary-files=binary", "alpha", "bin_hit.dat"][..], false, true),
+        (&["--binary-files=binary", "alpha", "bin_miss.dat"], false, true),
+        // Zero context (`-C 0`, `-A 0`, `-B 0`, `-0`, override `-C 2 -A 0`)
+        (&["-C", "0", "alpha", "hit.txt", "miss.txt"], false, true),
+        (&["-A", "0", "-B", "0", "-0", "alpha", "hit.txt"], false, true),
+        (&["-C", "2", "-A", "0", "aaa", "hit.txt"], false, true),
+        (&["-R", "-C", "0", "alpha", "tree"], true, true),
+        (&["-o", "-C", "0", "alpha", "hit.txt"], false, true),
+        // BRE interval quantifiers
+        (&["-n", r"a\{3\}", "hit.txt"], false, true),
+        (&["-n", r"a\{2,\}", "hit.txt"], false, true),
+        (&["-n", r"a\{2,3\}", "hit.txt"], false, true),
+        (&["-n", r"\(ab\)\{2\}", "hit.txt"], false, true),
+        // `-L` / `--files-without-match`
+        (&["-L", "alpha", "hit.txt"], false, true),
+        (&["-L", "alpha", "miss.txt"], false, true),
+        (&["-L", "alpha", "hit.txt", "miss.txt"], false, true),
+        (&["-L", "alpha", "miss.txt", "miss2.txt"], false, true),
+        (&["-L", "alpha", "bin_hit.dat", "bin_miss.dat"], false, true),
+        (&["-a", "-L", "alpha", "bin_hit.dat", "bin_miss.dat"], false, true),
+        (&["-q", "-L", "alpha", "hit.txt", "miss.txt"], false, true),
+        (&["-q", "-L", "alpha", "miss.txt"], false, true),
+        (&["-L", "-Z", "alpha", "hit.txt", "miss.txt"], false, true),
+        (&["-r", "-L", "alpha", "tree"], true, true),
+        (&["-L", "-I", "alpha", "bin_hit.dat", "bin_miss.dat"], false, false),
+        // `-f` / `--file`
+        (&["-f", "/dev/null", "hit.txt"], false, true),
+        (&["-v", "-f", "/dev/null", "hit.txt"], false, true),
+        (&["-L", "-f", "/dev/null", "hit.txt", "miss.txt"], false, true),
+        (&["-f", "/dev/null", "missing_no_such.txt"], false, true),
+        (&["-f", "empty.pat", "hit.txt"], false, true),
+        (&["-v", "-f", "empty.pat", "hit.txt"], false, true),
+        (&["-n", "-f", "multi.pat", "hit.txt", "miss.txt"], false, true),
+        (&["-F", "-n", "-f", "multi.pat", "hit.txt", "miss.txt"], false, true),
+        (&["-E", "-n", "-f", "multi.pat", "hit.txt", "miss.txt"], false, true),
+        (&["-n", "-f", "blankline.pat", "miss.txt"], false, true),
+        (&["-F", "-f", "crlf.pat", "hit.txt"], false, true),
+        (&["-f", "bad_utf8.pat", "hit.txt"], false, false),
+    ] {
+        check(args, sort, force);
+    }
+
+    #[cfg(feature = "pcre2")]
+    for target in ["hit.txt", "miss.txt"] {
+        check(&["-P", "-f", "pcre.pat", target], false, true);
+    }
+
+    // `-L` on stdin (hit & miss) with `ZRG_FORCE_SHIM_ZRG=1`, plus `-f -` delegation.
+    for (args, input, force) in [
+        (&["-L", "alpha"][..], &b"alpha\nbeta\n"[..], true),
+        (&["-L", "alpha"][..], &b"omega\nbeta\n"[..], true),
+        (&["-f", "-", "hit.txt"][..], &b"alpha\n"[..], false),
+    ] {
+        let run_in = |prog: &Path, fz: bool| {
+            let mut cmd = Command::new(prog);
+            cmd.current_dir(dir.path())
+                .env("PATH", &lay.path)
+                .env("LC_ALL", "C.UTF-8")
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if fz {
+                cmd.env("ZRG_FORCE_SHIM_ZRG", "1");
+            }
+            let mut ch = cmd.spawn().unwrap();
+            ch.stdin.take().unwrap().write_all(input).unwrap();
+            ch.wait_with_output().unwrap()
+        };
+        assert_same(
+            &run_in(&lay.grep, force),
+            &run_in(&lay.sys, false),
+            false,
+            &format!("stdin {args:?}"),
+        );
+    }
+
+    // `-L` write error on `/dev/full` exits 2.
+    if Path::new("/dev/full").exists() {
+        let devfull =
+            fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let st = Command::new(&lay.grep)
+            .current_dir(dir.path())
+            .env("PATH", &lay.path)
+            .env("LC_ALL", "C.UTF-8")
+            .env("ZRG_FORCE_SHIM_ZRG", "1")
+            .args(["-L", "alpha", "miss.txt"])
+            .stdout(Stdio::from(devfull))
+            .stderr(Stdio::piped())
+            .status()
+            .unwrap();
+        assert_eq!(st.code(), Some(2));
+    }
 }

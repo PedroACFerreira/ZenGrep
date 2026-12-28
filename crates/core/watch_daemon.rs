@@ -2032,6 +2032,13 @@ mod imp {
             }
         }
         let _ = fs::remove_file(&sock_path);
+        let wlock_path = watch_lock_path(canon_root);
+        if crate::trigram_index::zidx_vfs::lock_fd_matches_path(
+            &wlock_file,
+            &wlock_path,
+        ) {
+            let _ = fs::remove_file(&wlock_path);
+        }
         drop(wlock_file);
     }
 

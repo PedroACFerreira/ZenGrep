@@ -6,13 +6,14 @@ and output, plus the additions below. Benchmarks and methodology are in
 
 Added:
 
-* A repository index. The first search in a repo builds a small trigram index
-  under `~/.cache/zrg`; later searches use it and take about a millisecond on a
-  50,000-file repo (at ~5.7 MiB RSS). The index never lives inside your repo, is
-  checked against file timestamps before use, and can be bypassed with
-  `--no-index`.
-* A file watcher on Linux that keeps the index current while you edit and
-  exits after 15 idle minutes. Disable it with `--no-watch` or `ZRG_WATCH=0`.
+* A repository index (`ZRGIDX10`). The first search in a repo builds a small
+  trigram index under `~/.cache/zrg` (`%LOCALAPPDATA%\zrg` on Windows); later
+  searches use it and take about a millisecond on a 50,000-file repo (at ~5.7
+  MiB RSS). The index never lives inside your repo, is checked against file
+  timestamps before use, and can be bypassed with `--no-index`.
+* A file watcher on Linux (`inotify`) and macOS (`FSEvents`) that keeps the
+  index current while you edit and exits after 15 idle minutes. Disable it with
+  `--no-watch` or `ZRG_WATCH=0`.
 * Faster searches of large files. Big files are split across several threads
   and read through small reusable buffers, and a SIMD filter (AVX-512, AVX2 or
   NEON) checks up to 16 case-insensitive words in one pass. A 1 GiB log
@@ -26,8 +27,10 @@ Added:
   `zrg --verify`, which checks that any command gives the same output as
   ripgrep.
 * `zrg-grep-shim`, an optional `grep`/`egrep`/`fgrep` adapter that hands
-  recursive directory searches to `zrg` and passes everything else to your
-  system `grep`.
+  recursive directory searches, `>= 64 KiB` and multi-file searches, and
+  non-TTY `stdin` pipelines to `zrg` while passing tiny single-file,
+  interactive TTY, and unsupported GNU edge cases directly to your system
+  `grep`.
 * A safety guard that refuses recursive searches of `/`, your home folder and
   similar top-level folders unless you pass `--max-depth 2` or set
   `ZRG_ALLOW_UMBRELLA=1`.

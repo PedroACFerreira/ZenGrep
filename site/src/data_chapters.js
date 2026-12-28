@@ -2,7 +2,7 @@ window.ZRG_PILLARS = [
   {
     stat: "1.38 ms",
     title: "Live Trigram Catalog",
-    desc: "3.7 MiB cache outside your repo; OS watcher exits after 15m idle.",
+    desc: "3.7 MiB ZRGIDX10 cache (Unix + Windows); Linux inotify and macOS FSEvents watcher exits after 15m idle.",
     svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="Live trigram catalog">
       <rect x="8" y="14" width="122" height="88" rx="6" fill="var(--accent-fill)" stroke="var(--accent)"/>
       <text x="18" y="38" fill="var(--accent)" font-weight="bold">~/.cache/zrg</text>
@@ -33,7 +33,7 @@ window.ZRG_PILLARS = [
   {
     stat: "8.4 MiB",
     title: "L2-Cache Streaming",
-    desc: "2 MiB probe feeds reusable 256 KiB pread buffers instead of 1 GiB mmap.",
+    desc: "256 KiB chunk-0 probe feeds reusable 256 KiB pread buffers instead of 1 GiB mmap.",
     svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="256 KiB L2 streaming vs 1 GiB mmap">
       <text x="10" y="28" fill="currentColor">ripgrep 1 GiB mmap: 1,030 MiB RAM</text>
       <rect x="10" y="36" width="296" height="14" rx="3" fill="var(--baseline)"/>
@@ -44,17 +44,17 @@ window.ZRG_PILLARS = [
   {
     stat: "6 Agents",
     title: "Agent & Grep Wiring",
-    desc: "Backs up bundled agent rg, speeds up grep -rn up to 5.6x, blocks / crawls.",
+    desc: "Backs up bundled agent rg, accelerates grep -rn, files, and pipes on zrg, blocks / crawls.",
     svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="Agent and grep routing">
-      <rect x="8" y="34" width="106" height="48" rx="6" fill="none" stroke="currentColor" opacity="0.4"/>
-      <text x="18" y="55" fill="currentColor" font-weight="bold">Agents + grep</text>
-      <text x="18" y="73" fill="currentColor">rg / grep -rn</text>
-      <line x1="114" y1="50" x2="148" y2="34" stroke="var(--accent)" stroke-width="2"/>
-      <line x1="114" y1="66" x2="148" y2="84" stroke="currentColor" opacity="0.45" stroke-width="1.6"/>
-      <rect x="148" y="12" width="164" height="42" rx="6" fill="var(--accent-fill)" stroke="var(--accent)"/>
-      <text x="158" y="38" fill="var(--accent)" font-weight="bold">Repo scan -&gt; zrg</text>
-      <rect x="148" y="62" width="164" height="42" rx="6" fill="none" stroke="currentColor" opacity="0.38"/>
-      <text x="158" y="88" fill="currentColor">Pipes -&gt; system grep</text>
+      <rect x="8" y="34" width="102" height="48" rx="6" fill="none" stroke="currentColor" opacity="0.4"/>
+      <text x="16" y="55" fill="currentColor" font-weight="bold">Agents + grep</text>
+      <text x="16" y="73" fill="currentColor">rg, -rn, pipes</text>
+      <line x1="110" y1="50" x2="138" y2="34" stroke="var(--accent)" stroke-width="2"/>
+      <line x1="110" y1="66" x2="138" y2="84" stroke="currentColor" opacity="0.45" stroke-width="1.6"/>
+      <rect x="138" y="12" width="174" height="42" rx="6" fill="var(--accent-fill)" stroke="var(--accent)"/>
+      <text x="147" y="38" fill="var(--accent)" font-weight="bold">-rn, files, pipes -&gt; zrg</text>
+      <rect x="138" y="62" width="174" height="42" rx="6" fill="none" stroke="currentColor" opacity="0.38"/>
+      <text x="147" y="88" fill="currentColor">TTY / &lt;64K -&gt; sys grep</text>
     </svg>`
   }
 ];

@@ -88,7 +88,7 @@ Running the installer again with `--uninstall` removes the shims and puts every 
 | The same words in a 256 MiB log, on a single core | 320 ms | 31.5 ms | 10× | 262 -> 6.6 MiB |
 | Multiline search over 200 source files + 1 GiB binary packs | 175 ms | 2.10 ms | 85× | 1,030 -> 6.7 MiB |
 
-Ryzen 9 9950X3D on Linux, median of five interleaved runs (speedups are the median of per-run ratios), every output checked byte for byte against ripgrep's. (On single-file logs, ripgrep's 1,030 MiB RSS reflects file-backed `mmap` pages that the OS can reclaim under pressure, whereas multiline `-U` allocates on the heap; on Linux, zrg's optional idle-exiting file watcher holds ~6-8 MiB while active.) [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the method, the multi-tool log comparison and the raw timings. To measure your own repo, run `zrg --bench .` inside it.
+Ryzen 9 9950X3D on Linux, median of five interleaved runs (speedups are the median of per-run ratios), every output checked byte for byte against ripgrep's. (On single-file logs, ripgrep's 1,030 MiB RSS reflects file-backed `mmap` pages that the OS can reclaim under pressure, whereas multiline `-U` allocates on the heap; on Linux and macOS, zrg's optional idle-exiting file watcher holds ~6-8 MiB while active.) [docs/BENCHMARKS.md](docs/BENCHMARKS.md) has the method, the multi-tool log comparison and the raw timings. To measure your own repo, run `zrg --bench .` inside it.
 
 ## When zrg won't help
 

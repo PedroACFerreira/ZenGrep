@@ -1042,21 +1042,34 @@ environment variables on top of standard `ripgrep 16.0.0`:
 
 * `--index` / `--no-index`: Force (even outside default repository/file-count
   eligibility heuristics) or bypass the out-of-repo `ZRGIDX10` trigram and file
-  catalog stored under `$XDG_CACHE_HOME/zrg/v2` (default `~/.cache/zrg/v2` on
-  Unix; automatic eligibility-gated reuse is the default).
+  catalog stored under `${XDG_CACHE_HOME:-~/.cache}/zrg/v2` on Unix and
+  `%LOCALAPPDATA%\zrg\v2` on Windows (automatic eligibility-gated reuse is the
+  default).
+* `--no-watch` / `ZRG_WATCH=0` / `ZRG_WATCH_IDLE_SECS`: Disable or tune the
+  idle timeout (default `900` seconds) of the ephemeral per-repository file
+  watcher on Linux (`inotify`) and macOS (`FSEvents`).
 * `--zrg-warm [PATH]`: Synchronously build or incrementally refresh the `.zidx`
   catalog for `PATH` (default `.`).
 * `--zrg-status [PATH]`: Inspect cached `.zidx` catalogs, target index state,
   and opt-in local telemetry summary (when `~/.cache/zrg/telemetry/events.tsv`
   is present) for `PATH` (default `.`).
+* `--audit-agents [--fix]`: Check or reversibly wire private `rg` binaries and
+  configs across Claude Code, Cursor, Codex, Antigravity, Grok CLI, and
+  OpenCode to `zrg`.
+* `--bench [PATH]` / `--verify -- <ARGS...>`: Benchmark `zrg` against your
+  installed `ripgrep` on `PATH` (default `.`), or assert exit-code and stdout
+  parity for an arbitrary invocation.
 * `--doctor`: Run a local health check reporting active SIMD tier (`AVX-512`,
   `AVX2`, `NEON`), PCRE2 status, `.zidx` cache permissions, and `zrg-grep-shim`
   loop-free fallback resolution.
-* `ZRG_CACHE_DIR`: Override the `.zidx` cache directory (must be an absolute
-  path outside `/tmp`).
+* `ZRG_CACHE_DIR`: Override the `.zidx` and `.shim_zrg_probe` cache directory
+  (must be an absolute path outside `/tmp`).
 * `ZRG_SIMD_TIER`: Override runtime SIMD prefilter selection (`avx512`, `avx2`,
   `neon`, or `scalar`) for benchmarking or parity testing.
 * `ZRG_TELEMETRY`: Set to `1` to opt into local-only TSV latency/RSS logging.
+* `ZRG_FORCE_SHIM_ZRG`: Set to `1` in parity tests to disable `< 64 KiB`
+  single-file passthrough and fail with exit code `99` if `zrg-grep-shim`
+  delegates instead of executing `zrg`.
 * `ZRG_ALLOW_UMBRELLA` / `ZRG_EXTRA_UMBRELLA_DIRS`: Bypass (`1`) or extend (colon-separated paths on Unix, `;` on Windows) the
   umbrella-directory guard against accidental unbounded crawls of `~`, `/`,
   `/home`, `/Users`, `/Volumes`, `/mnt`, `/media`, `/run`, `~/.cache`,

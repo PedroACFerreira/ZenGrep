@@ -2356,3 +2356,176 @@ fn chunk_upper_and_incremental_reused_no_chunks_parity() {
         "mix/a_neighbor.txt\n"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_filename_telemetry_parity_and_heal() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let env = TestEnv::new("non_utf8_diag_and_heal");
+    let repo = env.path("repo");
+    init_git_stub(&repo);
+    write_tree(
+        &repo,
+        &[
+            ("src/alpha.rs", "pub const NONUTF8_PARITY_TOK: u32 = 1;\n"),
+            ("src/beta.rs", "pub const OTHER_TOK: u32 = 2;\n"),
+        ],
+    );
+    let bad_path = repo.join(OsStr::from_bytes(b"nonutf8_\xff.txt"));
+    fs::write(&bad_path, b"NONUTF8_PARITY_TOK in raw path\n").unwrap();
+
+    assert!(
+        env.run_in(&repo, &["--no-watch", "--zrg-warm", "."]).status.success()
+    );
+    let status_out = String::from_utf8_lossy(
+        &env.run_in(&repo, &["--zrg-status", "."]).stdout,
+    )
+    .into_owned();
+    assert!(
+        status_out.contains("non_utf8_filename"),
+        "expected non_utf8_filename in --zrg-status: {status_out}"
+    );
+
+    let _ = env.index_parity_in(
+        &repo,
+        &["-n", "--sort", "path", "NONUTF8_PARITY_TOK"],
+    );
+    let _ = env.index_parity_in(&repo, &["--files", "--sort", "path"]);
+
+    let tel = env.path("tel_nonutf8");
+    fs::create_dir_all(&tel).unwrap();
+    let q = env
+        .cmd_in(&repo)
+        .env("ZRG_TELEMETRY", "1")
+        .env("ZRG_TELEMETRY_DIR", &tel)
+        .args(["-l", "NONUTF8_PARITY_TOK"])
+        .output()
+        .unwrap();
+    assert!(q.status.success());
+    let events = fs::read_to_string(tel.join("events.tsv")).unwrap();
+    assert!(
+        events.contains(":non_utf8_filename\t"),
+        "expected :non_utf8_filename miss reason, got: {events}"
+    );
+    assert!(
+        !events.contains(":cold_no_zidx\t"),
+        "unexpected cold_no_zidx miss reason: {events}"
+    );
+
+    // Once the non-UTF-8 file is removed, `--index` heals immediately via `.err_dirs`.
+    fs::remove_file(&bad_path).unwrap();
+    let healed = assert_indexed(
+        &env,
+        &repo,
+        &["--index", "-l", "--sort", "path", "NONUTF8_PARITY_TOK"],
+    );
+    assert_eq!(String::from_utf8_lossy(&healed.stdout), "src/alpha.rs\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn scratch_git_skip_orphan_lock_sweep_and_bom_no_encoding_parity() {
+    let env = TestEnv::new("scratch_skip_and_orphan_gc");
+    let scratch_repo = env.path("scratch_git_repo");
+    init_git_stub(&scratch_repo);
+    let pad =
+        "// scratch padding line for size floor verification\n".repeat(700);
+    for i in 0..10 {
+        write_tree(
+            &scratch_repo,
+            &[(
+                &format!("src/mod_{i:02}.rs"),
+                &format!("pub const SCRATCH_TOK_{i:02}: usize = {i};\n{pad}"),
+            )],
+        );
+    }
+
+    let default_cache = env.home.join(".cache/zrg/v2");
+    for env_key in ["TMPDIR", "TEMP", "TMP"] {
+        let out = env
+            .cmd_in(&scratch_repo)
+            .env_remove("ZRG_CACHE_DIR")
+            .env("ZRG_WATCH", "1")
+            .env("TMPDIR", "/nonexistent-scratch-a")
+            .env("TEMP", "/nonexistent-scratch-b")
+            .env("TMP", "/nonexistent-scratch-c")
+            .env(env_key, env.dir.path())
+            .args(["-l", "SCRATCH_TOK_03"])
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+    }
+    std::thread::sleep(Duration::from_millis(80));
+    assert!(
+        zidx_files(&default_cache).is_empty(),
+        "scratch .git checkout must not auto-index into default cache"
+    );
+
+    // Explicit `--index` on a scratch checkout IS honored.
+    let explicit = env
+        .cmd_in(&scratch_repo)
+        .env_remove("ZRG_CACHE_DIR")
+        .env("ZRG_WATCH", "0")
+        .env("TMPDIR", env.dir.path())
+        .args(["--index", "-l", "SCRATCH_TOK_03"])
+        .output()
+        .unwrap();
+    assert!(explicit.status.success());
+    assert_eq!(zidx_files(&default_cache).len(), 1);
+
+    // Orphaned `.lock` / `.err_dirs` / `.wlock` / `.wsock` without `.zidx` are swept by cache GC.
+    let orphan_stem = "0123456789abcdef0123456789abcdef";
+    let orphan_wstem = "fedcba9876543210fedcba9876543210";
+    for name in [
+        format!("{orphan_stem}.lock"),
+        format!("{orphan_stem}.err_dirs"),
+        format!("{orphan_wstem}.wlock"),
+        format!("{orphan_wstem}.wsock"),
+    ] {
+        fs::write(env.cache.join(name), b"").unwrap();
+    }
+    let live_repo = env.path("live_repo");
+    init_git_stub(&live_repo);
+    write_tree(&live_repo, &[("lib.rs", "pub fn live_gc_probe() {}\n")]);
+    assert!(
+        env.run_in(&live_repo, &["--no-watch", "--zrg-warm", "."])
+            .status
+            .success()
+    );
+    for ext in ["lock", "err_dirs"] {
+        assert!(
+            !env.cache.join(format!("{orphan_stem}.{ext}")).exists(),
+            "orphan .{ext} should be swept"
+        );
+    }
+    for ext in ["wlock", "wsock"] {
+        assert!(
+            !env.cache.join(format!("{orphan_wstem}.{ext}")).exists(),
+            "orphan .{ext} should be swept"
+        );
+    }
+
+    // `-E none` UTF-8 BOM large file stays byte-identical on the parallel slicer.
+    let bom_file = env.path("bom_large.log");
+    let mut bom_bytes = b"\xEF\xBB\xBFfirst_bom_line BOM_NEEDLE_77\n".to_vec();
+    bom_bytes.extend_from_slice(
+        &b"ordinary filler line without match\n".repeat(20_000),
+    );
+    bom_bytes.extend_from_slice(b"tail_bom_line BOM_NEEDLE_77\n");
+    fs::write(&bom_file, &bom_bytes).unwrap();
+    let bom_s = bom_file.to_str().unwrap();
+    let par = env.run_in(
+        env.dir.path(),
+        &["-E", "none", "-n", "-j4", "BOM_NEEDLE_77", bom_s],
+    );
+    let seq = env.run_in(
+        env.dir.path(),
+        &["-E", "none", "-n", "-j1", "BOM_NEEDLE_77", bom_s],
+    );
+    assert_eq!(
+        (par.status.code(), &par.stdout),
+        (seq.status.code(), &seq.stdout)
+    );
+}

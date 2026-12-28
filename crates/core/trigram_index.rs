@@ -102,8 +102,8 @@ impl std::hash::Hasher for FxHasher {
 type FxBuildHasher = std::hash::BuildHasherDefault<FxHasher>;
 type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
-pub(crate) const AUTO_INDEX_MIN_FILES: usize = 1_200;
-pub(crate) const AUTO_INDEX_MIN_BYTES: u64 = 16 * 1024 * 1024;
+pub(crate) const AUTO_INDEX_MIN_FILES: usize = 8;
+pub(crate) const AUTO_INDEX_MIN_BYTES: u64 = 256 * 1024;
 pub(crate) const AUTO_INDEX_MIN_MILLIS: u128 = 30;
 const REFRESH_DIRTY_THRESHOLD: usize = 64;
 
@@ -1288,14 +1288,16 @@ fn is_non_git_home_dot_tree_with_home(target: &Path, home: &Path) -> bool {
 }
 
 fn is_ephemeral_or_daemon_target(target: &Path) -> bool {
-    let in_tmpdir = zidx_vfs::is_under_tmpdir(target);
     is_hard_daemon_or_tmp_path(target)
-        || ((in_tmpdir
-            || zidx_vfs::to_slash_rel(target)
-                .is_some_and(|s| s.contains("/.cache/")))
-            && !(in_tmpdir && target.join(".git").exists()))
+        || zidx_vfs::is_scratch_path(target)
         || crate::proc_shared::user_home_dir()
             .is_some_and(|h| is_non_git_home_dot_tree_with_home(target, &h))
+}
+
+pub(super) fn should_skip_auto_scratch(target: &Path) -> bool {
+    is_hard_daemon_or_tmp_path(target)
+        || (std::env::var_os("ZRG_CACHE_DIR").is_none()
+            && is_ephemeral_or_daemon_target(target))
 }
 
 pub(crate) fn spawn_auto_index_for_roots(roots: &[(PathBuf, PathBuf)]) {
@@ -1314,7 +1316,9 @@ pub(crate) fn spawn_auto_index_for_roots(roots: &[(PathBuf, PathBuf)]) {
             continue;
         }
         if let Some(idx) = load_index(&target)
-            && ((idx.hdr.flags & HDR_FLAG_HAD_WALK_ERRORS) == 0
+            && ((idx.hdr.flags
+                & (HDR_FLAG_HAD_WALK_ERRORS | HDR_FLAG_HAS_NON_UTF8))
+                == 0
                 || !should_retry_walk_error_index(&target, &idx.idx_file))
         {
             continue;
@@ -1506,10 +1510,14 @@ fn ensure_forced_search_index(
         return Ok(());
     }
     let build_target = promote_to_enclosing_git_root(canon_root);
-    let disqualified = load_index(&build_target).is_some_and(|i| {
+    let skip_rebuild = load_index(&build_target).is_some_and(|i| {
         (i.hdr.flags & (HDR_FLAG_HAS_NON_UTF8 | HDR_FLAG_HAD_WALK_ERRORS)) != 0
+            && !zidx_vfs::should_retry_walk_error_index_now(
+                &build_target,
+                &i.idx_file,
+            )
     });
-    if !disqualified {
+    if !skip_rebuild {
         build_index_for_root_opts(
             &build_target,
             args.intra_file_threads(),
@@ -1780,7 +1788,10 @@ fn try_fused_dirfd_fastpath(
                 &sc.candidate_bits,
                 sc.hidden_excluded_bits.as_deref(),
             )?;
-            if should_spawn_watcher {
+            if should_spawn_watcher
+                && (qsc.args.index_mode() == IndexMode::Force
+                    || !should_skip_auto_scratch(qsc.idx_root))
+            {
                 watch_daemon::spawn_background_watcher(qsc.idx_root);
             }
             return Ok(FusedAttempt::Done(matched));
@@ -2168,7 +2179,10 @@ fn finalize_root_candidates(
             qsc.has_implicit,
         );
     }
-    if should_spawn_watcher {
+    if should_spawn_watcher
+        && (qsc.args.index_mode() == IndexMode::Force
+            || !should_skip_auto_scratch(qsc.idx_root))
+    {
         watch_daemon::spawn_background_watcher(qsc.idx_root);
     }
 

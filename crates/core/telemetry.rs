@@ -71,10 +71,11 @@ pub(crate) enum MissReason {
     MISS_GLOB_SKIP_DIR = 11,
     MISS_STALE_ZIDX = 12,
     MISS_HIDDEN_DOTGIT = 13,
+    MISS_NON_UTF8_FILENAME = 14,
 }
 pub(crate) use MissReason::*;
 
-const MISS_LABELS: [&str; 14] = [
+const MISS_LABELS: [&str; 15] = [
     "",
     "disabled",
     "multi_path",
@@ -89,6 +90,7 @@ const MISS_LABELS: [&str; 14] = [
     "glob_skip_dir",
     "stale_zidx",
     "hidden_dotgit",
+    "non_utf8_filename",
 ];
 
 static ENGINE_PATH: AtomicU8 = AtomicU8::new(PATH_UNSET as u8);

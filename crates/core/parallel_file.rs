@@ -275,18 +275,46 @@ thread_local! {
     };
 }
 
+struct ReadBufsGuard(ReadBufs);
+
+impl std::ops::Deref for ReadBufsGuard {
+    type Target = ReadBufs;
+
+    #[inline]
+    fn deref(&self) -> &ReadBufs {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for ReadBufsGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ReadBufs {
+        &mut self.0
+    }
+}
+
+impl Drop for ReadBufsGuard {
+    #[inline]
+    fn drop(&mut self) {
+        READ_BUFS.set(std::mem::take(&mut self.0));
+    }
+}
+
+fn take_read_bufs(slot_len: usize) -> ReadBufsGuard {
+    let mut bufs = ReadBufsGuard(READ_BUFS.take());
+    if bufs.slot.len() < slot_len {
+        bufs.slot = vec![0u8; slot_len];
+    }
+    bufs
+}
+
 /// Lends this thread's buffers to `f` with `slot` at least `slot_len` long.
 fn with_read_bufs<R>(
     slot_len: usize,
     f: impl FnOnce(&mut ReadBufs) -> R,
 ) -> R {
-    let mut bufs = READ_BUFS.take();
-    if bufs.slot.len() < slot_len {
-        bufs.slot = vec![0u8; slot_len];
-    }
-    let out = f(&mut bufs);
-    READ_BUFS.set(bufs);
-    out
+    let mut bufs = take_read_bufs(slot_len);
+    f(&mut bufs)
 }
 
 /// Chunk size for a file: a quarter of L2, so that the search, NUL check and
@@ -1005,16 +1033,14 @@ where
 
     // Look at the first 64 KiB alone so implicit binary files quit before
     // allocating chunk tables, waking helpers, or requesting readahead.
-    let mut main_bufs = READ_BUFS.take();
-    if main_bufs.slot.len() < slot_len {
-        main_bufs.slot = vec![0u8; slot_len];
-    }
+    let mut main_bufs = take_read_bufs(slot_len);
     let head_cap = file_len.min(BINARY_HEADER_CHECK as u64) as usize;
     let first_n = pread_full(file, &mut main_bufs.slot[..head_cap], 0)?;
     let head = &main_bufs.slot[..first_n];
-    if head.starts_with(b"\xEF\xBB\xBF")
-        || head.starts_with(b"\xFF\xFE")
-        || head.starts_with(b"\xFE\xFF")
+    if !args.encoding_is_disabled()
+        && (head.starts_with(b"\xEF\xBB\xBF")
+            || head.starts_with(b"\xFF\xFE")
+            || head.starts_with(b"\xFE\xFF"))
     {
         return Ok(ScanOutcome::FallbackSeq);
     }
@@ -1195,7 +1221,7 @@ where
             );
         });
     }
-    READ_BUFS.set(main_bufs);
+    drop(main_bufs);
 
     if fallback_to_seq.load(Ordering::Relaxed) {
         return Ok(ScanOutcome::FallbackSeq);

@@ -22,11 +22,11 @@ rg -n -i 'fatal|panic|segfault|oom|deadlock|corrupt|timeout|abort' app.log
   ```bash
   zrg --audit-agents
   ```
-- Pre-build the out-of-repo `.zidx` trigram catalog (`~/.cache/zrg/v2`) once so search #1 is already ~1 ms (only pass `--zrg-warm` when `zrg` is present):
+- Pre-build the out-of-repo `.zidx` (`ZRGIDX10`) trigram catalog (`~/.cache/zrg/v2` on Unix, `%LOCALAPPDATA%\zrg\v2` on Windows) once so search #1 is already ~1 ms (only pass `--zrg-warm` when `zrg` is present):
   ```bash
   zrg --zrg-warm /path/to/repo
   ```
-- On Linux, `zrg` spawns an ephemeral `inotify` watcher that keeps `.zidx` live across edits and exits after 15 minutes of idle. Pass `--no-watch` or `ZRG_WATCH=0` in disposable containers.
+- On Linux (`inotify`) and macOS (`FSEvents`), `zrg` spawns an ephemeral file watcher that keeps `.zidx` live across edits and exits after 15 minutes of idle. Pass `--no-watch` or `ZRG_WATCH=0` in disposable containers.
 
 ## 3. Respect the umbrella crawl guard
 

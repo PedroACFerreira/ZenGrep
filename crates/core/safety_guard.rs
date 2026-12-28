@@ -82,7 +82,10 @@ pub(crate) fn hides_remote_changes(fd: libc::c_int) -> bool {
 
 const STATIC_UMBRELLA_DIRS: &[&str] = &[
     "/",
+    "/dev",
     "/home",
+    "/proc",
+    "/sys",
     "/Users",
     "/Volumes",
     "/media",
@@ -168,8 +171,11 @@ fn lexical_umbrella_list() -> &'static [String] {
     static LEX: OnceLock<Box<[String]>> = OnceLock::new();
     LEX.get_or_init(|| {
         let mut v: Vec<String> =
-            Vec::with_capacity(STATIC_UMBRELLA_DIRS.len() + 14);
+            Vec::with_capacity(STATIC_UMBRELLA_DIRS.len() + 38);
         v.extend(STATIC_UMBRELLA_DIRS.iter().map(|&d| d.to_owned()));
+        for d in b'c'..=b'z' {
+            v.push(format!("/mnt/{}", d as char));
+        }
         if let Some(home) = crate::proc_shared::user_home_dir() {
             push_home_lexical(&mut v, &home);
         }
@@ -253,9 +259,18 @@ fn is_deep_project_under_home(key: &str) -> bool {
 }
 
 #[inline]
+fn is_wsl_drive_mount(key: &str) -> bool {
+    key.strip_prefix("/mnt/").is_some_and(|r| {
+        r.len() == 1
+            && matches!(r.as_bytes()[0].to_ascii_lowercase(), b'c'..=b'z')
+    })
+}
+
+#[inline]
 fn is_umbrella_key(key: &str) -> bool {
     is_windows_drive_root(key)
         || is_windows_users_root(key)
+        || is_wsl_drive_mount(key)
         || matches!(
             key,
             "/private" | "/System/Volumes/Data" | "/System/Volumes/Data/Users"
@@ -422,6 +437,11 @@ mod tests {
         assert!(is_umbrella_key(&lexical_dir_key(Path::new(r"c:\users"))));
         assert!(is_umbrella_key("/System/Volumes/Data/Users"));
         assert!(is_umbrella_key("/private"));
+        for sys_root in ["/proc", "/sys", "/dev", "/mnt/c", "/mnt/z", "/mnt/D"]
+        {
+            assert!(is_umbrella_key(sys_root), "{sys_root}");
+        }
+        assert!(!is_umbrella_key("/mnt/c/Users/alice/proj"));
 
         #[cfg(unix)]
         {

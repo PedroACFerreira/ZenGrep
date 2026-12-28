@@ -724,6 +724,7 @@ pub fn is_windows_device_or_pipe_path(path: &Path) -> bool {
 pub(crate) fn open_safe_file(
     path: &Path,
     allow_symlink: bool,
+    check_writable_mode: bool,
     max_len: Option<u64>,
 ) -> io::Result<File> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -797,7 +798,8 @@ pub(crate) fn open_safe_file(
     }
     if (is_sym && md.uid() != euid && md.uid() != 0)
         || !uid_trusted(md.uid(), true)
-        || file_mode_untrusted_writable(&md, euid, p_setgid)
+        || (check_writable_mode
+            && file_mode_untrusted_writable(&md, euid, p_setgid))
     {
         return Err(io::Error::new(
             ErrorKind::PermissionDenied,
@@ -811,6 +813,7 @@ pub(crate) fn open_safe_file(
 pub(crate) fn open_safe_file(
     path: &Path,
     allow_symlink: bool,
+    _check_writable_mode: bool,
     max_len: Option<u64>,
 ) -> io::Result<File> {
     if is_windows_device_or_pipe_path(path) {
@@ -839,11 +842,11 @@ pub(crate) fn open_safe_file(
 
 #[doc(hidden)]
 pub fn open_safe_ignore_file(path: &Path) -> io::Result<File> {
-    open_safe_file(path, true, None)
+    open_safe_file(path, true, false, None)
 }
 
 pub(crate) fn read_bounded_git_meta(path: &Path) -> io::Result<String> {
-    let f = open_safe_file(path, false, Some(4096))?;
+    let f = open_safe_file(path, false, true, Some(4096))?;
     let mut s = String::new();
     io::Read::take(f, 4096).read_to_string(&mut s)?;
     Ok(s)

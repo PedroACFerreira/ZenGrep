@@ -287,6 +287,12 @@ impl OsRepoWatch {
             let n = unsafe {
                 libc::read(self.poll_fd(), raw.as_mut_ptr().cast(), raw.len())
             };
+            if n < 0
+                && io::Error::last_os_error().raw_os_error()
+                    == Some(libc::EINTR)
+            {
+                continue;
+            }
             if n <= 0 {
                 break;
             }
@@ -441,9 +447,19 @@ unsafe extern "C" {
 }
 
 #[cfg(target_os = "macos")]
+const MAC_MAX_QUEUED_FSEVENTS: usize = 65_536;
+
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct MacQueue {
+    evs: Vec<(Box<[u8]>, u32)>,
+    overflow: bool,
+}
+
+#[cfg(target_os = "macos")]
 struct MacSink {
     tx: OwnedFd,
-    evs: Mutex<Vec<(Box<[u8]>, u32)>>,
+    q: Mutex<MacQueue>,
 }
 
 #[cfg(target_os = "macos")]
@@ -455,23 +471,46 @@ extern "C" fn on_fsevents(
     fls: *const u32,
     _: *const u64,
 ) {
-    let sink = unsafe { &*info.cast::<MacSink>() };
-    let ps =
-        unsafe { std::slice::from_raw_parts(ps.cast::<*const c_char>(), n) };
-    let fls = unsafe { std::slice::from_raw_parts(fls, n) };
-    let mut q = sink.evs.lock().unwrap();
-    let wake = q.is_empty() && n > 0;
-    for (&p, &fl) in ps.iter().zip(fls) {
-        let b = unsafe { CStr::from_ptr(p) }.to_bytes();
-        let b = b.strip_suffix(b"/").filter(|h| !h.is_empty()).unwrap_or(b);
-        q.push((Box::from(b), fl));
-    }
-    drop(q);
-    if wake {
-        let _ = unsafe {
-            libc::write(sink.tx.as_raw_fd(), [1u8].as_ptr().cast(), 1)
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if info.is_null() || (n > 0 && (ps.is_null() || fls.is_null())) {
+            return;
+        }
+        let sink = unsafe { &*info.cast::<MacSink>() };
+        let ps = unsafe {
+            std::slice::from_raw_parts(ps.cast::<*const c_char>(), n)
         };
-    }
+        let fls = unsafe { std::slice::from_raw_parts(fls, n) };
+        let mut q = sink.q.lock().unwrap_or_else(|e| e.into_inner());
+        let wake = q.evs.is_empty() && !q.overflow && n > 0;
+        for (&p, &fl) in ps.iter().zip(fls) {
+            if q.evs.len() >= MAC_MAX_QUEUED_FSEVENTS {
+                q.overflow = true;
+                break;
+            }
+            if !p.is_null() {
+                let b = unsafe { CStr::from_ptr(p) }.to_bytes();
+                let b = b
+                    .strip_suffix(b"/")
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or(b);
+                q.evs.push((Box::from(b), fl));
+            }
+        }
+        drop(q);
+        if wake {
+            loop {
+                let r = unsafe {
+                    libc::write(sink.tx.as_raw_fd(), [1u8].as_ptr().cast(), 1)
+                };
+                if r >= 0
+                    || io::Error::last_os_error().raw_os_error()
+                        != Some(libc::EINTR)
+                {
+                    break;
+                }
+            }
+        }
+    }));
 }
 
 #[cfg(target_os = "macos")]
@@ -546,14 +585,27 @@ fn start_fsevents(
         return None;
     }
     let (rx, tx) = unsafe {
-        for fd in fds {
-            libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-            libc::fcntl(fd, libc::F_SETFL, libc::O_NONBLOCK);
-        }
         (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
     };
-    let sink =
-        Box::into_raw(Box::new(MacSink { tx, evs: Mutex::new(vec![]) }));
+    for fd in [rx.as_raw_fd(), tx.as_raw_fd()] {
+        let fd_fl = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        let st_fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if fd_fl < 0
+            || st_fl < 0
+            || unsafe {
+                libc::fcntl(fd, libc::F_SETFD, fd_fl | libc::FD_CLOEXEC)
+            } < 0
+            || unsafe {
+                libc::fcntl(fd, libc::F_SETFL, st_fl | libc::O_NONBLOCK)
+            } < 0
+        {
+            return None;
+        }
+    }
+    let sink = Box::into_raw(Box::new(MacSink {
+        tx,
+        q: Mutex::new(MacQueue::default()),
+    }));
     let null = std::ptr::null_mut();
     let ctx =
         FsCtx { version: 0, info: sink.cast(), cb: [std::ptr::null(); 3] };
@@ -738,12 +790,33 @@ impl OsRepoWatch {
             unsafe { FSEventStreamFlushSync(self.stream) };
         }
         let mut tmp = [0u8; 64];
-        while unsafe {
-            libc::read(self.poll_fd(), tmp.as_mut_ptr().cast(), 64)
-        } > 0
-        {}
-        let batch =
-            std::mem::take(&mut *unsafe { &*self.sink }.evs.lock().unwrap());
+        loop {
+            let n = unsafe {
+                libc::read(self.poll_fd(), tmp.as_mut_ptr().cast(), 64)
+            };
+            if n > 0 {
+                continue;
+            }
+            if n < 0
+                && io::Error::last_os_error().raw_os_error()
+                    == Some(libc::EINTR)
+            {
+                continue;
+            }
+            break;
+        }
+        let (batch, overflow) = {
+            let mut q = unsafe { &*self.sink }
+                .q
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let ov = std::mem::replace(&mut q.overflow, false);
+            (std::mem::take(&mut q.evs), ov)
+        };
+        if overflow {
+            *inv = true;
+            return;
+        }
         for (raw, fl) in batch {
             if (fl & FSEVENT_FLAG_RESCAN_OR_ROOT_MASK) != 0 {
                 return *inv = true;

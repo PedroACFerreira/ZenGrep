@@ -15,6 +15,7 @@ mod messages;
 #[cfg_attr(windows, macro_use)]
 mod search;
 
+mod agent_bench;
 mod agent_tools;
 mod doctor;
 mod flags;
@@ -113,7 +114,7 @@ fn run_agent_tool_special(
             Ok((agent_tools::run_audit_agents_cli(fix)?, 0))
         }
         (SpecialMode::ZrgBench, Some(trailing)) => {
-            agent_tools::run_bench_cli(&trailing)
+            agent_bench::run_bench_cli(&trailing)
         }
         (SpecialMode::ZrgBench, None) => {
             let filtered = filtered_argv();
@@ -133,14 +134,14 @@ fn run_agent_tool_special(
                         })
                     }
                 });
-            agent_tools::run_builtin_bench(pos_dir.as_deref())
+            agent_bench::run_builtin_bench(pos_dir.as_deref())
         }
         (SpecialMode::ZrgUnwireAgents, _) => {
             Ok((agent_tools::run_unwire_agents_cli()?, 0))
         }
         (SpecialMode::ZrgVerify, trailing_opt) => {
             let fwd = trailing_opt.unwrap_or_else(filtered_argv);
-            Ok((String::new(), agent_tools::run_verify_challenge(&fwd)?))
+            Ok((String::new(), agent_bench::run_verify_challenge(&fwd)?))
         }
         _ => unreachable!(),
     }
@@ -421,10 +422,9 @@ fn maybe_spawn_auto_index(
     bytes_est: u64,
     started_at: std::time::Instant,
 ) {
-    if (files_count >= trigram_index::AUTO_INDEX_MIN_FILES
-        || bytes_est >= trigram_index::AUTO_INDEX_MIN_BYTES
-        || started_at.elapsed().as_millis()
-            >= trigram_index::AUTO_INDEX_MIN_MILLIS)
+    if started_at.elapsed().as_millis() >= trigram_index::AUTO_INDEX_MIN_MILLIS
+        && (files_count >= trigram_index::AUTO_INDEX_MIN_FILES
+            || bytes_est >= trigram_index::AUTO_INDEX_MIN_BYTES)
         && let Some(roots) = resolve_roots()
     {
         trigram_index::spawn_auto_index_for_roots(&roots);
@@ -575,6 +575,7 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     let matched = AtomicBool::new(false);
     let searched = AtomicBool::new(false);
     let files_count = AtomicUsize::new(0);
+    let bytes_est = std::sync::atomic::AtomicU64::new(0);
     let need_auto_index_check = trigram_index::AUTO_INDEX_MIN_FILES
         < usize::MAX
         && args.eligible_index_targets().is_some();
@@ -613,15 +614,17 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     args.walk_builder()?.build_parallel().run(|| {
         let (bufwtr, stats, matched, searched) =
             (&bufwtr, &stats, &matched, &searched);
-        let (files_count, quit_flag, haystack_builder) =
-            (&files_count, &quit_flag, &haystack_builder);
+        let (files_count, bytes_est, quit_flag, haystack_builder) =
+            (&files_count, &bytes_est, &quit_flag, &haystack_builder);
         let (gnu_ordered_chunks, gnu_seq) = (&gnu_ordered_chunks, &gnu_seq);
 
         struct WorkerFlushGuard<'a> {
             searcher: crate::search::SearchWorker<termcolor::Buffer>,
             bufwtr: &'a termcolor::BufferWriter,
             files_count: &'a AtomicUsize,
+            bytes_est: &'a std::sync::atomic::AtomicU64,
             local_files: usize,
+            local_bytes: u64,
             gnu_det_order: bool,
         }
         impl Drop for WorkerFlushGuard<'_> {
@@ -629,6 +632,10 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
                 if self.local_files > 0 {
                     self.files_count
                         .fetch_add(self.local_files, Ordering::Relaxed);
+                }
+                if self.local_bytes > 0 {
+                    self.bytes_est
+                        .fetch_add(self.local_bytes, Ordering::Relaxed);
                 }
                 if !self.gnu_det_order
                     && let Err(err) = search::flush_buffer_writer(
@@ -645,7 +652,9 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
             searcher: searcher.clone(),
             bufwtr,
             files_count,
+            bytes_est,
             local_files: 0,
+            local_bytes: 0,
             gnu_det_order,
         };
         let mut local_searched = false;
@@ -697,6 +706,16 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
             }
             if need_auto_index_check {
                 guard.local_files += 1;
+                if guard.local_files < trigram_index::AUTO_INDEX_MIN_FILES
+                    && guard.local_bytes < trigram_index::AUTO_INDEX_MIN_BYTES
+                    && files_count.load(Ordering::Relaxed)
+                        < trigram_index::AUTO_INDEX_MIN_FILES
+                {
+                    guard.local_bytes = guard.local_bytes.saturating_add(
+                        std::fs::symlink_metadata(haystack.path())
+                            .map_or(0, |m| m.len()),
+                    );
+                }
                 if guard.local_files >= 64 {
                     files_count
                         .fetch_add(guard.local_files, Ordering::Relaxed);
@@ -836,7 +855,7 @@ fn search_parallel(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     maybe_spawn_auto_index(
         || args.eligible_index_roots(),
         files_count.load(Ordering::Relaxed),
-        0,
+        bytes_est.load(Ordering::Relaxed),
         started_at,
     );
     Ok(matched.load(Ordering::SeqCst))

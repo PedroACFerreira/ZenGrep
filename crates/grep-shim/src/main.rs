@@ -2,8 +2,8 @@
 Portable zero-dependency `grep` / `egrep` / `fgrep` accelerator shim for ZenGrep (`zrg`).
 
 Invariants:
-1. `--version` / `-V` / `--help`, `stdin` filters, `/proc|/sys|/dev`, non-recursive dirs,
-   and GNU-only flags/regexes delegate untouched to the system `grep`.
+1. `--version` / `-V` / `--help`, interactive TTY `stdin`, `/proc|/sys|/dev`, non-recursive dirs,
+   `< 64 KiB` single files, and GNU-only flags/regexes delegate untouched to the system `grep`.
 2. Zero hardcoded user paths & loop immunity via `(dev, ino)`, `SHIM_BINARY_MARKER`,
    root-owned `/usr/bin/grep` fast path, and `ZRG_SHIM_DEPTH <= 2`.
 */
@@ -12,15 +12,13 @@ use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::hint::black_box;
-#[cfg(unix)]
-use std::io::Read;
-use std::io::Write;
+use std::io::{Read, Write};
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
-use std::os::unix::process::CommandExt;
+use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[rustfmt::skip]
@@ -187,10 +185,27 @@ fn is_trusted_sibling_zrg(cand: &Path, self_exe: &Path, self_id: Option<&FileId>
 }
 
 #[cfg(unix)]
-const SHIM_PROBE_MAGIC: &[u8; 8] = b"ZRGPRB01";
+const SHIM_PROBE_MAGIC: &[u8; 8] = b"ZRGPRB02";
+#[cfg(unix)]
+const SHIM_PROBE_SLOTS: usize = 8;
+#[cfg(unix)]
+const SHIM_PROBE_SLOT_LEN: usize = 48;
+#[cfg(unix)]
+const SHIM_PROBE_FILE_LEN: usize = 8 + SHIM_PROBE_SLOTS * SHIM_PROBE_SLOT_LEN;
+#[cfg(unix)]
+const PROBE_PRESENT: u8 = 0b0001;
+#[cfg(unix)]
+const PROBE_VALID_ZRG: u8 = 0b0010;
+#[cfg(unix)]
+const PROBE_PCRE2_KNOWN: u8 = 0b0100;
+#[cfg(unix)]
+const PROBE_HAS_PCRE2: u8 = 0b1000;
 
 #[cfg(unix)]
 fn shim_zrg_probe_cache_path() -> Option<PathBuf> {
+    if let Some(dir) = proc_shared::safe_non_tmp_env_dir("ZRG_CACHE_DIR") {
+        return Some(dir.join(".shim_zrg_probe"));
+    }
     let base = proc_shared::safe_non_tmp_env_dir("XDG_CACHE_HOME").or_else(|| {
         proc_shared::user_home_dir()
             .and_then(|h| proc_shared::normalize_safe_non_tmp_abs_path(&h.join(".cache")))
@@ -199,68 +214,127 @@ fn shim_zrg_probe_cache_path() -> Option<PathBuf> {
 }
 
 #[cfg(unix)]
-fn read_zrg_pcre2_probe_cache(cand: &Path) -> Option<bool> {
-    let md = fs::metadata(cand).ok()?;
-    let path = shim_zrg_probe_cache_path()?;
-    let mut f = proc_shared::open_owned_regular(&path, Some(64))?;
-    let mut buf = [0u8; 64];
-    f.read_exact(&mut buf).ok()?;
-    if &buf[..8] != SHIM_PROBE_MAGIC || buf[48] > 1 {
-        return None;
-    }
-    let u64_at = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
-    let i64_at = |o: usize| i64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
-    (u64_at(8) == md.dev()
-        && u64_at(16) == md.ino()
-        && u64_at(24) == md.len()
-        && i64_at(32) == md.mtime()
-        && i64_at(40) == md.mtime_nsec())
-    .then_some(buf[48] != 0)
+#[derive(Default)]
+struct ZrgProbeCache {
+    table: Option<Option<[u8; SHIM_PROBE_FILE_LEN]>>,
 }
 
+#[cfg(not(unix))]
+#[derive(Default)]
+struct ZrgProbeCache;
+
 #[cfg(unix)]
-fn write_zrg_pcre2_probe_cache(cand: &Path, lacks_pcre2: bool) {
-    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
-    let (Ok(md), Some(path)) = (fs::metadata(cand), shim_zrg_probe_cache_path()) else {
-        return;
-    };
-    let Some(parent) = path.parent() else { return };
-    if !parent.is_dir() {
-        let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
+impl ZrgProbeCache {
+    fn load_at(path: &Path) -> Option<[u8; SHIM_PROBE_FILE_LEN]> {
+        let mut f = proc_shared::open_owned_regular(path, Some(SHIM_PROBE_FILE_LEN as u64))?;
+        let mut buf = [0u8; SHIM_PROBE_FILE_LEN];
+        f.read_exact(&mut buf).ok()?;
+        (&buf[..8] == SHIM_PROBE_MAGIC).then_some(buf)
     }
-    let euid = unsafe { libc::geteuid() };
-    if !fs::symlink_metadata(parent)
-        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && m.uid() == euid)
-    {
-        return;
-    }
-    let mut buf = [0u8; 64];
-    buf[..8].copy_from_slice(SHIM_PROBE_MAGIC);
-    buf[8..16].copy_from_slice(&md.dev().to_le_bytes());
-    buf[16..24].copy_from_slice(&md.ino().to_le_bytes());
-    buf[24..32].copy_from_slice(&md.len().to_le_bytes());
-    buf[32..40].copy_from_slice(&md.mtime().to_le_bytes());
-    buf[40..48].copy_from_slice(&md.mtime_nsec().to_le_bytes());
-    buf[48] = u8::from(lacks_pcre2);
-    let tmp = parent.join(format!(".shim_zrg_probe.tmp.{}", std::process::id()));
-    let Ok(mut f) = fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(&tmp)
-    else {
-        return;
-    };
-    if f.write_all(&buf).is_ok() {
-        drop(f);
-        if fs::rename(&tmp, &path).is_err() {
-            let _ = fs::remove_file(&tmp);
+
+    fn lookup_in(buf: &[u8; SHIM_PROBE_FILE_LEN], md: &fs::Metadata) -> Option<u8> {
+        let u64_at = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+        let i64_at = |o: usize| i64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+        for slot in 0..SHIM_PROBE_SLOTS {
+            let b = 8 + slot * SHIM_PROBE_SLOT_LEN;
+            let flags = buf[b + 40];
+            if (flags & PROBE_PRESENT) == 0
+                || (flags & !0b1111) != 0
+                || buf[b + 41..b + 48] != [0u8; 7]
+            {
+                continue;
+            }
+            if u64_at(b) == md.dev()
+                && u64_at(b + 8) == md.ino()
+                && u64_at(b + 16) == md.len()
+                && i64_at(b + 24) == md.mtime()
+                && i64_at(b + 32) == md.mtime_nsec()
+            {
+                return Some(flags);
+            }
         }
-    } else {
-        drop(f);
+        None
+    }
+
+    fn lookup(&mut self, md: &fs::Metadata) -> Option<u8> {
+        let tbl = self
+            .table
+            .get_or_insert_with(|| shim_zrg_probe_cache_path().and_then(|p| Self::load_at(&p)));
+        Self::lookup_in(tbl.as_ref()?, md)
+    }
+
+    fn store_at(
+        path: &Path,
+        prev: Option<[u8; SHIM_PROBE_FILE_LEN]>,
+        md: &fs::Metadata,
+        flags: u8,
+    ) -> Option<[u8; SHIM_PROBE_FILE_LEN]> {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+        let parent = path.parent()?;
+        if !parent.is_dir() {
+            let _ = fs::DirBuilder::new().recursive(true).mode(0o700).create(parent);
+        }
+        let euid = unsafe { libc::geteuid() };
+        if !fs::symlink_metadata(parent)
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && m.uid() == euid)
+        {
+            return None;
+        }
+        let mut buf = prev.or_else(|| Self::load_at(path)).unwrap_or_else(|| {
+            let mut z = [0u8; SHIM_PROBE_FILE_LEN];
+            z[..8].copy_from_slice(SHIM_PROBE_MAGIC);
+            z
+        });
+        let u64_at = |s: &[u8], o: usize| u64::from_le_bytes(s[o..o + 8].try_into().unwrap());
+        let mut replace_slot = SHIM_PROBE_SLOTS - 1;
+        for slot in 0..SHIM_PROBE_SLOTS {
+            let b = 8 + slot * SHIM_PROBE_SLOT_LEN;
+            if (buf[b + 40] & PROBE_PRESENT) == 0
+                || (u64_at(&buf, b) == md.dev() && u64_at(&buf, b + 8) == md.ino())
+            {
+                replace_slot = slot;
+                break;
+            }
+        }
+        if replace_slot > 0 {
+            buf.copy_within(8..8 + replace_slot * SHIM_PROBE_SLOT_LEN, 8 + SHIM_PROBE_SLOT_LEN);
+        }
+        buf[8..16].copy_from_slice(&md.dev().to_le_bytes());
+        buf[16..24].copy_from_slice(&md.ino().to_le_bytes());
+        buf[24..32].copy_from_slice(&md.len().to_le_bytes());
+        buf[32..40].copy_from_slice(&md.mtime().to_le_bytes());
+        buf[40..48].copy_from_slice(&md.mtime_nsec().to_le_bytes());
+        buf[48] = flags;
+        buf[49..56].fill(0);
+        let tmp = parent.join(format!(".shim_zrg_probe.tmp.{}", std::process::id()));
+        let Ok(mut f) = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(&tmp)
+        else {
+            return None;
+        };
+        if f.write_all(&buf).is_ok() {
+            drop(f);
+            if fs::rename(&tmp, path).is_ok() {
+                return Some(buf);
+            }
+        } else {
+            drop(f);
+        }
         let _ = fs::remove_file(&tmp);
+        None
+    }
+
+    fn store(&mut self, md: &fs::Metadata, flags: u8) {
+        let Some(path) = shim_zrg_probe_cache_path() else { return };
+        let prev = self.table.and_then(|t| t);
+        if let Some(updated) = Self::store_at(&path, prev, md, flags) {
+            self.table = Some(Some(updated));
+        }
     }
 }
 
@@ -270,34 +344,79 @@ fn probe_zrg_bin(
     self_id: Option<&FileId>,
     sib_exe: Option<&Path>,
     check_pcre2: bool,
+    cache: &mut ZrgProbeCache,
 ) -> Option<bool> {
     const PCRE2_MSG: &[u8] = b"PCRE2 is not available in this build of ripgrep";
     // XOR-mask at compile time so `zrg-grep-shim` never embeds `ZRG_CORE_RELEASE_BINARY_MKR_V01` in `.rodata`.
     const CORE: [u8; 31] = xor_bytes(b"ZRG_CORE_RELEASE_BINARY_MKR_V01", 0x5a);
 
+    if has_shim_path(cand) {
+        return None;
+    }
+    #[cfg(unix)]
+    let md = {
+        let m = fs::metadata(cand).ok().filter(|m| m.is_file())?;
+        if same_file_id(self_id, m.dev(), m.ino()) {
+            return None;
+        }
+        if let Some(flags) = cache.lookup(&m) {
+            if (flags & PROBE_VALID_ZRG) == 0 {
+                return None;
+            }
+            if !check_pcre2 {
+                return Some(false);
+            }
+            if (flags & PROBE_PCRE2_KNOWN) != 0 {
+                return Some((flags & PROBE_HAS_PCRE2) == 0);
+            }
+        }
+        m
+    };
+    #[cfg(not(unix))]
+    {
+        let _ = cache;
+        if !is_distinct_regular_file(cand, self_id) {
+            return None;
+        }
+    }
+
     if sib_exe.is_some_and(|exe| is_trusted_sibling_zrg(cand, exe, self_id)) {
         if !check_pcre2 {
             return Some(false);
         }
-        #[cfg(unix)]
-        if let Some(cached) = read_zrg_pcre2_probe_cache(cand) {
-            return Some(cached);
-        }
         let lacks_pcre2 = scan_markers(cand, &[PCRE2_MSG], 8 << 20, 0b1, 0) != 0;
         #[cfg(unix)]
-        write_zrg_pcre2_probe_cache(cand, lacks_pcre2);
+        cache.store(
+            &md,
+            PROBE_PRESENT
+                | PROBE_VALID_ZRG
+                | PROBE_PCRE2_KNOWN
+                | if lacks_pcre2 { 0 } else { PROBE_HAS_PCRE2 },
+        );
         return Some(lacks_pcre2);
     }
-    if !is_distinct_regular_file(cand, self_id) || has_shim_path(cand) {
-        return None;
-    }
     let ((shim, legacy), core) = (shim_needles(), unmask(&CORE, 0x5a));
+    #[cfg(unix)]
+    let hits = scan_markers(cand, &[&shim, &legacy, &core, PCRE2_MSG], 8 << 20, 0b0011, 0b1100);
+    #[cfg(not(unix))]
     let hits = if check_pcre2 {
         scan_markers(cand, &[&shim, &legacy, &core, PCRE2_MSG], 8 << 20, 0b0011, 0b1100)
     } else {
         scan_markers(cand, &[&shim, &legacy, &core], 8 << 20, 0b0011, 0b0100)
     };
-    ((hits & 0b0011) == 0 && (hits & 0b0100) != 0).then_some((hits & 0b1000) != 0)
+    let valid = (hits & 0b0011) == 0 && (hits & 0b0100) != 0;
+    let lacks_pcre2 = (hits & 0b1000) != 0;
+    #[cfg(unix)]
+    cache.store(
+        &md,
+        PROBE_PRESENT
+            | if valid {
+                PROBE_VALID_ZRG | PROBE_PCRE2_KNOWN | if lacks_pcre2 { 0 } else { PROBE_HAS_PCRE2 }
+            } else {
+                0
+            },
+    );
+    valid.then_some(check_pcre2 && lacks_pcre2)
 }
 
 fn find_in_dirs<T>(
@@ -322,8 +441,9 @@ fn resolve_zrg_bin(
     self_id: Option<&FileId>,
     check_pcre2: bool,
 ) -> Option<(PathBuf, bool)> {
-    let probe = |c: &Path, sib: Option<&Path>| {
-        probe_zrg_bin(c, self_id, sib, check_pcre2).map(|np| (c.to_path_buf(), np))
+    let mut cache = ZrgProbeCache::default();
+    let mut probe = |c: &Path, sib: Option<&Path>| {
+        probe_zrg_bin(c, self_id, sib, check_pcre2, &mut cache).map(|np| (c.to_path_buf(), np))
     };
     if let Some(hit) = env::var_os("ZRG_BIN")
         .map(PathBuf::from)
@@ -456,12 +576,21 @@ static PRE_RT_STDIO_INIT: extern "C" fn() = capture_pre_rt_stdio;
 
 #[cfg(unix)]
 fn has_closed_stdio_fd() -> bool {
-    let bits = PRE_RT_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
-    (bits & 0b110) != 0
-        || unsafe {
+    let closed = (PRE_RT_FLAGS.load(std::sync::atomic::Ordering::Relaxed) & 0b110) != 0;
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+    )))]
+    if !closed {
+        return unsafe {
             libc::fcntl(libc::STDIN_FILENO, libc::F_GETFD) < 0
                 || libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFD) < 0
-        }
+        };
+    }
+    closed
 }
 
 #[cfg(windows)]
@@ -970,6 +1099,170 @@ fn has_unclosed_glob_bracket(g: &str) -> bool {
     scan_outside_brackets(g, true, |_| false)
 }
 
+fn parse_bounded_interval(pat: &str, start: usize, close: &[u8]) -> Option<(usize, usize)> {
+    let (b, n) = (pat.as_bytes(), pat.len());
+    let bound = |idx: &mut usize| -> Option<u32> {
+        let st = *idx;
+        while *idx < n && b[*idx].is_ascii_digit() {
+            *idx += 1;
+        }
+        pat[st..*idx].parse::<u32>().ok().filter(|&v| v <= 255)
+    };
+    let mut j = start;
+    let d1 = bound(&mut j)?;
+    if b.get(j) == Some(&b',') {
+        j += 1;
+        if b.get(j).is_some_and(u8::is_ascii_digit) && d1 > bound(&mut j)? {
+            return None;
+        }
+    }
+    (b.get(j..j + close.len()) == Some(close)).then_some((j, j + close.len()))
+}
+
+/// Rewrites PCRE2 `\d` -> `[0-9]` and `\D` -> `[^0-9]` (and safe class `\d` -> `0-9`) to match
+/// GNU `grep 3.12`'s `PCRE2_EXTRA_ASCII_BSD` behavior even in UTF-8 / `(*UCP)` modes.
+fn rewrite_pcre2_ascii_digits(pat: &str) -> Option<String> {
+    if !pat.contains(r"\d") && !pat.contains(r"\D") {
+        return Some(pat.to_owned());
+    }
+    if pat.contains('#') && (pat.contains("(*EXTENDED") || pat.contains("(?")) {
+        // Bail if free-spacing `x` might be enabled alongside `#` line-end comments.
+        let pb = pat.as_bytes();
+        let mut k = 0;
+        while let Some(rel) = pat[k..].find("(?") {
+            let p = k + rel + 2;
+            if pb.get(p) != Some(&b'#') {
+                let end = pat[p..].find([')', ':']).map_or(pb.len(), |r| p + r);
+                if pat[p..end].contains('x') {
+                    return None;
+                }
+            }
+            k = p;
+        }
+        if pat.contains("(*EXTENDED") {
+            return None;
+        }
+    }
+    let (b, n, mut i) = (pat.as_bytes(), pat.len(), 0usize);
+    let mut out = String::with_capacity(n + 8);
+    while i < n {
+        match b[i] {
+            b'\\' => {
+                let &esc = b.get(i + 1)?;
+                match esc {
+                    b'Q' => match pat[i + 2..].find(r"\E") {
+                        Some(rel) => {
+                            let end = i + 2 + rel + 2;
+                            out.push_str(&pat[i..end]);
+                            i = end;
+                        }
+                        None => {
+                            out.push_str(&pat[i..]);
+                            break;
+                        }
+                    },
+                    b'd' => {
+                        out.push_str("[0-9]");
+                        i += 2;
+                    }
+                    b'D' => {
+                        out.push_str("[^0-9]");
+                        i += 2;
+                    }
+                    b'c' => {
+                        let &ctrl = b.get(i + 2)?;
+                        if !ctrl.is_ascii() {
+                            return None;
+                        }
+                        out.push_str(&pat[i..i + 3]);
+                        i += 3;
+                    }
+                    _ => {
+                        let end = after_char(pat, i + 1)?;
+                        out.push_str(&pat[i..end]);
+                        i = end;
+                    }
+                }
+            }
+            b'(' if b.get(i + 1..i + 3) == Some(b"?#") => {
+                let rel = pat[i + 3..].find(')')?;
+                let end = i + 3 + rel + 1;
+                out.push_str(&pat[i..end]);
+                i = end;
+            }
+            b'[' => {
+                out.push('[');
+                i += 1;
+                if b.get(i) == Some(&b'^') {
+                    out.push('^');
+                    i += 1;
+                }
+                let (mut at_start, mut prev_dash, mut closed) = (true, false, false);
+                while i < n {
+                    if b[i] == b']' && !at_start {
+                        out.push(']');
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if b[i] == b'['
+                        && let Some(&d @ (b':' | b'.' | b'=')) = b.get(i + 1)
+                        && let Some(rel) =
+                            b.get(i + 2..).and_then(|s| s.windows(2).position(|w| w == [d, b']']))
+                    {
+                        let end = i + 4 + rel;
+                        out.push_str(&pat[i..end]);
+                        i = end;
+                        (at_start, prev_dash) = (false, false);
+                        continue;
+                    }
+                    if b[i] == b'\\' {
+                        let &esc = b.get(i + 1)?;
+                        match esc {
+                            b'Q' | b'D' | b'c' => return None,
+                            b'd' => {
+                                if prev_dash
+                                    || (b.get(i + 2) == Some(&b'-') && b.get(i + 3) != Some(&b']'))
+                                {
+                                    return None;
+                                }
+                                out.push_str("0-9");
+                                i += 2;
+                                (at_start, prev_dash) = (false, false);
+                            }
+                            _ => {
+                                let end = after_char(pat, i + 1)?;
+                                out.push_str(&pat[i..end]);
+                                i = end;
+                                (at_start, prev_dash) = (false, false);
+                            }
+                        }
+                    } else if b[i] == b'-' {
+                        prev_dash = !at_start && !prev_dash && b.get(i + 1) != Some(&b']');
+                        out.push('-');
+                        i += 1;
+                        at_start = false;
+                    } else {
+                        let end = after_char(pat, i)?;
+                        out.push_str(&pat[i..end]);
+                        i = end;
+                        (at_start, prev_dash) = (false, false);
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            _ => {
+                let end = after_char(pat, i)?;
+                out.push_str(&pat[i..end]);
+                i = end;
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Translates a pattern, leaving marks in it that `render` has to replace.
 fn posix_to_rust_regex(
     pat: &str,
@@ -1035,6 +1328,17 @@ fn posix_to_rust_regex(
                 has_atom = false;
                 out.push(ch);
             }
+            (true, '{') if is_bre => {
+                if !has_atom || !b.get(i + 2).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                let (body_end, next_i) = parse_bounded_interval(pat, i + 2, br"\}")?;
+                out.push('{');
+                out.push_str(&pat[i + 2..body_end]);
+                out.push('}');
+                (has_atom, i) = (false, next_i);
+                continue;
+            }
             (false, '{') if !is_bre => {
                 let &nxt = b.get(i + 1)?;
                 // GNU's DFA and regex engines disagree on `{[`, so only it knows the answer.
@@ -1045,26 +1349,9 @@ fn posix_to_rust_regex(
                     if !has_atom {
                         return None;
                     }
-                    let bound = |idx: &mut usize| -> Option<u32> {
-                        let st = *idx;
-                        while *idx < n && b[*idx].is_ascii_digit() {
-                            *idx += 1;
-                        }
-                        pat[st..*idx].parse::<u32>().ok().filter(|&v| v <= 255)
-                    };
-                    let mut j = i + 1;
-                    let d1 = bound(&mut j)?;
-                    if b.get(j) == Some(&b',') {
-                        j += 1;
-                        if b.get(j).is_some_and(u8::is_ascii_digit) && d1 > bound(&mut j)? {
-                            return None;
-                        }
-                    }
-                    if b.get(j) != Some(&b'}') {
-                        return None;
-                    }
-                    out.push_str(&pat[i..=j]);
-                    (has_atom, i) = (false, j + 1);
+                    let (_, next_i) = parse_bounded_interval(pat, i + 1, b"}")?;
+                    out.push_str(&pat[i..next_i]);
+                    (has_atom, i) = (false, next_i);
                     continue;
                 }
                 if word_regexp {
@@ -1137,10 +1424,15 @@ fn clamp_gnu_numeric_arg(v: &str, max_val: u64) -> String {
     }
 }
 
+fn norm_zero_ctx(v: &str) -> Option<String> {
+    let clamped = clamp_gnu_numeric_arg(v, isize::MAX as u64);
+    (clamped.parse::<u64>() != Ok(0)).then_some(clamped)
+}
+
 fn pattern_may_match_empty(pat: &str) -> bool {
     const EMPTY_TOKENS: &[&str] = &[
-        "{0", "{,", "()", r"\(\)", r"\b", r"\B", r"\<", r"\>", r"\`", r"\'", r"\A", r"\Z", r"\z",
-        r"\G", r"\K", "(?=", "(?!", "(?<=", "(?<!", r"\|", "(|", "|)", "||",
+        "{0", "{,", r"\{0", r"\{,", "()", r"\(\)", r"\b", r"\B", r"\<", r"\>", r"\`", r"\'", r"\A",
+        r"\Z", r"\z", r"\G", r"\K", "(?=", "(?!", "(?<=", "(?<!", r"\|", "(|", "|)", "||",
     ];
     pat.is_empty()
         || pat.starts_with('|')
@@ -1189,12 +1481,11 @@ fn fold_gnu_utf8_icase(s: &str, is_fixed: bool) -> Option<String> {
 }
 
 #[derive(Clone, Copy)]
-#[repr(usize)]
 enum NumSlot {
-    MaxCount = 0,
-    Context = 1,
-    After = 2,
-    Before = 3,
+    MaxCount,
+    Context,
+    After,
+    Before,
 }
 
 #[derive(Clone, Copy)]
@@ -1205,6 +1496,7 @@ enum OptAction {
     Color,
     BinaryFiles,
     Regexp,
+    PatternFile,
     Numeric(NumSlot),
     Glob(bool),
     ExcludeDir,
@@ -1214,7 +1506,12 @@ impl OptAction {
     fn needs_val(self) -> bool {
         matches!(
             self,
-            Self::BinaryFiles | Self::Regexp | Self::Numeric(_) | Self::Glob(_) | Self::ExcludeDir
+            Self::BinaryFiles
+                | Self::Regexp
+                | Self::PatternFile
+                | Self::Numeric(_)
+                | Self::Glob(_)
+                | Self::ExcludeDir
         )
     }
 }
@@ -1264,6 +1561,7 @@ const OPT_TABLE: &[(&str, u8, OptAction)] = {
         ("color", 0, Color),
         ("colour", 0, Color),
         ("regexp", b'e', Regexp),
+        ("file", b'f', PatternFile),
         ("max-count", b'm', Numeric(NumSlot::MaxCount)),
         ("context", b'C', Numeric(NumSlot::Context)),
         ("after-context", b'A', Numeric(NumSlot::After)),
@@ -1296,10 +1594,14 @@ struct GrepOpts {
     line_buffered: bool,
     null_path: bool,
     null_data: bool,
-    nums: [Option<String>; 4],
+    max_count: Option<String>,
+    before_ctx: Option<String>,
+    after_ctx: Option<String>,
     color_when: Option<String>,
     file_globs: Vec<String>,
     exclude_dirs: Vec<String>,
+    has_pattern_flag: bool,
+    empty_pattern_file: Option<String>,
     patterns: Vec<String>,
     operands: Vec<String>,
 }
@@ -1317,6 +1619,7 @@ impl GrepOpts {
                 self.explicit_flavor = Some(next);
             }
             OptAction::BinaryFiles => match v {
+                "binary" => self.binary_handling = BinaryHandling::Default,
                 "text" => self.binary_handling = BinaryHandling::Text,
                 "without-match" => self.binary_handling = BinaryHandling::WithoutMatch,
                 _ => return Err(Some("binary_files_mode")),
@@ -1328,14 +1631,58 @@ impl GrepOpts {
                 }
                 self.color_when = Some(w.to_owned());
             }
-            OptAction::Regexp => self.patterns.push(v.to_owned()),
+            OptAction::Regexp => {
+                self.has_pattern_flag = true;
+                self.patterns.push(v.to_owned());
+            }
+            OptAction::PatternFile => {
+                self.has_pattern_flag = true;
+                if v == "-" {
+                    return Err(Some("pattern_file_stdin"));
+                }
+                if cfg!(unix) && v == "/dev/null" {
+                    if self.empty_pattern_file.is_none() {
+                        self.empty_pattern_file = Some(v.to_owned());
+                    }
+                } else {
+                    const MAX_PAT_FILE: u64 = 1 << 20;
+                    let md = fs::metadata(v).map_err(|_| Some("pattern_file_io"))?;
+                    if !md.is_file() || md.len() > MAX_PAT_FILE {
+                        return Err(Some("pattern_file_special_or_large"));
+                    }
+                    let mut bytes = Vec::with_capacity((md.len() as usize).min(1 << 20) + 1);
+                    fs::File::open(v)
+                        .and_then(|f| f.take(MAX_PAT_FILE + 1).read_to_end(&mut bytes))
+                        .map_err(|_| Some("pattern_file_io"))?;
+                    if bytes.len() > MAX_PAT_FILE as usize || bytes.contains(&0) {
+                        return Err(Some("pattern_file_special_or_large"));
+                    }
+                    let text =
+                        std::str::from_utf8(&bytes).map_err(|_| Some("pattern_file_non_utf8"))?;
+                    if text.is_empty() {
+                        if self.empty_pattern_file.is_none() {
+                            self.empty_pattern_file = Some(v.to_owned());
+                        }
+                    } else {
+                        let body = text.strip_suffix('\n').unwrap_or(text);
+                        self.patterns.extend(body.split('\n').map(str::to_owned));
+                    }
+                }
+            }
             OptAction::Numeric(slot) => {
                 if v.is_empty() || !v.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(Some("non_numeric_ctx"));
                 }
-                let max =
-                    if matches!(slot, NumSlot::MaxCount) { u64::MAX } else { isize::MAX as u64 };
-                self.nums[slot as usize] = Some(clamp_gnu_numeric_arg(v, max));
+                match slot {
+                    NumSlot::MaxCount => self.max_count = Some(clamp_gnu_numeric_arg(v, u64::MAX)),
+                    NumSlot::Context => {
+                        let c = norm_zero_ctx(v);
+                        self.before_ctx = c.clone();
+                        self.after_ctx = c;
+                    }
+                    NumSlot::After => self.after_ctx = norm_zero_ctx(v),
+                    NumSlot::Before => self.before_ctx = norm_zero_ctx(v),
+                }
             }
             OptAction::Glob(include) => {
                 if v.contains(['[', ']', '\\', '\n', '\r']) {
@@ -1373,6 +1720,9 @@ struct TranslatedZrg {
     gnu_line_filter: Option<String>,
     env_flags: [(&'static str, bool); 4],
     needs_pcre2: bool,
+    files_without_match: bool,
+    null_path: bool,
+    has_max_count: bool,
 }
 
 #[cfg(test)]
@@ -1380,14 +1730,16 @@ fn translate_to_zrg(
     prog: &str,
     raw_args: &[OsString],
 ) -> Result<TranslatedZrg, Option<&'static str>> {
-    translate_to_zrg_with(prog, raw_args, false, || false)
+    translate_to_zrg_with(prog, raw_args, false, false, || false, || false)
 }
 
 fn translate_to_zrg_with(
     prog: &str,
     raw_args: &[OsString],
     check_stdio: bool,
+    force_zrg: bool,
     mut stdin_is_tty: impl FnMut() -> bool,
+    mut stdout_is_tty: impl FnMut() -> bool,
 ) -> Result<TranslatedZrg, Option<&'static str>> {
     macro_rules! bail_if {
         ($cond:expr, $reason:expr) => {
@@ -1445,8 +1797,9 @@ fn translate_to_zrg_with(
         } else {
             let shorts = &s[1..];
             if !shorts.is_empty() && shorts.bytes().all(|b| b.is_ascii_digit()) {
-                opts.nums[NumSlot::Context as usize] =
-                    Some(clamp_gnu_numeric_arg(shorts, isize::MAX as u64));
+                let c = norm_zero_ctx(shorts);
+                opts.before_ctx = c.clone();
+                opts.after_ctx = c;
             } else {
                 for (idx, ch) in shorts.char_indices() {
                     let &(_, _, act) = OPT_TABLE
@@ -1469,20 +1822,34 @@ fn translate_to_zrg_with(
         i += 1;
     }
 
-    let (flavor, ctx_slots) = (opts.explicit_flavor.unwrap_or(RegexFlavor::Bre), &opts.nums[1..]);
-    let has_context = ctx_slots.iter().any(Option::is_some);
+    let flavor = opts.explicit_flavor.unwrap_or(RegexFlavor::Bre);
+    let has_context = opts.before_ctx.is_some() || opts.after_ctx.is_some();
 
     for (cond, reason) in [
-        (opts.files_without_match, "files_without_match"),
-        (opts.only_matching && opts.invert_match, "only_matching_invert"),
-        (opts.only_matching && has_context, "only_matching_context"),
-        // GNU also prints a blank line for each empty line here.
-        (opts.only_matching && opts.word_regexp && opts.line_regexp, "only_matching_word_line"),
+        (opts.files_without_match && opts.files_with_matches, "conflicting_files_match"),
         (
-            ctx_slots.iter().any(|o| o.as_deref().is_some_and(|v| v.parse::<u64>() == Ok(0))),
-            "zero_context_flag",
+            opts.files_without_match && opts.binary_handling == BinaryHandling::WithoutMatch,
+            "files_without_match_ignore_binary",
         ),
-        (opts.count_only && opts.null_data, "count_null_data"),
+        (
+            opts.files_without_match && opts.max_count.as_deref() == Some("0"),
+            "files_without_match_m0",
+        ),
+        (
+            opts.files_without_match && opts.null_data && !opts.null_path,
+            "files_without_match_null_data",
+        ),
+        (
+            opts.only_matching && opts.invert_match && !opts.files_without_match,
+            "only_matching_invert",
+        ),
+        (opts.only_matching && has_context && !opts.files_without_match, "only_matching_context"),
+        // GNU also prints a blank line for each empty line here.
+        (
+            opts.only_matching && opts.word_regexp && opts.line_regexp && !opts.files_without_match,
+            "only_matching_word_line",
+        ),
+        (opts.count_only && opts.null_data && !opts.files_without_match, "count_null_data"),
         (
             opts.files_with_matches && opts.null_data && !opts.null_path,
             "files_with_matches_null_data",
@@ -1494,7 +1861,33 @@ fn translate_to_zrg_with(
         bail_if!(cond, Some(reason));
     }
 
-    if opts.patterns.is_empty() {
+    if opts.files_without_match {
+        if opts.quiet {
+            // In GNU grep 3.2+, `-q -L` suppresses output and exits 0 iff any line matched.
+            opts.files_without_match = false;
+            opts.count_only = false;
+            opts.only_matching = false;
+        } else {
+            opts.count_only = false;
+            opts.only_matching = false;
+            opts.line_number = false;
+            opts.byte_offset = false;
+            opts.before_ctx = None;
+            opts.after_ctx = None;
+        }
+    }
+    let has_context = opts.before_ctx.is_some() || opts.after_ctx.is_some();
+
+    let tty_auto_color =
+        check_stdio && opts.color_when.as_deref() == Some("auto") && stdout_is_tty();
+    if tty_auto_color {
+        let has_grep_colors = ["GREP_COLORS", "GREP_COLOR"]
+            .iter()
+            .any(|k| env::var_os(k).is_some_and(|v| !v.is_empty()));
+        bail_if!(!opts.recursive || has_grep_colors || opts.files_without_match, Some("color_tty"));
+    }
+
+    if !opts.has_pattern_flag && opts.patterns.is_empty() {
         bail_if!(opts.operands.is_empty(), None);
         opts.patterns.push(opts.operands.remove(0));
     }
@@ -1514,6 +1907,20 @@ fn translate_to_zrg_with(
         Some("duplicate_stdin_operand")
     );
 
+    if check_stdio
+        && !opts.recursive
+        && !force_zrg
+        && raw_paths.len() == 1
+        && raw_paths[0] != "-"
+        && !proc_shared::is_telemetry_configured()
+        && let Ok(md) = fs::metadata(&raw_paths[0])
+        && md.is_file()
+        && md.len() > 0
+        && md.len() < 65_536
+    {
+        return Err(Some("small_single_file"));
+    }
+
     let need_sequential_walk =
         has_context || opts.line_buffered || (opts.quiet && raw_paths.len() > 1);
     bail_if!(opts.follow_symlinks && need_sequential_walk, Some("follow_symlinks_sequential"));
@@ -1522,14 +1929,13 @@ fn translate_to_zrg_with(
     bail_if!(
         opts.quiet
             && (opts.recursive || raw_paths.len() > 1)
-            && opts.nums[NumSlot::MaxCount as usize]
-                .as_deref()
-                .is_some_and(|v| v.parse::<u64>() != Ok(1)),
+            && opts.max_count.as_deref().is_some_and(|v| v.parse::<u64>() != Ok(1)),
         Some("quiet_max_count")
     );
 
     let mut paths = Vec::with_capacity(raw_paths.len());
     let mut first_is_dir = false;
+    let mut any_missing_operand = false;
     for (idx, p) in raw_paths.into_iter().enumerate() {
         bail_if!(p == "/dev/null", None);
         bail_if!(
@@ -1543,7 +1949,8 @@ fn translate_to_zrg_with(
             if check_stdio
                 && (opts.quiet
                     || opts.files_with_matches
-                    || opts.nums[NumSlot::MaxCount as usize].is_some())
+                    || opts.files_without_match
+                    || opts.max_count.is_some())
             {
                 #[cfg(unix)]
                 let seekable_reg = unsafe {
@@ -1562,7 +1969,10 @@ fn translate_to_zrg_with(
             match fs::symlink_metadata(&p) {
                 Ok(m) if m.file_type().is_symlink() => Path::new(&p).is_dir(),
                 Ok(m) => m.is_dir(),
-                Err(_) => false,
+                Err(_) => {
+                    any_missing_operand = true;
+                    false
+                }
             }
         };
         bail_if!(!opts.recursive && is_dir, Some("non_recursive_dir"));
@@ -1594,6 +2004,10 @@ fn translate_to_zrg_with(
             p
         });
     }
+    bail_if!(
+        opts.files_without_match && paths.len() > 1 && any_missing_operand,
+        Some("files_without_match_missing")
+    );
     if check_stdio {
         #[cfg(unix)]
         check_stdout_collision(&paths, opts.recursive, opts.follow_symlinks)?;
@@ -1606,27 +2020,41 @@ fn translate_to_zrg_with(
     let ctype_locale = first_env(&["LC_ALL", "LC_CTYPE", "LANG"]);
     let is_c_locale = ctype_locale.as_deref().is_none_or(|v| v == "C" || v == "POSIX");
     if !is_c_locale {
-        let is_utf8 = ctype_locale
+        let loc_lower = ctype_locale
             .as_deref()
             .and_then(|v| v.to_str())
             .map(str::to_ascii_lowercase)
-            .is_some_and(|s| {
-                (s.contains("utf-8") || s.contains("utf8"))
-                    && !s.starts_with("tr_")
-                    && !s.starts_with("az_")
-            });
-        bail_if!(!is_utf8, Some("non_utf8_or_turkic_locale"));
-        #[cfg(all(unix, not(target_os = "android")))]
-        {
-            let ok_utf8 = unsafe {
-                let loc = libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
-                !loc.is_null() && {
-                    let cs = libc::nl_langinfo(libc::CODESET);
-                    !cs.is_null()
-                        && std::ffi::CStr::from_ptr(cs).to_bytes().eq_ignore_ascii_case(b"UTF-8")
-                }
-            };
-            bail_if!(!ok_utf8, Some("uninstalled_or_non_utf8_locale"));
+            .ok_or(Some("non_utf8_or_turkic_locale"))?;
+        bail_if!(
+            loc_lower.starts_with("tr_") || loc_lower.starts_with("az_"),
+            Some("non_utf8_or_turkic_locale")
+        );
+        let fast_utf8 =
+            matches!(loc_lower.as_str(), "c.utf-8" | "c.utf8" | "posix.utf-8" | "posix.utf8")
+                || loc_lower.ends_with(".utf-8")
+                || loc_lower.ends_with(".utf8");
+        if !fast_utf8 {
+            #[cfg(all(unix, not(target_os = "android")))]
+            {
+                let ok_utf8 = unsafe {
+                    let loc = libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+                    !loc.is_null() && {
+                        let cs = libc::nl_langinfo(libc::CODESET);
+                        !cs.is_null()
+                            && std::ffi::CStr::from_ptr(cs)
+                                .to_bytes()
+                                .eq_ignore_ascii_case(b"UTF-8")
+                    }
+                };
+                bail_if!(!ok_utf8, Some("uninstalled_or_non_utf8_locale"));
+            }
+            #[cfg(not(all(unix, not(target_os = "android"))))]
+            {
+                bail_if!(
+                    !loc_lower.contains("utf-8") && !loc_lower.contains("utf8"),
+                    Some("non_utf8_or_turkic_locale")
+                );
+            }
         }
     }
     let is_codepoint_collate = first_env(&["LC_ALL", "LC_COLLATE", "LANG"])
@@ -1676,11 +2104,12 @@ fn translate_to_zrg_with(
 
     if opts.only_matching && !opts.count_only {
         bail_if!(
-            opts.patterns.len() > 1 || opts.patterns.iter().any(String::is_empty),
+            opts.patterns.len() != 1 || opts.patterns.iter().any(String::is_empty),
             Some("only_matching_multi_or_empty")
         );
         bail_if!(
-            flavor == RegexFlavor::Ere && opts.patterns.iter().any(|p| p.contains('{')),
+            (flavor == RegexFlavor::Ere && opts.patterns.iter().any(|p| p.contains('{')))
+                || (flavor == RegexFlavor::Bre && opts.patterns.iter().any(|p| p.contains(r"\{"))),
             Some("ere_only_matching_brace")
         );
         if flavor != RegexFlavor::Fixed {
@@ -1710,13 +2139,17 @@ fn translate_to_zrg_with(
         && flavor == RegexFlavor::Fixed
         && opts.patterns.iter().any(|p| p.contains(['i', 'I', 'k', 'K']));
 
-    let non_summary = !opts.count_only && !opts.files_with_matches && !opts.quiet;
+    let non_summary =
+        !opts.count_only && !opts.files_with_matches && !opts.files_without_match && !opts.quiet;
     let mut translated_patterns: Vec<String> = opts
         .patterns
         .iter()
         .map(|pat| match flavor {
             RegexFlavor::Fixed if fixed_promoted => Ok(fold_gnu_utf8_icase(pat, true).unwrap()),
-            RegexFlavor::Fixed | RegexFlavor::Pcre2 => Ok(pat.clone()),
+            RegexFlavor::Fixed => Ok(pat.clone()),
+            RegexFlavor::Pcre2 => {
+                rewrite_pcre2_ascii_digits(pat).ok_or(Some("pcre2_complex_digit"))
+            }
             RegexFlavor::Bre | RegexFlavor::Ere => {
                 let is_bre = flavor == RegexFlavor::Bre;
                 let conv = posix_to_rust_regex(
@@ -1736,6 +2169,10 @@ fn translate_to_zrg_with(
             }
         })
         .collect::<Result<_, _>>()?;
+    let max_pat_argv = if cfg!(windows) { 16 << 10 } else { 128 << 10 };
+    let pat_argv_bytes: usize = translated_patterns.iter().map(|p| p.len() + 4).sum();
+    bail_if!(pat_argv_bytes > max_pat_argv, Some("pattern_argv_too_large"));
+
     let mut line_filter = None;
     if matches!(flavor, RegexFlavor::Bre | RegexFlavor::Ere) {
         let has = |marks: &[&str]| {
@@ -1758,8 +2195,11 @@ fn translate_to_zrg_with(
         }
     }
 
+    let synth_never_match =
+        translated_patterns.is_empty() && opts.files_without_match && !opts.invert_match;
+
     let mut out: Vec<OsString> =
-        Vec::with_capacity(translated_patterns.len() * 2 + paths.len() + 26);
+        Vec::with_capacity(translated_patterns.len() * 2 + paths.len() + 34);
     out.extend(
         [
             "--no-config",
@@ -1777,8 +2217,8 @@ fn translate_to_zrg_with(
         None => {}
     }
     for (cond, flag) in [
-        (flavor == RegexFlavor::Fixed && !fixed_promoted, "-F"),
-        (flavor == RegexFlavor::Pcre2, "-P"),
+        (flavor == RegexFlavor::Fixed && !fixed_promoted && !synth_never_match, "-F"),
+        (flavor == RegexFlavor::Pcre2 && !synth_never_match, "-P"),
         (opts.follow_symlinks, "-L"),
         (
             opts.follow_symlinks
@@ -1789,11 +2229,12 @@ fn translate_to_zrg_with(
         (opts.ignore_case, "-i"),
         (is_c_locale, "--no-unicode"),
         (opts.invert_match, "-v"),
-        (opts.word_regexp, "-w"),
-        (opts.line_regexp, "-x"),
+        (opts.word_regexp && !synth_never_match, "-w"),
+        (opts.line_regexp && !synth_never_match, "-x"),
         (opts.count_only, "-c"),
         (opts.count_only, "--include-zero"),
         (opts.files_with_matches, "-l"),
+        (opts.files_without_match, "--files-without-match"),
         (opts.only_matching && !opts.count_only, "-o"),
         (opts.quiet, "-q"),
         (opts.no_messages, "--no-messages"),
@@ -1812,17 +2253,37 @@ fn translate_to_zrg_with(
     }
     if let Some(c) = opts.color_when {
         out.push(format!("--color={c}").into());
+        if tty_auto_color {
+            for spec in ["path:fg:magenta", "line:fg:green", "match:fg:red", "match:style:bold"] {
+                out.extend([OsString::from("--colors"), OsString::from(spec)]);
+            }
+        }
     }
-    for (flag, val) in ["-m", "-C", "-A", "-B"].into_iter().zip(opts.nums) {
-        if let Some(v) = val {
-            out.extend([OsString::from(flag), OsString::from(v)]);
+    if let Some(m) = &opts.max_count {
+        out.extend([OsString::from("-m"), OsString::from(m)]);
+    }
+    if let Some(b) = opts.before_ctx.as_ref().filter(|_| opts.before_ctx == opts.after_ctx) {
+        out.extend([OsString::from("-C"), OsString::from(b)]);
+    } else {
+        if let Some(a) = opts.after_ctx {
+            out.extend([OsString::from("-A"), OsString::from(a)]);
+        }
+        if let Some(b) = opts.before_ctx {
+            out.extend([OsString::from("-B"), OsString::from(b)]);
         }
     }
     for ed in opts.exclude_dirs {
         out.extend([OsString::from("-g"), OsString::from(format!("!{ed}/"))]);
     }
-    for tp in translated_patterns {
-        out.extend([OsString::from("-e"), OsString::from(tp)]);
+    if synth_never_match {
+        out.extend([OsString::from("-e"), OsString::from("a^")]);
+    } else if translated_patterns.is_empty() {
+        let empty_f = opts.empty_pattern_file.ok_or(Some("empty_pattern_file"))?;
+        out.extend([OsString::from("-f"), OsString::from(empty_f)]);
+    } else {
+        for tp in translated_patterns {
+            out.extend([OsString::from("-e"), OsString::from(tp)]);
+        }
     }
     out.push("--".into());
     out.extend(paths.iter().map(OsString::from));
@@ -1849,13 +2310,140 @@ fn translate_to_zrg_with(
             ("ZRG_GNU_BINARY_CONVERT", opts.binary_handling == BinaryHandling::Default),
             ("ZRG_GNU_IMPLICIT_CWD", implicit_cwd),
         ],
-        needs_pcre2: flavor == RegexFlavor::Pcre2,
+        needs_pcre2: flavor == RegexFlavor::Pcre2 && !synth_never_match,
+        files_without_match: opts.files_without_match,
+        null_path: opts.null_path,
+        has_max_count: opts.max_count.is_some(),
     })
+}
+
+fn run_files_without_match(
+    mut cmd: Command,
+    tx: &TranslatedZrg,
+    argv0: &OsStr,
+    on_fail: impl FnOnce() -> !,
+) -> ! {
+    let mut c_args = Vec::with_capacity(tx.args.len() + 6);
+    let mut k = 0;
+    while k < tx.args.len() {
+        if tx.args[k] == "--" {
+            break;
+        }
+        match tx.args[k].to_str() {
+            Some("--encoding" | "-m" | "-g" | "-e" | "-f" | "--colors") => {
+                c_args.push(tx.args[k].clone());
+                if let Some(val) = tx.args.get(k + 1) {
+                    c_args.push(val.clone());
+                }
+                k += 2;
+            }
+            Some("--files-without-match" | "--no-filename" | "-H" | "--null") => {
+                k += 1;
+            }
+            _ => {
+                c_args.push(tx.args[k].clone());
+                k += 1;
+            }
+        }
+    }
+    c_args.extend(["-H", "--null", "-c", "--include-zero"].map(OsString::from));
+    if !tx.has_max_count {
+        c_args.extend(["-m", "1"].map(OsString::from));
+    }
+    c_args.extend_from_slice(&tx.args[k..]);
+    cmd.args(c_args).stdout(Stdio::piped());
+
+    #[cfg(unix)]
+    {
+        let flags = PRE_RT_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            libc::signal(
+                libc::SIGPIPE,
+                if (flags & 0b001) != 0 { libc::SIG_IGN } else { libc::SIG_DFL },
+            );
+            cmd.pre_exec(move || {
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+                if (flags & 0b010) != 0 {
+                    libc::close(libc::STDIN_FILENO);
+                }
+                Ok(())
+            });
+        }
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(_) => on_fail(),
+    };
+    let sep = if tx.null_path { b'\0' } else { b'\n' };
+    if let Some(mut rd) = child.stdout.take() {
+        let mut out = std::io::stdout().lock();
+        let mut rem = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 65_536];
+        let mut out_buf = Vec::with_capacity(65_536);
+        let abort_write = |err: std::io::Error, mut ch: std::process::Child| -> ! {
+            let _ = ch.kill();
+            let _ = ch.wait();
+            report(format_args!("{}: write error: {err}", argv0.to_string_lossy()));
+            std::process::exit(2);
+        };
+        loop {
+            let n = match rd.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            rem.extend_from_slice(&chunk[..n]);
+            let mut pos = 0usize;
+            while let Some(nul_rel) = rem[pos..].iter().position(|&b| b == 0) {
+                let nul = pos + nul_rel;
+                let Some(nl_rel) = rem[nul + 1..].iter().position(|&b| b == b'\n') else {
+                    break;
+                };
+                let nl = nul + 1 + nl_rel;
+                if &rem[nul + 1..nl] == b"0" {
+                    out_buf.extend_from_slice(&rem[pos..nul]);
+                    out_buf.push(sep);
+                }
+                pos = nl + 1;
+            }
+            if pos > 0 {
+                rem.drain(..pos);
+            }
+            if !out_buf.is_empty() {
+                if let Err(e) = out.write_all(&out_buf) {
+                    drop(rd);
+                    abort_write(e, child);
+                }
+                out_buf.clear();
+            }
+        }
+        drop(rd);
+        if let Err(e) = out.flush() {
+            abort_write(e, child);
+        }
+    }
+    match child.wait() {
+        Ok(st) => {
+            #[cfg(unix)]
+            if let Some(sig) = st.signal() {
+                unsafe {
+                    libc::signal(sig, libc::SIG_DFL);
+                    libc::raise(sig);
+                }
+                std::process::exit(128 + sig);
+            }
+            std::process::exit(st.code().unwrap_or(2));
+        }
+        Err(_) => std::process::exit(2),
+    }
 }
 
 fn main() {
     let (prog, argv0) = detect_prog_and_argv0();
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    let force_zrg = env::var_os("ZRG_FORCE_SHIM_ZRG").is_some_and(|v| v == "1");
     let self_exe = env::current_exe().ok();
     let self_id = self_exe.as_deref().and_then(file_id);
     let mut cached_rg: Option<Option<PathBuf>> = None;
@@ -1863,6 +2451,11 @@ fn main() {
         cached_rg.get_or_insert_with(|| resolve_real_grep(prog, self_id.as_ref())).clone()
     };
     let mut delegate = |reason: Option<&str>| -> ! {
+        if force_zrg {
+            let why = reason.unwrap_or("passthrough");
+            report(format_args!("zrg-grep-shim: ZRG_FORCE_SHIM_ZRG=1 refused delegation ({why})"));
+            std::process::exit(99);
+        }
         let rg = get_real_grep();
         exec_real_grep(rg.as_deref(), prog, &argv0, &raw_args, reason)
     };
@@ -1870,9 +2463,14 @@ fn main() {
     if has_closed_stdio_fd() {
         delegate(Some("closed_stdio_fd"));
     }
-    let translated = translate_to_zrg_with(prog, &raw_args, true, || {
-        std::io::IsTerminal::is_terminal(&std::io::stdin())
-    });
+    let translated = translate_to_zrg_with(
+        prog,
+        &raw_args,
+        true,
+        force_zrg,
+        || std::io::IsTerminal::is_terminal(&std::io::stdin()),
+        || std::io::IsTerminal::is_terminal(&std::io::stdout()),
+    );
 
     let tx = match translated {
         Ok(tx) => tx,
@@ -1889,7 +2487,8 @@ fn main() {
     let mut cmd = Command::new(&zrg_bin);
     cmd.env("ZRG_INVOKED_AS", prog)
         .env("ZRG_INVOKED_AS_ARGV0", &argv0)
-        .env("ZRG_GNU_GREP_COMPAT", "1");
+        .env("ZRG_GNU_GREP_COMPAT", "1")
+        .env_remove("NO_COLOR");
     let set_opt_env = |cmd: &mut Command, k: &str, v: Option<&str>| match v {
         Some(val) => {
             cmd.env(k, val);
@@ -1902,6 +2501,9 @@ fn main() {
     set_opt_env(&mut cmd, "ZRG_GNU_LINE_FILTER", tx.gnu_line_filter.as_deref());
     for (key, on) in tx.env_flags {
         set_opt_env(&mut cmd, key, on.then_some("1"));
+    }
+    if tx.files_without_match {
+        run_files_without_match(cmd, &tx, &argv0, || delegate(Some("zrg_exec_err")))
     }
     cmd.args(&tx.args);
     run_cmd_or(cmd, &zrg_bin, || delegate(Some("zrg_exec_err")))
@@ -1918,6 +2520,13 @@ mod tests {
         assert_eq!(bre_to_rust_regex(r"\d+"), None);
         assert_eq!(bre_to_rust_regex("a^b$c").as_deref(), Some(r"a\^b\$c"));
         assert_eq!(bre_to_rust_regex("^head$").as_deref(), Some("^head$"));
+        assert_eq!(bre_to_rust_regex(r"a\{2\}").as_deref(), Some("a{2}"));
+        assert_eq!(bre_to_rust_regex(r"a\{2,\}").as_deref(), Some("a{2,}"));
+        assert_eq!(bre_to_rust_regex(r"a\{2,5\}").as_deref(), Some("a{2,5}"));
+        assert_eq!(bre_to_rust_regex(r"\(ab\)\{0,3\}").as_deref(), Some("(ab){0,3}"));
+        for bad_bre_iv in [r"\{2\}", r"a\{3,2\}", r"a\{256\}", r"a\{,2\}", r"a\{\}", r"a\{2"] {
+            assert_eq!(bre_to_rust_regex(bad_bre_iv), None, "{bad_bre_iv}");
+        }
         assert_eq!(bre_to_rust_regex("[[:alpha:]]").as_deref(), Some("[[:alpha:]]"));
         for bad in ["[[:bogus:]]", "[[:ALPHA:]]", "[[:word:]]", "[[:ascii:]]"] {
             assert_eq!(bre_to_rust_regex(bad), None);
@@ -1927,6 +2536,18 @@ mod tests {
             Some(r#"\{"status": [0-9]{3}\}"#)
         );
         assert_eq!(ere_to_rust_regex(r"\t"), None);
+        assert_eq!(rewrite_pcre2_ascii_digits(r"\d+").as_deref(), Some("[0-9]+"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"\D+").as_deref(), Some("[^0-9]+"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"\\d\\\d").as_deref(), Some(r"\\d\\[0-9]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"(*UCP)\d").as_deref(), Some("(*UCP)[0-9]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"[\d_a-f]").as_deref(), Some("[0-9_a-f]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"[^\d]").as_deref(), Some("[^0-9]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"\Q\d\E\d").as_deref(), Some(r"\Q\d\E[0-9]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"\Q\\E\d").as_deref(), Some(r"\Q\\E[0-9]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"(?#\d)\d").as_deref(), Some(r"(?#\d)[0-9]"));
+        for pcre2_del in [r"[\D]", r"[^\D]", r"[a-\d]", r"[\d-z]", r"[\Q\d\E]"] {
+            assert_eq!(rewrite_pcre2_ascii_digits(pcre2_del), None, "{pcre2_del}");
+        }
         assert!(!has_unclosed_glob_bracket("*.[ch]"));
         assert!(has_unclosed_glob_bracket("[") && has_unclosed_glob_bracket("foo[bar"));
         assert!(
@@ -1964,10 +2585,25 @@ mod tests {
         let out = translate_to_zrg("grep", &to_args(&["-co", "needle", "Cargo.toml"])).unwrap();
         let strs: Vec<&str> = out.args.iter().map(|s| s.to_str().unwrap()).collect();
         assert!(strs.contains(&"-c") && strs.contains(&"--include-zero") && !strs.contains(&"-o"));
+        let l_out = translate_to_zrg("grep", &to_args(&["-L", "needle", "Cargo.toml"])).unwrap();
+        assert!(
+            l_out.files_without_match && l_out.args.iter().any(|a| a == "--files-without-match")
+        );
+        let c0 = translate_to_zrg(
+            "grep",
+            &to_args(&["-C", "2", "-A", "0", "--binary-files=binary", "needle", "Cargo.toml"]),
+        )
+        .unwrap();
+        let c0_strs: Vec<&str> = c0.args.iter().map(|s| s.to_str().unwrap()).collect();
+        assert!(
+            c0_strs.contains(&"-B") && c0_strs.contains(&"--binary") && !c0_strs.contains(&"-A")
+        );
         for delegated in [
             &["-ov", "needle", "Cargo.toml"][..],
-            &["-L", "needle", "Cargo.toml"][..],
+            &["-lL", "needle", "Cargo.toml"][..],
+            &["-LI", "needle", "Cargo.toml"][..],
             &["-Eo", "a|ab", "Cargo.toml"][..],
+            &["-o", r"a\{2\}", "Cargo.toml"][..],
             &["-wxo", "needle", "Cargo.toml"][..],
             &["-E", "{[^a]", "Cargo.toml"][..],
             &["-E", "a{[1]}", "Cargo.toml"][..],
@@ -1994,6 +2630,10 @@ mod tests {
             &["-rq", "-m1", "needle", "."][..],
             &["-q", "-m2", "needle", "Cargo.toml"][..],
             &["-r", "-m2", "needle", "."][..],
+            &["-C", "0", "-A", "0", "-B", "0", "-0", "needle", "Cargo.toml"][..],
+            &["-R", "-C", "0", "needle", "."][..],
+            &["-o", "-C", "0", "needle", "Cargo.toml"][..],
+            &["--binary-files=binary", "needle", "Cargo.toml"][..],
             &["needle"][..],
             &["-n", "-E", "needle|hay", "-"][..],
             &["needle", "Cargo.toml"][..],
@@ -2001,17 +2641,77 @@ mod tests {
             assert!(translate_to_zrg("grep", &to_args(native)).is_ok(), "{native:?}");
         }
         assert_eq!(
-            translate_to_zrg_with("grep", &to_args(&["needle"]), false, || true).unwrap_err(),
+            translate_to_zrg_with(
+                "grep",
+                &to_args(&["--color=auto", "needle", "Cargo.toml"]),
+                true,
+                true,
+                || false,
+                || true,
+            )
+            .unwrap_err(),
+            Some("color_tty")
+        );
+        let tty_rec = translate_to_zrg_with(
+            "grep",
+            &to_args(&["-rn", "--color=auto", "needle", "."]),
+            true,
+            true,
+            || false,
+            || true,
+        )
+        .unwrap();
+        assert!(tty_rec.args.iter().any(|a| a == "path:fg:magenta"));
+        assert_eq!(
+            translate_to_zrg_with("grep", &to_args(&["needle"]), false, false, || true, || false)
+                .unwrap_err(),
             Some("interactive_tty_stdin")
         );
         assert_eq!(
-            translate_to_zrg_with("grep", &to_args(&["needle", "-"]), false, || true).unwrap_err(),
+            translate_to_zrg_with(
+                "grep",
+                &to_args(&["needle", "-"]),
+                false,
+                false,
+                || true,
+                || false,
+            )
+            .unwrap_err(),
             Some("interactive_tty_stdin")
         );
         assert_eq!(
             translate_to_zrg("grep", &to_args(&["needle", "-", "-"])).unwrap_err(),
             Some("duplicate_stdin_operand")
         );
+        #[cfg(unix)]
+        {
+            let tdir = env::temp_dir().join(format!("zrg_prb_ut_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tdir);
+            fs::create_dir_all(&tdir).unwrap();
+            let cpath = tdir.join(".shim_zrg_probe");
+            let mut mds = Vec::new();
+            let mut prev = None;
+            for s in 0..10u8 {
+                let fp = tdir.join(format!("b{s}"));
+                fs::write(&fp, [s]).unwrap();
+                let md = fs::metadata(&fp).unwrap();
+                let fl = PROBE_PRESENT | PROBE_VALID_ZRG | ((s & 1) * PROBE_HAS_PCRE2);
+                prev = ZrgProbeCache::store_at(&cpath, prev, &md, fl);
+                mds.push(md);
+            }
+            let disk = ZrgProbeCache::load_at(&cpath).expect("ZRGPRB02 file");
+            assert_eq!(ZrgProbeCache::lookup_in(&disk, &mds[0]), None);
+            assert_eq!(ZrgProbeCache::lookup_in(&disk, &mds[1]), None);
+            assert_eq!(
+                ZrgProbeCache::lookup_in(&disk, &mds[2]),
+                Some(PROBE_PRESENT | PROBE_VALID_ZRG)
+            );
+            assert_eq!(
+                ZrgProbeCache::lookup_in(&disk, &mds[9]),
+                Some(PROBE_PRESENT | PROBE_VALID_ZRG | PROBE_HAS_PCRE2)
+            );
+            let _ = fs::remove_dir_all(&tdir);
+        }
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;

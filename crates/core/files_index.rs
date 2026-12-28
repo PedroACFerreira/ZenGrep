@@ -17,7 +17,7 @@ use crate::flags::{SortModeKind, cmp_ts_only, extract_sort_timestamp};
 use super::{
     CachedRepoState, DiskDirRec, DiskFileRec, FILE_FLAG_SYMLINK, FxHashMap,
     HiArgs, IndexMode, IndexTarget, LoadedIndex, OwnedDirFd, QueryScope,
-    RawRootDir, RootDirHandle, build_index_for_root,
+    RawRootDir, RootDirHandle, build_index_for_root_opts,
     dir_has_untracked_ignore_or_nested_git, dir_rel_cstr,
     for_each_dot_git_supplement, promote_to_enclosing_git_root,
     read_exact_at_file, rel_within_sub, resolve_and_gate_root_scope,
@@ -660,9 +660,25 @@ fn verify_files_root_plan(
         .is_none()
     {
         let build_target = promote_to_enclosing_git_root(canon_root);
-        build_index_for_root(&build_target, args.intra_file_threads())?;
-        *cached_idx = None;
-        *cached_repo = None;
+        let skip_rebuild = super::load_index(&build_target).is_some_and(|i| {
+            (i.hdr.flags
+                & (super::HDR_FLAG_HAS_NON_UTF8
+                    | super::HDR_FLAG_HAD_WALK_ERRORS))
+                != 0
+                && !super::zidx_vfs::should_retry_walk_error_index_now(
+                    &build_target,
+                    &i.idx_file,
+                )
+        });
+        if !skip_rebuild {
+            build_index_for_root_opts(
+                &build_target,
+                args.intra_file_threads(),
+                true,
+            )?;
+            *cached_idx = None;
+            *cached_repo = None;
+        }
     }
 
     let Some(scoped) =
@@ -852,7 +868,10 @@ fn verify_files_root_plan(
         return Ok(bail_stale_files_zidx(&scoped.idx_root));
     }
 
-    if should_spawn_watcher {
+    if should_spawn_watcher
+        && (args.index_mode() == IndexMode::Force
+            || !super::should_skip_auto_scratch(&scoped.idx_root))
+    {
         super::watch_daemon::spawn_background_watcher(&scoped.idx_root);
     }
 

@@ -994,6 +994,7 @@ fn scan_dir_slice(
         let iter_res = dir_guard.for_each_entry(|name_res, kind| {
             let Ok(name_str) = name_res else {
                 out.non_utf8 = true;
+                dir_had_err = true;
                 return std::ops::ControlFlow::Continue::<()>(());
             };
             if name_str == ".git" {
@@ -1234,6 +1235,12 @@ fn walk_repo_entries(
             };
             let Some(rel_str) = to_slash_rel(rel) else {
                 non_utf8_ref.store(true, Ordering::Relaxed);
+                for anc in path.ancestors().skip(1) {
+                    if anc.starts_with(canon_root) && anc.to_str().is_some() {
+                        push_bounded_err_path(err_ref, anc);
+                        break;
+                    }
+                }
                 return WalkState::Continue;
             };
             let stamp = match StatStamp::from_path(path, false) {
@@ -1608,6 +1615,9 @@ pub(crate) fn build_index_for_root_opts(
 ) -> anyhow::Result<()> {
     let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
     let canon_root = canon_root_cow.as_ref();
+    if !canon_root.is_dir() {
+        return Ok(());
+    }
     let dir = cache_dir();
     super::ensure_private_cache_dir(&dir)?;
 
@@ -1741,7 +1751,7 @@ pub(crate) fn build_index_for_root_opts(
         &final_path,
         &dir,
         canon_root,
-        prep.flags.saw_walk_errors,
+        prep.flags.saw_walk_errors || prep.flags.saw_non_utf8,
         &prep.err_paths,
     )?;
     Ok(())

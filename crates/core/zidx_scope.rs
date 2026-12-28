@@ -2046,6 +2046,12 @@ fn load_usable_query_index(root: &Path) -> Option<LoadedIndex> {
         return None;
     }
     if (idx.hdr.flags & HDR_FLAG_HAS_NON_UTF8) != 0 {
+        crate::telemetry::record_index_miss(
+            crate::telemetry::MISS_NON_UTF8_FILENAME,
+        );
+        if should_retry_walk_error_index(root, &idx.idx_file) {
+            spawn_background_index_build(root);
+        }
         return None;
     }
     if !idx.matches_live_external_ignores(root) {

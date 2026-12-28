@@ -35,6 +35,7 @@ const FILE_READ_ATTRIBUTES: u32 = 0x0000_0080;
 const OPEN_EXISTING: u32 = 3;
 const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const FILE_BASIC_INFO_CLASS: i32 = 0;
 const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
 const FIND_EX_INFO_BASIC: i32 = 1;
 const FIND_EX_SEARCH_NAME_MATCH: i32 = 0;
@@ -96,6 +97,17 @@ struct ByHandleFileInformation {
     file_index_low: u32,
 }
 const _: () = assert!(std::mem::size_of::<ByHandleFileInformation>() == 52);
+
+#[repr(C)]
+#[derive(Default)]
+struct FileBasicInfo {
+    creation_time: i64,
+    last_access_time: i64,
+    last_write_time: i64,
+    change_time: i64,
+    file_attributes: u32,
+}
+const _: () = assert!(std::mem::size_of::<FileBasicInfo>() == 40);
 
 #[repr(C)]
 #[derive(Default)]
@@ -417,9 +429,25 @@ fn stat_from_raw_handle(
         (u64::from(b.file_index_high) << 32) | u64::from(b.file_index_low);
     let multi_hardlink =
         (b.attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 && b.number_of_links > 1;
+    let mut basic = FileBasicInfo::default();
+    let ctime_ft = if unsafe {
+        GetFileInformationByHandleEx(
+            h,
+            FILE_BASIC_INFO_CLASS,
+            (&raw mut basic).cast(),
+            std::mem::size_of::<FileBasicInfo>() as u32,
+        )
+    } != 0
+        && basic.change_time > 0
+    {
+        let raw = basic.change_time as u64;
+        FileTime { low: raw as u32, high: (raw >> 32) as u32 }
+    } else {
+        b.creation_time
+    };
     Ok(VfsStat::from_parts(
         b.attrs,
-        b.creation_time,
+        ctime_ft,
         b.last_access_time,
         b.last_write_time,
         b.size_high,
@@ -455,7 +483,7 @@ pub(in crate::trigram_index) fn stat_path_os(
             std::ptr::null_mut(),
         )
     };
-    if h != INVALID_HANDLE_VALUE {
+    let open_err = if h != INVALID_HANDLE_VALUE {
         struct CloseGuard(Handle);
         impl Drop for CloseGuard {
             fn drop(&mut self) {
@@ -465,11 +493,13 @@ pub(in crate::trigram_index) fn stat_path_os(
             }
         }
         let _guard = CloseGuard(h);
-        if let Ok(st) = stat_from_raw_handle(h, Some(wide.as_ptr())) {
-            return Ok(st);
+        match stat_from_raw_handle(h, Some(wide.as_ptr())) {
+            Ok(st) => return Ok(st),
+            Err(err) => err,
         }
-    }
-    let open_err = io::Error::last_os_error();
+    } else {
+        io::Error::last_os_error()
+    };
     if follow_symlink {
         return fs::metadata(path)
             .map(|m| VfsStat::from_meta(&m))
@@ -1133,11 +1163,13 @@ pub(in crate::trigram_index) fn open_private_rw_file_os(
         .write(true)
         .truncate(truncate)
         .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)?;
-    if !f.metadata()?.is_file() {
+    let fst = stat_open_file(&f)?;
+    if !fst.is_reg() || (fst.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "refusing non-regular cache file",
+            "refusing non-regular or reparse cache file",
         ));
     }
     Ok(f)
@@ -1153,8 +1185,13 @@ pub(in crate::trigram_index) fn open_verified_owner_regular_os(
     let f = fs::OpenOptions::new()
         .read(true)
         .share_mode(SHARE_ALL)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .ok()?;
+    let fst = stat_open_file(&f).ok()?;
+    if !fst.is_reg() || (fst.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+        return None;
+    }
     let m = f.metadata().ok()?;
     m.is_file().then_some((f, m))
 }

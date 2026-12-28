@@ -1540,3 +1540,70 @@ fn unwire_agents_no_python_bashrc_timeout_and_zenfind_isolation() {
     assert!(!env_d.join("10-zengrep-path.conf").exists());
     assert!(env_d.join("99-keep.conf").exists());
 }
+
+/// Shared-group (`0664` / `setgid`) and `0777` mount in-tree ignore files stay honored across walk and `.zidx`.
+#[test]
+fn shared_group_and_0777_in_tree_ignores_are_honored() {
+    let env = TestEnv::new("sec_shared_group_0777_ignores");
+    let repo = env.path("shared_repo");
+    init_git_stub(&repo);
+    write_tree(
+        &repo,
+        &[
+            (".gitignore", "root_ignored.txt\n"),
+            ("root_ignored.txt", "SHARED_IGNORE_TOK\n"),
+            ("visible.txt", "SHARED_IGNORE_TOK\n"),
+            ("setgid_sub/.gitignore", "sg_ignored.txt\n"),
+            ("setgid_sub/sg_ignored.txt", "SHARED_IGNORE_TOK\n"),
+            ("setgid_sub/sg_kept.txt", "SHARED_IGNORE_TOK\n"),
+            ("wsl_mount/.ignore", "wsl_ignored.txt\n"),
+            ("wsl_mount/.rgignore", "rg_ignored.txt\n"),
+            ("wsl_mount/wsl_ignored.txt", "SHARED_IGNORE_TOK\n"),
+            ("wsl_mount/rg_ignored.txt", "SHARED_IGNORE_TOK\n"),
+            ("wsl_mount/mount_kept.txt", "SHARED_IGNORE_TOK\n"),
+        ],
+    );
+    fs::set_permissions(
+        repo.join(".gitignore"),
+        fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    fs::set_permissions(
+        repo.join("setgid_sub"),
+        fs::Permissions::from_mode(0o2775),
+    )
+    .unwrap();
+    fs::set_permissions(
+        repo.join("setgid_sub/.gitignore"),
+        fs::Permissions::from_mode(0o664),
+    )
+    .unwrap();
+    for rel in ["wsl_mount/.ignore", "wsl_mount/.rgignore"] {
+        fs::set_permissions(repo.join(rel), fs::Permissions::from_mode(0o777))
+            .unwrap();
+    }
+
+    env.warm(&repo);
+    let expected =
+        "setgid_sub/sg_kept.txt\nvisible.txt\nwsl_mount/mount_kept.txt\n";
+    for mode in ["--no-index", "--index"] {
+        let got = env.stdout_in(
+            &repo,
+            &[
+                mode,
+                "--path-separator",
+                "/",
+                "--sort",
+                "path",
+                "-l",
+                "SHARED_IGNORE_TOK",
+            ],
+        );
+        assert_eq!(got, expected, "mode={mode}");
+        let files = env.stdout_in(
+            &repo,
+            &[mode, "--path-separator", "/", "--files", "--sort", "path"],
+        );
+        assert_eq!(files, expected, "files mode={mode}");
+    }
+}

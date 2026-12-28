@@ -136,19 +136,68 @@ use super::{
     compute_posting_csum32, inspect_zidx_header, push_cstr, zidx_codec,
 };
 
-/// True for paths strictly inside the canonical `$TMPDIR` (ignored when it is an umbrella dir).
-pub(super) fn is_under_tmpdir(p: &Path) -> bool {
-    static TMPDIR: std::sync::OnceLock<Option<PathBuf>> =
+fn env_scratch_prefixes() -> &'static [PathBuf] {
+    static SCRATCH: std::sync::OnceLock<Box<[PathBuf]>> =
         std::sync::OnceLock::new();
-    TMPDIR
-        .get_or_init(|| {
-            crate::telemetry::env_non_empty_path("TMPDIR")
+    SCRATCH.get_or_init(|| {
+        let mut out = Vec::new();
+        for var in ["TMPDIR", "TEMP", "TMP"] {
+            let Some(raw) = crate::telemetry::env_non_empty_path(var)
                 .filter(|t| t.is_absolute())
-                .and_then(|t| fs::canonicalize(t).ok())
-                .filter(|t| !crate::safety_guard::is_umbrella_dir(t))
+            else {
+                continue;
+            };
+            if crate::safety_guard::is_umbrella_dir(&raw) {
+                continue;
+            }
+            let lex =
+                clean_verbatim_path(&crate::proc_shared::lexical_clean(&raw))
+                    .into_owned();
+            if !out.contains(&lex) {
+                out.push(lex);
+            }
+            if let Ok(canon) = fs::canonicalize(&raw)
+                && !crate::safety_guard::is_umbrella_dir(&canon)
+            {
+                let cl = clean_verbatim_path(&canon).into_owned();
+                if !out.contains(&cl) {
+                    out.push(cl);
+                }
+            }
+        }
+        out.into_boxed_slice()
+    })
+}
+
+/// True for scratch/ephemeral roots (`$TMPDIR`, `%TEMP%`, `%TMP%`, `/tmp`, `/var/tmp`, `~/.cache/...`).
+pub(super) fn is_scratch_path(p: &Path) -> bool {
+    let clean = clean_verbatim_path(p);
+    let p = clean.as_ref();
+    crate::proc_shared::is_ram_tmpfs_path(p)
+        || p.starts_with("/var/tmp")
+        || p.starts_with("/private/var/tmp")
+        || p.components().any(|c| c.as_os_str().eq_ignore_ascii_case(".cache"))
+        || env_scratch_prefixes().iter().any(|scr| {
+            #[cfg(windows)]
+            {
+                p.starts_with(scr) || {
+                    let ps = p.to_string_lossy().to_ascii_lowercase();
+                    let ss = scr
+                        .to_string_lossy()
+                        .trim_end_matches(['/', '\\'])
+                        .to_ascii_lowercase();
+                    !ss.is_empty()
+                        && (ps == ss
+                            || ps
+                                .strip_prefix(&ss)
+                                .is_some_and(|r| r.starts_with(['/', '\\'])))
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                p.starts_with(scr)
+            }
         })
-        .as_deref()
-        .is_some_and(|t| p != t && p.starts_with(t))
 }
 
 #[inline]
@@ -802,6 +851,62 @@ pub(super) fn open_private_rw_file(
     }
 }
 
+#[inline]
+pub(super) fn lock_fd_matches_path(file: &File, lock_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let (Ok(fm), Ok(pm)) =
+            (file.metadata(), fs::symlink_metadata(lock_path))
+        else {
+            return false;
+        };
+        (fm.dev(), fm.ino()) == (pm.dev(), pm.ino())
+    }
+    #[cfg(windows)]
+    {
+        let (Ok(fm), Ok(pm)) = (
+            stat_open_file(file),
+            zidx_vfs_win::stat_path_os(lock_path, false),
+        ) else {
+            return false;
+        };
+        fm.to_stamp().ino == pm.to_stamp().ino
+    }
+}
+
+#[cfg(unix)]
+fn open_and_flock_verified(
+    lock_path: &Path,
+    wait_lock: bool,
+) -> io::Result<Option<File>> {
+    let op =
+        if wait_lock { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
+    for _ in 0..8 {
+        let lf = open_private_rw_file(lock_path, false)?;
+        if unsafe { libc::flock(lf.as_raw_fd(), op) } != 0 {
+            return Ok(None);
+        }
+        if lock_fd_matches_path(&lf, lock_path) {
+            return Ok(Some(lf));
+        }
+    }
+    Ok(None)
+}
+
+pub(super) fn try_lock_verified_path(lock_path: &Path) -> Option<File> {
+    #[cfg(unix)]
+    {
+        open_and_flock_verified(lock_path, false).ok().flatten()
+    }
+    #[cfg(windows)]
+    {
+        let lf = open_private_rw_file(lock_path, false).ok()?;
+        (try_lock_exclusive_file(&lf, false)
+            && lock_fd_matches_path(&lf, lock_path))
+        .then_some(lf)
+    }
+}
+
 /// Acquires `flock(LOCK_EX | LOCK_NB)` on `lock_path` and passes an open dup'd descriptor
 /// across `exec` (`ZRG_LOCK_FD`) so there is zero unlock gap or duplicate-spawn race.
 #[cfg(unix)]
@@ -812,12 +917,9 @@ pub(super) fn spawn_holding_flock(
 ) {
     let Ok(exe) = std::env::current_exe() else { return };
     let _ = ensure_private_cache_dir(&cache_dir());
-    let Ok(lf) = open_private_rw_file(lock_path, false) else { return };
-    if unsafe { libc::flock(lf.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }
-        != 0
-    {
+    let Ok(Some(lf)) = open_and_flock_verified(lock_path, false) else {
         return;
-    }
+    };
     let dup_raw =
         unsafe { libc::fcntl(lf.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
     if dup_raw < 0 {
@@ -872,7 +974,6 @@ pub(super) fn acquire_or_adopt_flock(
     #[cfg(unix)]
     {
         static ADOPTED_LOCK_FD: AtomicBool = AtomicBool::new(false);
-        let lock_file = open_private_rw_file(lock_path, false)?;
         let flock_op = if wait_lock {
             libc::LOCK_EX
         } else {
@@ -882,7 +983,7 @@ pub(super) fn acquire_or_adopt_flock(
             && let Some(raw_fd) = std::env::var("ZRG_LOCK_FD")
                 .ok()
                 .and_then(|s| s.trim().parse::<libc::c_int>().ok())
-                .filter(|&fd| fd >= 3 && fd != lock_file.as_raw_fd())
+                .filter(|&fd| fd >= 3)
         {
             let fl = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
             if fl >= 0 {
@@ -890,34 +991,25 @@ pub(super) fn acquire_or_adopt_flock(
                     libc::fcntl(raw_fd, libc::F_SETFD, fl | libc::FD_CLOEXEC)
                 };
                 let adopted = unsafe { File::from_raw_fd(raw_fd) };
-                if let (Ok(am), Ok(lm)) =
-                    (adopted.metadata(), lock_file.metadata())
-                    && (am.dev(), am.ino()) == (lm.dev(), lm.ino())
-                {
-                    drop(lock_file);
-                    return Ok((unsafe {
-                        libc::flock(adopted.as_raw_fd(), flock_op)
-                    } == 0)
-                        .then_some(adopted));
+                if lock_fd_matches_path(&adopted, lock_path) {
+                    if unsafe { libc::flock(adopted.as_raw_fd(), flock_op) }
+                        != 0
+                    {
+                        return Ok(None);
+                    }
+                    if lock_fd_matches_path(&adopted, lock_path) {
+                        return Ok(Some(adopted));
+                    }
                 }
                 drop(adopted);
             }
         }
-        Ok((unsafe { libc::flock(lock_file.as_raw_fd(), flock_op) } == 0)
-            .then_some(lock_file))
+        open_and_flock_verified(lock_path, wait_lock)
     }
     #[cfg(windows)]
     {
         acquire_or_adopt_flock_os(lock_path, wait_lock)
     }
-}
-
-#[cfg(unix)]
-#[inline]
-pub(super) fn try_lock_exclusive_file(file: &File, wait_lock: bool) -> bool {
-    let op =
-        if wait_lock { libc::LOCK_EX } else { libc::LOCK_EX | libc::LOCK_NB };
-    unsafe { libc::flock(file.as_raw_fd(), op) == 0 }
 }
 
 #[derive(Clone, Copy)]
@@ -1823,16 +1915,17 @@ fn sync_walk_error_stamp_file(
     let _ = fs::remove_file(&tmp_err);
 }
 
-pub(crate) fn should_retry_walk_error_index(
+fn should_retry_walk_error_index_inner(
     canon_root: &Path,
     idx_file: &File,
+    debounce: bool,
 ) -> bool {
     let age = idx_file
         .metadata()
         .and_then(|m| m.modified())
         .ok()
         .and_then(|t| t.elapsed().ok());
-    if age.is_some_and(|a| a < Duration::from_millis(250)) {
+    if debounce && age.is_some_and(|a| a < Duration::from_millis(250)) {
         return false;
     }
     let err_file =
@@ -1868,6 +1961,22 @@ pub(crate) fn should_retry_walk_error_index(
         }
     }
     age.is_none_or(|a| a >= Duration::from_secs(60))
+}
+
+#[inline]
+pub(crate) fn should_retry_walk_error_index(
+    canon_root: &Path,
+    idx_file: &File,
+) -> bool {
+    should_retry_walk_error_index_inner(canon_root, idx_file, true)
+}
+
+#[inline]
+pub(crate) fn should_retry_walk_error_index_now(
+    canon_root: &Path,
+    idx_file: &File,
+) -> bool {
+    should_retry_walk_error_index_inner(canon_root, idx_file, false)
 }
 
 /// Sequential 128 KiB `read_at` buffered reader over `.zidx` postings.
@@ -2016,10 +2125,7 @@ pub(super) fn record_index_use(idx_file: &File) {
 }
 
 fn is_scratch_root(root: &Path) -> bool {
-    root.starts_with("/tmp")
-        || root.starts_with("/var/tmp")
-        || root.components().any(|c| c.as_os_str() == ".cache")
-        || is_under_tmpdir(root)
+    is_scratch_path(root)
 }
 
 fn is_superseded_zidx_magic(path: &Path) -> bool {
@@ -2041,23 +2147,18 @@ fn prune_cache(dir: &Path, canon_root: &Path) {
     let Ok(rd) = fs::read_dir(dir) else { return };
     let self_hash = hash_root(canon_root);
     let remove_index = |stem: &str| {
-        // Hold `.lock` non-blocking before removing so we never unlink an active builder's lock.
+        // Hold verified `.lock` non-blocking before removing so we never unlink an active builder's lock.
         let lock_path = cache_artifact_path(dir, stem, "lock");
-        let _lock_guard = match open_private_rw_file(&lock_path, false) {
-            Ok(lf) => {
-                if !try_lock_exclusive_file(&lf, false) {
-                    return false;
-                }
-                Some(lf)
-            }
-            Err(_) => None,
+        let Some(_lock_guard) = try_lock_verified_path(&lock_path) else {
+            return false;
         };
-        for ext in ["zidx", "lock", "err_dirs"] {
+        for ext in ["zidx", "err_dirs", "lock"] {
             let _ = fs::remove_file(cache_artifact_path(dir, stem, ext));
         }
         true
     };
     let (mut kept, mut total_bytes) = (Vec::new(), 0u64);
+    let mut orphan_index_stems = HashSet::new();
     let mut watch_stems = HashSet::new();
     for ent in rd.flatten() {
         let fname = ent.file_name();
@@ -2100,10 +2201,12 @@ fn prune_cache(dir: &Path, canon_root: &Path) {
             if idle > DAY_SECS {
                 let _ = fs::remove_file(ent.path());
             }
-        } else if let Some((stem, ext)) = name.rsplit_once('.')
-            && WATCH_EXTS.contains(&ext)
-        {
-            watch_stems.insert(stem.to_owned());
+        } else if let Some((stem, ext)) = name.rsplit_once('.') {
+            if matches!(ext, "lock" | "err_dirs") {
+                orphan_index_stems.insert(stem.to_owned());
+            } else if WATCH_EXTS.contains(&ext) {
+                watch_stems.insert(stem.to_owned());
+            }
         }
     }
     kept.sort_unstable_by(|a, b| b.cmp(a));
@@ -2114,24 +2217,35 @@ fn prune_cache(dir: &Path, canon_root: &Path) {
         total_bytes -= if evict { *bytes } else { 0 };
         !evict
     });
-    // Watcher files of other engine builds, or of roots that no longer have an index.
-    let live_roots: HashSet<&str> = kept
+    let live_stems: HashSet<&str> = kept
         .iter()
         .map(|(_, _, stem)| stem.as_str())
         .chain([self_hash.as_str()])
-        .map(|stem| &stem[..WATCH_ROOT_DIGITS])
         .collect();
+    for stem in orphan_index_stems {
+        if live_stems.contains(stem.as_str()) {
+            continue;
+        }
+        let lock_path = cache_artifact_path(dir, &stem, "lock");
+        if let Some(_guard) = try_lock_verified_path(&lock_path)
+            && !cache_artifact_path(dir, &stem, "zidx").exists()
+        {
+            for ext in ["err_dirs", "lock"] {
+                let _ = fs::remove_file(cache_artifact_path(dir, &stem, ext));
+            }
+        }
+    }
+    // Watcher files of other engine builds, or of roots that no longer have an index.
+    let live_roots: HashSet<&str> =
+        live_stems.iter().map(|&stem| &stem[..WATCH_ROOT_DIGITS]).collect();
     for stem in watch_stems {
         let (root_digits, engine) = stem.split_at(WATCH_ROOT_DIGITS);
         if engine == ENGINE_FP && live_roots.contains(root_digits) {
             continue;
         }
-        // Holding the lock proves that no watcher is alive behind these files.
-        if let Ok(lock) = open_private_rw_file(
-            &cache_artifact_path(dir, &stem, "wlock"),
-            false,
-        ) && try_lock_exclusive_file(&lock, false)
-        {
+        // Holding the verified lock proves that no watcher is alive behind these files.
+        let wlock_path = cache_artifact_path(dir, &stem, "wlock");
+        if let Some(_guard) = try_lock_verified_path(&wlock_path) {
             for ext in WATCH_EXTS {
                 let _ = fs::remove_file(cache_artifact_path(dir, &stem, ext));
             }
