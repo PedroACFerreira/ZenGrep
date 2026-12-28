@@ -21,18 +21,16 @@ mod flags;
 mod haystack;
 mod hw_topo;
 mod logger;
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 mod non_unix_stubs;
 #[cfg(not(any(unix, windows)))]
-use non_unix_stubs::parallel_file;
-#[cfg(not(unix))]
-use non_unix_stubs::trigram_index;
+use non_unix_stubs::{parallel_file, trigram_index};
 #[cfg(any(unix, windows))]
 mod parallel_file;
 mod proc_shared;
 mod safety_guard;
 mod telemetry;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod trigram_index;
 
 #[cfg(all(target_env = "musl", target_pointer_width = "64"))]
@@ -48,6 +46,13 @@ static ZRG_CORE_BINARY_MARKER: &[u8; 32] =
 
 #[inline]
 pub(crate) fn note_broken_pipe() {
+    #[cfg(unix)]
+    if messages::is_gnu_grep_compat() && messages::sigpipe_was_ignored() {
+        messages::eprint_gnu_stdout_write_error(
+            &std::io::Error::from_raw_os_error(libc::EPIPE),
+        );
+        return;
+    }
     SAW_BROKEN_PIPE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
 
@@ -71,8 +76,9 @@ pub(crate) fn handle_stdout_error(
 }
 
 /// Agent-tool modes reachable both as a leading argv flag (early dispatch) and via `special`.
-const AGENT_TOOL_FLAGS: [(&str, &str, SpecialMode); 3] = [
+const AGENT_TOOL_FLAGS: [(&str, &str, SpecialMode); 4] = [
     ("--audit-agents", "--zrg-audit-agents", SpecialMode::ZrgAuditAgents),
+    ("--unwire-agents", "--zrg-unwire-agents", SpecialMode::ZrgUnwireAgents),
     ("--verify", "--zrg-verify", SpecialMode::ZrgVerify),
     ("--bench", "--zrg-bench", SpecialMode::ZrgBench),
 ];
@@ -128,6 +134,9 @@ fn run_agent_tool_special(
                     }
                 });
             agent_tools::run_builtin_bench(pos_dir.as_deref())
+        }
+        (SpecialMode::ZrgUnwireAgents, _) => {
+            Ok((agent_tools::run_unwire_agents_cli()?, 0))
         }
         (SpecialMode::ZrgVerify, trailing_opt) => {
             let fwd = trailing_opt.unwrap_or_else(filtered_argv);
@@ -234,6 +243,13 @@ fn handle_top_level_error(
         if let Some(ioerr) = cause.downcast_ref::<std::io::Error>()
             && ioerr.kind() == std::io::ErrorKind::BrokenPipe
         {
+            if messages::is_gnu_grep_compat()
+                && messages::sigpipe_was_ignored()
+            {
+                messages::eprint_gnu_stdout_write_error(ioerr);
+                telemetry::emit_telemetry_on_exit(proc_started, 2);
+                return 2;
+            }
             telemetry::emit_telemetry_on_exit(proc_started, 0);
             messages::exit_broken_pipe();
         }
@@ -313,10 +329,15 @@ fn run(result: crate::flags::ParseResult<HiArgs>) -> anyhow::Result<u8> {
         }
         ParseResult::Ok(args) => args,
     };
+    // `zrg-grep-shim` passes `--hidden` iff `-r`/`-R` is active; when `--hidden` is off,
+    // multi-operand `grep pat f1 f2` is non-recursive and must stream in exact CLI order.
+    let gnu_non_recursive = !args.hidden();
     let force_gnu_seq = messages::is_gnu_grep_compat() && {
         let r = args.raw_cli_paths();
         r.len() > 1
-            && (args.quit_after_match()
+            && (gnu_non_recursive
+                || args.quit_after_match()
+                || r.iter().any(|p| p == std::path::Path::new("-"))
                 || (1..r.len()).any(|i| r[..i].contains(&r[i])))
     };
     let matched = match args.mode() {
@@ -1169,6 +1190,7 @@ fn special(mode: SpecialMode) -> anyhow::Result<u8> {
         SpecialMode::ZrgGain => telemetry::render_gain_report(false),
         SpecialMode::ZrgGainJson => telemetry::render_gain_report(true),
         SpecialMode::ZrgAuditAgents
+        | SpecialMode::ZrgUnwireAgents
         | SpecialMode::ZrgBench
         | SpecialMode::ZrgVerify => {
             let (out, code) = run_agent_tool_special(mode, None)?;

@@ -1,9 +1,7 @@
 /*!
-Fallback stubs for targets without `trigram_index` (`Windows`, `WASI`) or
-`parallel_file` (`WASI`).
+Fallback stubs for targets without `trigram_index` or `parallel_file` (`WASI`).
 */
 
-#[cfg(not(any(unix, windows)))]
 pub(crate) mod parallel_file {
     use std::io;
     use termcolor::WriteColor;
@@ -71,7 +69,7 @@ pub(crate) mod trigram_index {
     pub(crate) fn status_report(
         _target_root: Option<&Path>,
     ) -> anyhow::Result<String> {
-        Ok("ZenGrep (.zidx) trigram catalog: Unix-only (standard SIMD walker active on this OS)\n"
+        Ok("ZenGrep (.zidx) trigram catalog: Unix/Windows-only (standard SIMD walker active on this target)\n"
             .to_owned())
     }
 
@@ -85,11 +83,11 @@ pub(crate) mod trigram_index {
         _roots: &[PathBuf],
         _threads: usize,
     ) -> anyhow::Result<String> {
-        Ok("ZenGrep (.zidx) trigram catalog is Unix-only; no index needed on this OS.\n".to_owned())
+        Ok("ZenGrep (.zidx) trigram catalog is Unix/Windows-only; no index needed on this target.\n".to_owned())
     }
 
     pub(crate) fn clear_cache() -> anyhow::Result<String> {
-        Ok("ZenGrep cache is empty (Unix-only catalog).\n".to_owned())
+        Ok("ZenGrep cache is empty (Unix/Windows-only catalog).\n".to_owned())
     }
 
     pub(crate) fn run_watch_daemon_for_root(_canon_root: &Path) {}

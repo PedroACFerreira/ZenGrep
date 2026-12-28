@@ -3,21 +3,19 @@ The half of the watcher that runs inside a searching `zrg`: finding, starting, a
 asking them about an index, and turning their answers into files to search.
 */
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use std::{
-    collections::HashSet,
-    fs::{self, File},
-    os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
 };
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::trigram_index::{
     DiskDirRec, DiskFileRec, FILE_FLAG_BINARY_NUL, FILE_FLAG_HIDDEN_DEFAULT,
-    FILE_FLAG_MULTI_HARDLINK, FILE_FLAG_SYMLINK, QueryScope, RootSearchPrep,
-    format_display_path, index_file_path, indexed_dir_in_scope,
-    push_dot_git_supplement, rel_within_sub, should_trigger_async_refresh,
-    spawn_background_index_build,
+    FILE_FLAG_MULTI_HARDLINK, FILE_FLAG_SYMLINK, QueryScope, RawRootDir,
+    RootDirHandle, RootSearchPrep, format_display_path, index_file_path,
+    indexed_dir_in_scope, push_dot_git_supplement, rel_within_sub,
+    should_trigger_async_refresh, spawn_background_index_build,
     zidx_scope::{
         ancestor_scope_has_stale_ignore_or_nested_git,
         dir_gained_ignore_or_git, ignore_stamps_match,
@@ -27,7 +25,10 @@ use crate::trigram_index::{
 };
 
 #[derive(Debug)]
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 pub(in crate::trigram_index) enum WatchStatus {
     Clean,
     DirtyDirs(Vec<u32>),
@@ -35,9 +36,11 @@ pub(in crate::trigram_index) enum WatchStatus {
 }
 
 /// Rebuilds an index that no longer covers all folders, once it is older than a size-scaled cooldown.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn refresh_outgrown_index(idx_root: &Path, num_files: usize) {
-    let cooldown = Duration::from_secs(30 + (num_files / 1_000) as u64);
-    let old_enough = fs::metadata(index_file_path(idx_root))
+    let cooldown =
+        std::time::Duration::from_secs(30 + (num_files / 1_000) as u64);
+    let old_enough = std::fs::metadata(index_file_path(idx_root))
         .and_then(|m| m.modified())
         .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= cooldown));
     if old_enough {
@@ -45,7 +48,7 @@ fn refresh_outgrown_index(idx_root: &Path, num_files: usize) {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod rpc {
     use std::{
         fs::{self, File},
@@ -73,9 +76,9 @@ mod rpc {
             HiArgs, PosDirSpec, SearchMode, SortModeKind, WatcherFilterSpec,
         },
         trigram_index::{
-            LoadedIndex, RootSearchPrep, cache_dir, index_file_path,
-            passes_globs_and_types, promote_to_enclosing_git_root,
-            push_dot_git_supplement, zidx_vfs,
+            LoadedIndex, RootDirHandle, RootSearchPrep, cache_dir,
+            index_file_path, passes_globs_and_types,
+            promote_to_enclosing_git_root, push_dot_git_supplement, zidx_vfs,
         },
     };
 
@@ -601,7 +604,7 @@ mod rpc {
 
         let mut paths = Vec::new();
         if !filtered.is_empty() {
-            let root = Arc::new(File::open(&idx_root).ok()?);
+            let root = Arc::new(RootDirHandle::open(&idx_root).ok()?);
             paths = super::build_sparse_display_paths(
                 filtered,
                 user_root,
@@ -706,14 +709,16 @@ mod rpc {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 mod rpc {
-    use std::{fs::File, path::Path};
+    use std::{fs::File, path::Path, sync::Arc};
 
     use super::WatchStatus;
     use crate::{
         flags::{HiArgs, SearchMode},
-        trigram_index::{LoadedIndex, RootSearchPrep},
+        trigram_index::{
+            LoadedIndex, QueryScope, RootDirHandle, RootSearchPrep,
+        },
     };
 
     pub(in crate::trigram_index) fn query_repo_status(
@@ -747,9 +752,21 @@ mod rpc {
     ) -> Option<(File, u64)> {
         None
     }
+    pub(in crate::trigram_index) fn try_prepare_watcher_sparse(
+        _: &QueryScope<'_>,
+        _: bool,
+        _: bool,
+        _: &Arc<RootDirHandle>,
+        _: &[u64],
+        _: &[u32],
+    ) -> anyhow::Result<Option<RootSearchPrep>> {
+        Ok(None)
+    }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub(in crate::trigram_index) use self::rpc::try_prepare_watcher_sparse;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) use self::rpc::{clear_watch_fail, record_watch_fail};
 pub(in crate::trigram_index) use self::rpc::{
     count_active_watchers_in_dir, query_repo_status, spawn_background_watcher,
@@ -759,6 +776,7 @@ pub(in crate::trigram_index) use self::rpc::{
 
 /// Watcher-path dir gate: never descends follow-only dirs; skips hidden dirs unless `--hidden`
 /// or a `-g` whitelist could re-include them.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[inline]
 fn watch_dir_in_scope<'a>(
     qsc: &QueryScope<'a>,
@@ -776,12 +794,14 @@ fn watch_dir_in_scope<'a>(
     Ok(scoped.map(|(full, _)| full))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 enum SparseFileVis {
     Visible(String),
     FilteredOut,
     Corrupt,
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn file_passes_sparse_visibility(
     qsc: &QueryScope<'_>,
     fid: usize,
@@ -813,14 +833,16 @@ fn file_passes_sparse_visibility(
     })
 }
 
-type SparseCandidate = (PathBuf, Option<(Arc<File>, String)>);
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+type SparseCandidate = (PathBuf, Option<(Arc<RootDirHandle>, String)>);
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn build_sparse_display_paths<S: AsRef<str> + Into<String>>(
     rels: Vec<S>,
     user_root: &Path,
     has_implicit: bool,
     sub_prefix: Option<&str>,
-    root_dir_arc: &Arc<File>,
+    root_dir_arc: &Arc<RootDirHandle>,
 ) -> Vec<SparseCandidate> {
     rels.into_iter()
         .map(|rel| {
@@ -835,14 +857,16 @@ fn build_sparse_display_paths<S: AsRef<str> + Into<String>>(
         .collect()
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(in crate::trigram_index) fn try_prepare_watcher_sparse(
     qsc: &QueryScope<'_>,
     has_narrowing_scope: bool,
     supplement_dot_git: bool,
-    root_dir_arc: &Arc<File>,
+    root_dir_arc: &Arc<RootDirHandle>,
     base_candidate_bits: &[u64],
     dirty_dis: &[u32],
 ) -> anyhow::Result<Option<RootSearchPrep>> {
+    use std::collections::HashSet;
     let raw_hits: usize =
         base_candidate_bits.iter().map(|w| w.count_ones() as usize).sum();
     if raw_hits > 2_048
@@ -867,7 +891,7 @@ pub(in crate::trigram_index) fn try_prepare_watcher_sparse(
     if !dirty_dis.is_empty() {
         let Some(changes) = collect_dirty_dir_changes(
             qsc,
-            root_dir_arc.as_raw_fd(),
+            root_dir_arc.raw(),
             dirty_dis,
             &mut rels,
         ) else {
@@ -918,14 +942,16 @@ pub(in crate::trigram_index) fn try_prepare_watcher_sparse(
 
 /// Queues what changed in `dirty_dis` since the index was built, edited and new files alike, and returns
 /// the ids of indexed files whose entry no longer holds. `None` when ignore rules changed as well.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn collect_dirty_dir_changes(
     qsc: &QueryScope<'_>,
-    root_fd: libc::c_int,
+    root_raw: RawRootDir<'_>,
     dirty_dis: &[u32],
     rels: &mut Vec<String>,
-) -> Option<HashSet<u32>> {
+) -> Option<std::collections::HashSet<u32>> {
+    use std::collections::HashSet;
     let (idx, dirs) = (qsc.idx, qsc.idx.dirs());
-    let known_ig_rels = ignore_stamps_match(idx, root_fd)?;
+    let known_ig_rels = ignore_stamps_match(idx, root_raw)?;
     let (mut outdated, mut in_scope) =
         (HashSet::new(), Vec::with_capacity(dirty_dis.len()));
     let (mut above_changed, mut gained_hardlink) = (false, false);
@@ -942,10 +968,10 @@ fn collect_dirty_dir_changes(
         };
         in_scope.push(di);
         let dir_recs = idx.dir_files(drec)?;
-        let Some(dfd) = zidx_vfs::open_indexed_dir_guard(idx, root_fd, drec)
+        let Some(dfd) = zidx_vfs::open_indexed_dir_guard(idx, root_raw, drec)
         else {
-            if std::io::Error::last_os_error().raw_os_error()
-                != Some(libc::ENOENT)
+            if std::io::Error::last_os_error().kind()
+                != std::io::ErrorKind::NotFound
             {
                 return None;
             }
@@ -965,22 +991,21 @@ fn collect_dirty_dir_changes(
                 continue;
             }
             let name = idx.rec_basename_cstr(frec)?;
-            // SAFETY: names in the pool are NUL-terminated and `idx` outlives this borrow.
-            let name = unsafe { std::ffi::CStr::from_ptr(name) };
-            let st = zidx_vfs::fstatat_entry(dfd.raw(), name, false)
-                .filter(|st| (st.st_mode & libc::S_IFMT) == libc::S_IFREG);
-            let gained_hl = st.is_some_and(|st| {
-                st.st_nlink > 1 && (frec.flags & FILE_FLAG_MULTI_HARDLINK) == 0
+            let st =
+                dfd.stat_entry(name, false).filter(zidx_vfs::VfsStat::is_reg);
+            let gained_hl = st.as_ref().is_some_and(|st| {
+                st.is_multi_hardlink()
+                    && (frec.flags & FILE_FLAG_MULTI_HARDLINK) == 0
             });
             gained_hardlink |= gained_hl;
-            if !gained_hl && st.is_some_and(|st| frec.matches_libc_file(&st)) {
+            if !gained_hl
+                && st.as_ref().is_some_and(|st| frec.matches_vfs_file(st))
+            {
                 continue;
             }
             outdated.insert(fid);
-            if st.is_some_and(|st| {
-                qsc.args
-                    .max_filesize()
-                    .is_none_or(|lim| st.st_size.max(0) as u64 <= lim)
+            if st.as_ref().is_some_and(|st| {
+                qsc.args.max_filesize().is_none_or(|lim| st.size() <= lim)
             }) && let SparseFileVis::Visible(rel) =
                 file_passes_sparse_visibility(qsc, fid as usize, frec)
             {
@@ -999,7 +1024,7 @@ fn collect_dirty_dir_changes(
         return None;
     }
     let delta =
-        qsc.resolve_dirty_dirs_delta(root_fd, &in_scope, false, |rel, _| {
+        qsc.resolve_dirty_dirs_delta(root_raw, &in_scope, false, |rel, _| {
             rels.push(rel.to_owned());
             true
         })?;
@@ -1018,11 +1043,12 @@ fn collect_dirty_dir_changes(
 }
 
 /// Queues the indexed files whose entry still holds and that the trigrams did not rule out.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn collect_indexed_hits(
     qsc: &QueryScope<'_>,
     base_candidate_bits: &[u64],
     always_fids: &[u32],
-    outdated: &HashSet<u32>,
+    outdated: &std::collections::HashSet<u32>,
     rels: &mut Vec<String>,
 ) -> bool {
     let (idx, max_fs) = (qsc.idx, qsc.args.max_filesize());
@@ -1070,6 +1096,7 @@ fn collect_indexed_hits(
     })
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn watcher_sparse_eligible_count(
     qsc: &QueryScope<'_>,
     has_narrowing_scope: bool,

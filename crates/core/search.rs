@@ -239,7 +239,16 @@ impl<W: WriteColor> SearchWorker<W> {
 
         self.searcher.set_binary_detection(bin);
         if haystack.is_stdin() {
-            self.search_reader(path, &mut io::stdin().lock())
+            #[cfg(unix)]
+            {
+                use std::os::fd::FromRawFd;
+                let mut raw = std::mem::ManuallyDrop::new(unsafe {
+                    std::fs::File::from_raw_fd(libc::STDIN_FILENO)
+                });
+                return self.search_reader(path, &mut *raw);
+            }
+            #[cfg(not(unix))]
+            return self.search_reader(path, &mut io::stdin().lock());
         } else if self.should_preprocess(path) {
             self.search_preprocessor(path)
         } else if self.should_decompress(path) {
@@ -661,7 +670,6 @@ fn update_gnu_sep_state(
 }
 
 trait SinkRunner {
-    const CHECK_SUMMARY_GNU_BIN: bool;
     fn run<M: Matcher, S: grep::searcher::Sink<Error = io::Error>>(
         self,
         searcher: &mut grep::searcher::Searcher,
@@ -673,7 +681,6 @@ trait SinkRunner {
 
 struct OpenFileSource<'a>(&'a std::fs::File, Option<u64>);
 impl SinkRunner for OpenFileSource<'_> {
-    const CHECK_SUMMARY_GNU_BIN: bool = true;
     #[inline]
     fn run<M: Matcher, S: grep::searcher::Sink<Error = io::Error>>(
         self,
@@ -688,7 +695,6 @@ impl SinkRunner for OpenFileSource<'_> {
 
 struct PathSource(Option<u64>);
 impl SinkRunner for PathSource {
-    const CHECK_SUMMARY_GNU_BIN: bool = true;
     #[inline]
     fn run<M: Matcher, S: grep::searcher::Sink<Error = io::Error>>(
         self,
@@ -704,7 +710,6 @@ impl SinkRunner for PathSource {
 
 struct ReaderSource<'a, R>(&'a mut R);
 impl<R: io::Read> SinkRunner for ReaderSource<'_, R> {
-    const CHECK_SUMMARY_GNU_BIN: bool = false;
     #[inline]
     fn run<M: Matcher, S: grep::searcher::Sink<Error = io::Error>>(
         self,
@@ -753,8 +758,7 @@ fn search_with_sink_runner<M: Matcher, W: WriteColor, R: SinkRunner>(
         Printer::Summary(ref mut p) => {
             let mut sink = p.sink_with_path(matcher, path);
             runner.run(searcher, matcher, path, &mut sink)?;
-            if R::CHECK_SUMMARY_GNU_BIN
-                && crate::messages::is_gnu_grep_compat()
+            if crate::messages::is_gnu_grep_compat()
                 && searcher.binary_detection().convert_byte().is_some()
                 && searcher.max_matches().is_some()
                 && sink.has_match()

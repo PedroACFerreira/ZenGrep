@@ -24,6 +24,20 @@ fn is_zrg_binary(cand: &Path, self_exe: &Path) -> bool {
         || crate::doctor::contains_zengrep_marker(cand)
 }
 
+fn is_shim_binary(cand: &Path, shim_exe: Option<&Path>) -> bool {
+    shim_exe.is_some_and(|s| crate::doctor::same_inode(cand, s))
+        || crate::doctor::contains_shim_marker(cand)
+}
+
+fn sibling_grep_shim(zrg_exe: &Path) -> Option<PathBuf> {
+    let dir = zrg_exe.parent()?;
+    let name =
+        if cfg!(windows) { "zrg-grep-shim.exe" } else { "zrg-grep-shim" };
+    let cand = dir.join(name);
+    (cand.is_file() && crate::doctor::contains_shim_marker(&cand))
+        .then_some(cand)
+}
+
 fn simd_short_tag() -> &'static str {
     let simd = grep::regex::active_simd_tier_label();
     if simd.contains("AVX-512") {
@@ -97,12 +111,16 @@ enum RootKind {
     Home,
     XdgData,
     XdgCfg,
+    AppData,
+    LocalAppData,
 }
 
 struct AgentEnvRoots {
     home: PathBuf,
     xdg_data: PathBuf,
     xdg_cfg: PathBuf,
+    appdata: PathBuf,
+    local_appdata: PathBuf,
 }
 
 impl AgentEnvRoots {
@@ -114,13 +132,20 @@ impl AgentEnvRoots {
         )?;
         let xdg_cfg =
             crate::proc_shared::xdg_or_home_dir("XDG_CONFIG_HOME", ".config")?;
-        Some(Self { home, xdg_data, xdg_cfg })
+        let appdata = crate::proc_shared::env_non_empty_path("APPDATA")
+            .unwrap_or_else(|| home.join("AppData/Roaming"));
+        let local_appdata =
+            crate::proc_shared::env_non_empty_path("LOCALAPPDATA")
+                .unwrap_or_else(|| home.join("AppData/Local"));
+        Some(Self { home, xdg_data, xdg_cfg, appdata, local_appdata })
     }
     fn root(&self, k: RootKind) -> &Path {
         match k {
             RootKind::Home => &self.home,
             RootKind::XdgData => &self.xdg_data,
             RootKind::XdgCfg => &self.xdg_cfg,
+            RootKind::AppData => &self.appdata,
+            RootKind::LocalAppData => &self.local_appdata,
         }
     }
 }
@@ -155,6 +180,11 @@ const AGENT_ADAPTERS: &[AgentSpec] = &[
             globs: &[
                 (RootKind::Home, ".local/share/cursor-agent/versions/*/rg"),
                 (RootKind::XdgData, "cursor-agent/versions/*/rg"),
+                (RootKind::LocalAppData, "cursor-agent/versions/*/rg"),
+                (
+                    RootKind::LocalAppData,
+                    "Programs/cursor/resources/app/node_modules/@vscode/ripgrep/bin/rg",
+                ),
                 (
                     RootKind::XdgCfg,
                     "Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions/*/rg",
@@ -164,15 +194,15 @@ const AGENT_ADAPTERS: &[AgentSpec] = &[
                     "Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions/*/rg",
                 ),
                 (
-                    RootKind::Home,
-                    "AppData/Roaming/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions/*/rg",
+                    RootKind::AppData,
+                    "Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions/*/rg",
                 ),
             ],
             marker_dirs: &[
                 (RootKind::Home, ".cursor"),
                 (RootKind::XdgCfg, "Cursor"),
                 (RootKind::Home, "Library/Application Support/Cursor"),
-                (RootKind::Home, "AppData/Roaming/Cursor"),
+                (RootKind::AppData, "Cursor"),
             ],
             cli_names: &["cursor-agent"],
             override_hint: "cursor-agent/versions/*/rg",
@@ -329,6 +359,49 @@ fn expand_agent_globs(
     out
 }
 
+fn expand_agent_restore_targets(
+    roots: &AgentEnvRoots,
+    globs: &[(RootKind, &'static str)],
+) -> Vec<PathBuf> {
+    let mut raw = Vec::new();
+    for &(rk, pat) in globs {
+        let segs: Vec<&str> = pat.split('/').collect();
+        expand_rel_glob(roots.root(rk), &segs, &mut raw);
+    }
+    let mut out = Vec::new();
+    for p in raw {
+        let cand = match p
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".stock"))
+        {
+            Some(base) if !base.is_empty() => p.with_file_name(base),
+            _ => p,
+        };
+        let Some(name) = cand.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_non_binary_sidecar_name(name)
+            || name.ends_with(".stock")
+            || name.contains(".bak.")
+            || name.contains(".zrg-link.")
+            || name.contains(".zrg-bin.")
+            || name.contains(".tmp.")
+            || cand.is_dir()
+        {
+            continue;
+        }
+        let stock = path_with_suffix(&cand, ".stock");
+        if (fs::symlink_metadata(&cand).is_ok()
+            || fs::symlink_metadata(&stock).is_ok())
+            && !out.contains(&cand)
+        {
+            out.push(cand);
+        }
+    }
+    out
+}
+
 fn path_with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut name =
         path.file_name().unwrap_or(std::ffi::OsStr::new("rg")).to_os_string();
@@ -475,18 +548,20 @@ fn backup_unwired_agent_target(
     Ok(())
 }
 
-fn wire_one_agent_binary(
+fn wire_or_create_bin_link(
     target: &Path,
-    zrg_exe: &Path,
+    src_bin: &Path,
+    already_wired: impl FnOnce(&Path) -> bool,
 ) -> anyhow::Result<bool> {
-    if is_zrg_binary(target, zrg_exe) {
+    if already_wired(target) {
         return Ok(false);
     }
-    let lmd = fs::symlink_metadata(target)?;
-    if lmd.is_dir() {
-        return Ok(false);
+    if let Ok(lmd) = fs::symlink_metadata(target) {
+        if lmd.is_dir() {
+            return Ok(false);
+        }
+        backup_unwired_agent_target(target, &lmd)?;
     }
-    backup_unwired_agent_target(target, &lmd)?;
     let sfx = if cfg!(unix) { "link" } else { "bin" };
     let tmp = path_with_suffix(
         target,
@@ -494,13 +569,23 @@ fn wire_one_agent_binary(
     );
     let _ = fs::remove_file(&tmp);
     #[cfg(unix)]
-    std::os::unix::fs::symlink(zrg_exe, &tmp)?;
+    std::os::unix::fs::symlink(src_bin, &tmp)?;
     #[cfg(not(unix))]
-    fs::copy(zrg_exe, &tmp)?;
+    fs::copy(src_bin, &tmp)?;
     fs::rename(&tmp, target).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })?;
     Ok(true)
+}
+
+fn wire_one_agent_binary(
+    target: &Path,
+    zrg_exe: &Path,
+) -> anyhow::Result<bool> {
+    if fs::symlink_metadata(target).is_err() {
+        return Ok(false);
+    }
+    wire_or_create_bin_link(target, zrg_exe, |p| is_zrg_binary(p, zrg_exe))
 }
 
 /// Whether `rg` resolves to zrg on `path_var` (the process `PATH` when `None`).
@@ -512,25 +597,29 @@ fn rg_is_zrg_on(path_var: Option<&str>, self_exe: &Path) -> bool {
     hits.first().is_some_and(|p| is_zrg_binary(p, self_exe))
 }
 
-/// Makes `rg` resolve to `target_zrg` like `scripts/install.sh` does: an absolute `rg -> zrg`
-/// link beside zrg, with a foreign `rg` there kept as `rg.stock`. Returns the directory Claude
-/// Code's `PATH` must lead with (`None` when its `rg` already is zrg), or why it can't.
-fn ensure_rg_resolves_to_zrg(
-    target_zrg: &Path,
-    self_exe: &Path,
-    claude_path: Option<&str>,
-) -> Result<Option<PathBuf>, String> {
-    if rg_is_zrg_on(claude_path, self_exe) {
-        return Ok(None);
-    }
+fn grep_cmds_wired_on(
+    path_var: Option<&str>,
+    shim_opt: Option<&Path>,
+) -> usize {
+    ["grep", "egrep", "fgrep"]
+        .into_iter()
+        .filter(|cmd| {
+            let hits = match path_var {
+                Some(p) => {
+                    crate::doctor::which_all_in(std::ffi::OsStr::new(p), cmd)
+                }
+                None => crate::doctor::which_all(cmd),
+            };
+            hits.first().is_some_and(|p| is_shim_binary(p, shim_opt))
+        })
+        .count()
+}
+
+fn check_owned_writable_bin_dir(target_zrg: &Path) -> Result<PathBuf, String> {
     let zrg_dir = target_zrg
         .parent()
         .filter(|d| d.is_absolute())
         .ok_or("zrg has no absolute parent directory")?;
-    let rg_link = zrg_dir.join(if cfg!(windows) { "rg.exe" } else { "rg" });
-    if is_zrg_binary(&rg_link, self_exe) {
-        return Ok(Some(zrg_dir.to_path_buf()));
-    }
     if is_ephemeral_build_path(target_zrg) {
         return Err(format!(
             "{} is a build directory; install zrg with ./scripts/install.sh",
@@ -561,25 +650,367 @@ fn ensure_rg_resolves_to_zrg(
             zrg_dir.display()
         ));
     }
-    if fs::symlink_metadata(&rg_link).is_ok() {
-        wire_one_agent_binary(&rg_link, target_zrg)
-            .map_err(|e| format!("cannot wire {}: {e}", rg_link.display()))?;
-    } else {
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(target_zrg, &rg_link)
-            .map_err(|e| format!("cannot link {}: {e}", rg_link.display()))?;
-        #[cfg(not(unix))]
-        copy_regular_atomic(target_zrg, &rg_link)
-            .map_err(|e| format!("cannot copy {}: {e}", rg_link.display()))?;
-    }
-    Ok(Some(zrg_dir.to_path_buf()))
+    Ok(zrg_dir.to_path_buf())
 }
 
-/// Turns off Claude Code's embedded rg only once PATH `rg` (as Claude will see it) is zrg.
+/// Ensures `<zrg_dir>/rg` -> `target_zrg` (and `<zrg_dir>/{grep,egrep,fgrep}` -> `zrg-grep-shim`
+/// when `zrg-grep-shim` sits beside `target_zrg`), backing up any foreign binaries as `.stock`.
+fn ensure_bin_dir_shims(
+    target_zrg: &Path,
+    self_exe: &Path,
+) -> Result<(PathBuf, usize, Option<PathBuf>), String> {
+    let shim_opt = sibling_grep_shim(target_zrg);
+    let zrg_dir = target_zrg
+        .parent()
+        .filter(|d| d.is_absolute())
+        .ok_or("zrg has no absolute parent directory")?;
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let rg_link = zrg_dir.join(format!("rg{ext}"));
+    let rg_done = is_zrg_binary(&rg_link, self_exe);
+    let grep_done = shim_opt.as_ref().is_none_or(|sh| {
+        ["grep", "egrep", "fgrep"].into_iter().all(|g| {
+            is_shim_binary(&zrg_dir.join(format!("{g}{ext}")), Some(sh))
+        })
+    });
+    if rg_done && grep_done {
+        return Ok((zrg_dir.to_path_buf(), 0, shim_opt));
+    }
+    let zrg_dir = check_owned_writable_bin_dir(target_zrg)?;
+    let mut count = 0usize;
+    if !rg_done {
+        count += usize::from(
+            wire_or_create_bin_link(&rg_link, target_zrg, |p| {
+                is_zrg_binary(p, self_exe)
+            })
+            .map_err(|e| format!("cannot wire {}: {e}", rg_link.display()))?,
+        );
+    }
+    if let Some(ref sh) = shim_opt {
+        for g in ["grep", "egrep", "fgrep"] {
+            let glink = zrg_dir.join(format!("{g}{ext}"));
+            count += usize::from(
+                wire_or_create_bin_link(&glink, sh, |p| {
+                    is_shim_binary(p, Some(sh))
+                })
+                .map_err(|e| {
+                    format!("cannot wire {}: {e}", glink.display())
+                })?,
+            );
+        }
+    }
+    Ok((zrg_dir, count, shim_opt))
+}
+
+const ZRG_RC_BEGIN: &[u8] = b"# >>> ZenGrep (zrg) PATH >>>";
+const ZRG_RC_END: &[u8] = b"# <<< ZenGrep (zrg) PATH <<<";
+#[cfg(unix)]
+const PATH_ENV_CONF_HEADER: &str = "# Prepend ZenGrep bin directory for non-interactive user services and agents";
+#[cfg(unix)]
+const DEFAULT_SYS_PATH_FALLBACK: &str =
+    "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    (!needle.is_empty())
+        .then(|| hay.windows(needle.len()).position(|w| w == needle))
+        .flatten()
+}
+
+fn strip_rc_block_bytes(
+    mut raw: Vec<u8>,
+    begin: &[u8],
+    end: &[u8],
+) -> Vec<u8> {
+    while let Some(b) = find_subslice(&raw, begin) {
+        let Some(rel_e) = find_subslice(&raw[b..], end) else { break };
+        let mut after = b + rel_e + end.len();
+        if raw[after..].starts_with(b"\r\n") {
+            after += 2;
+        } else if raw[after..].starts_with(b"\n") {
+            after += 1;
+        }
+        raw.drain(b..after);
+    }
+    raw
+}
+
+#[cfg(unix)]
+fn strip_zenfind_blocks_bytes(raw: &[u8]) -> Vec<u8> {
+    let out = strip_rc_block_bytes(
+        raw.to_vec(),
+        b"# >>> zenfind-path >>>",
+        b"# <<< zenfind-path <<<",
+    );
+    strip_rc_block_bytes(
+        out,
+        b"# >>> ZenFind (zf) PATH >>>",
+        b"# <<< ZenFind (zf) PATH <<<",
+    )
+}
+
+fn write_file_preserving_mode(
+    dest_p: &Path,
+    contents: &[u8],
+    default_mode: u32,
+) -> anyhow::Result<()> {
+    if fs::symlink_metadata(dest_p).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!("refusing to overwrite symlink '{}'", dest_p.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+        let meta = fs::metadata(dest_p).ok();
+        if meta.as_ref().is_some_and(|m| m.nlink() > 1) {
+            fs::write(dest_p, contents)?;
+            return Ok(());
+        }
+        let mode =
+            meta.map_or(default_mode, |m| m.permissions().mode() & 0o7777);
+        let tmp = dest_p.with_file_name(format!(
+            ".{}.zrg.{}",
+            dest_p.file_name().and_then(|n| n.to_str()).unwrap_or("cfg"),
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&tmp);
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp)?;
+        f.write_all(contents)?;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(mode));
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, dest_p).inspect_err(|_| {
+            let _ = fs::remove_file(&tmp);
+        })?;
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = default_mode;
+        let tmp = dest_p.with_file_name(format!(
+            ".{}.zrg.{}",
+            dest_p.file_name().and_then(|n| n.to_str()).unwrap_or("cfg"),
+            std::process::id()
+        ));
+        crate::telemetry::write_atomic_private(&tmp, dest_p, contents)
+    }
+}
+
+#[cfg(unix)]
+fn noninteractive_bashrc_covers(
+    home: &Path,
+    zrg_exe: &Path,
+    shim_opt: Option<&Path>,
+) -> bool {
+    use std::os::unix::{ffi::OsStrExt, process::CommandExt};
+    let rc = home.join(".bashrc");
+    let raw_opt = fs::read(&rc).ok();
+    let stripped_opt = raw_opt.as_deref().and_then(|raw| {
+        let s = strip_zenfind_blocks_bytes(raw);
+        (s.len() != raw.len() && !s.contains(&0)).then_some(s)
+    });
+    let mut cmd = Command::new("bash");
+    cmd.env_clear()
+        .env("HOME", home)
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .process_group(0);
+    if let Some(ref body) = stripped_opt {
+        cmd.env("ZRG_RC_BODY", std::ffi::OsStr::from_bytes(body)).args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            "__zrg_rc() { eval \"$ZRG_RC_BODY\"; }; unset ZRG_RC_BODY; __zrg_rc >/dev/null 2>&1 || true; printf '%s' \"$PATH\"",
+        ]);
+    } else {
+        cmd.args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            "[ ! -f \"$1\" ] || . \"$1\" >/dev/null 2>&1 || true; printf '%s' \"$PATH\"",
+            "_",
+        ])
+        .arg(&rc);
+    }
+    let Ok(mut child) = cmd.spawn() else { return true };
+    let pid = child.id() as i32;
+    let mut stdout = child.stdout.take();
+    let (tx, rx) = mpsc::sync_channel(1);
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut r) = stdout {
+            let _ = r.read_to_end(&mut buf);
+        }
+        let _ = tx.send(buf);
+    });
+    let t0 = Instant::now();
+    let cap = Duration::from_secs(2);
+    let kill_probe = |c: &mut std::process::Child| {
+        unsafe {
+            let _ = libc::kill(-pid, libc::SIGKILL);
+        }
+        let _ = c.kill();
+        let _ = c.wait();
+    };
+    let Ok(out_bytes) = rx.recv_timeout(cap) else {
+        kill_probe(&mut child);
+        let _ = reader.join();
+        eprintln!("zrg: warning: ~/.bashrc probe timed out after 2s");
+        return false;
+    };
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if t0.elapsed() < cap => {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            _ => {
+                kill_probe(&mut child);
+                let _ = reader.join();
+                eprintln!("zrg: warning: ~/.bashrc probe timed out after 2s");
+                return false;
+            }
+        }
+    }
+    let _ = reader.join();
+    let path_s = String::from_utf8_lossy(&out_bytes);
+    rg_is_zrg_on(Some(&path_s), zrg_exe)
+        && (shim_opt.is_none()
+            || grep_cmds_wired_on(Some(&path_s), shim_opt) == 3)
+}
+
+#[cfg(unix)]
+fn ensure_unix_path_env_conf(roots: &AgentEnvRoots, zrg_dir: &Path) -> bool {
+    if zrg_dir == Path::new("/usr/bin") || zrg_dir == Path::new("/bin") {
+        return false;
+    }
+    let Some(dir_s) = zrg_dir.to_str() else { return false };
+    if dir_s.contains(['"', '$', '`', '\\', '\n', '\r', '\t']) {
+        return false;
+    }
+    let env_d = roots.xdg_cfg.join("environment.d");
+    let conf_p = env_d.join("10-zengrep-path.conf");
+    if let Ok(lmd) = fs::symlink_metadata(&conf_p) {
+        if lmd.file_type().is_symlink() || !lmd.is_file() {
+            return false;
+        }
+        let Ok(cur) = fs::read_to_string(&conf_p) else { return false };
+        if !cur.starts_with("# Prepend ZenGrep bin directory") {
+            return false;
+        }
+    }
+    let desired = format!(
+        "{PATH_ENV_CONF_HEADER}\nPATH={dir_s}:${{PATH:-{DEFAULT_SYS_PATH_FALLBACK}}}\n"
+    );
+    if fs::read_to_string(&conf_p).ok().as_deref() == Some(desired.as_str()) {
+        return false;
+    }
+    if fs::create_dir_all(&env_d).is_err() {
+        return false;
+    }
+    write_file_preserving_mode(&conf_p, desired.as_bytes(), 0o644).is_ok()
+}
+
+#[cfg(unix)]
+fn ensure_unix_noninteractive_bashrc_path(
+    roots: &AgentEnvRoots,
+    zrg_dir: &Path,
+    target_zrg: &Path,
+    shim_opt: Option<&Path>,
+) -> anyhow::Result<bool> {
+    let _ = ensure_unix_path_env_conf(roots, zrg_dir);
+    if noninteractive_bashrc_covers(&roots.home, target_zrg, shim_opt) {
+        return Ok(false);
+    }
+    let Some(dir_s) = zrg_dir.to_str() else {
+        eprintln!(
+            "zrg: warning: skipping ~/.bashrc update because zrg path is not UTF-8"
+        );
+        return Ok(false);
+    };
+    if dir_s.contains(['"', '$', '`', '\\', '\n', '\r', '\t']) {
+        return Ok(false);
+    }
+    let rc_link = roots.home.join(".bashrc");
+    if let Ok(lmd) = fs::symlink_metadata(&rc_link)
+        && (lmd.is_dir()
+            || (lmd.file_type().is_symlink() && !rc_link.exists()))
+    {
+        return Ok(false);
+    }
+    let had_rc = rc_link.exists();
+    let rc_target = if had_rc && rc_link.is_symlink() {
+        fs::canonicalize(&rc_link)?
+    } else {
+        rc_link.clone()
+    };
+    let existing = if had_rc { fs::read(&rc_target)? } else { Vec::new() };
+    if had_rc && std::str::from_utf8(&existing).is_err() {
+        eprintln!(
+            "zrg: warning: {} contains non-UTF-8 bytes; updating raw bytes safely",
+            rc_target.display()
+        );
+    }
+    let mut block = Vec::with_capacity(192);
+    block.extend_from_slice(ZRG_RC_BEGIN);
+    let _ = write!(
+        &mut block,
+        "\ncase \"${{PATH:-}}\" in \"{dir_s}\"|\"{dir_s}:\"*) ;; *) export PATH=\"{dir_s}${{PATH:+:$PATH}}\" ;; esac\n"
+    );
+    block.extend_from_slice(ZRG_RC_END);
+    block.push(b'\n');
+
+    let stripped =
+        strip_rc_block_bytes(existing.clone(), ZRG_RC_BEGIN, ZRG_RC_END);
+    let mut updated = Vec::with_capacity(stripped.len() + block.len());
+    if let Some(nl) = stripped
+        .iter()
+        .position(|&b| b == b'\n')
+        .filter(|_| stripped.starts_with(b"#!"))
+    {
+        updated.extend_from_slice(&stripped[..=nl]);
+        updated.extend_from_slice(&block);
+        updated.extend_from_slice(&stripped[nl + 1..]);
+    } else {
+        updated.extend_from_slice(&block);
+        updated.extend_from_slice(&stripped);
+    }
+    if updated == existing {
+        return Ok(false);
+    }
+    write_file_preserving_mode(&rc_target, &updated, 0o644)?;
+    if let Some(rc_s) = rc_link.to_str() {
+        let zrg_cfg = roots.xdg_cfg.join("zrg");
+        let _ = fs::create_dir_all(&zrg_cfg);
+        crate::telemetry::lock_down_owned_dir(&zrg_cfg);
+        let sf = zrg_cfg.join("shell_path_state.tsv");
+        let prev = fs::read_to_string(&sf).unwrap_or_default();
+        if !prev.lines().any(|l| l.split('\t').next() == Some(rc_s)) {
+            let body =
+                format!("{prev}{rc_s}\t{}\n", if had_rc { "0" } else { "1" });
+            let tmp = zrg_cfg
+                .join(format!(".shell_path_state.zrg.{}", std::process::id()));
+            let _ = crate::telemetry::write_atomic_private(
+                &tmp,
+                &sf,
+                body.as_bytes(),
+            );
+        }
+    }
+    Ok(true)
+}
+
+/// Turns off Claude Code's embedded rg and leads `env.PATH` with `zrg_dir` when needed.
 fn repair_claude_settings(
     roots: &AgentEnvRoots,
     target_zrg: &Path,
     self_exe: &Path,
+    zrg_dir_opt: Result<&Path, &str>,
+    shim_opt: Option<&Path>,
 ) -> anyhow::Result<bool> {
     let claude_dir = roots.home.join(".claude");
     if !claude_dir.is_dir() {
@@ -686,25 +1117,24 @@ fn repair_claude_settings(
             }
         },
     };
-    let lead_dir = match ensure_rg_resolves_to_zrg(
-        target_zrg,
-        self_exe,
-        claude_path.as_deref(),
-    ) {
-        Ok(d) => d,
+    let sep = if cfg!(windows) { ';' } else { ':' };
+    let inherited_ok = rg_is_zrg_on(claude_path.as_deref(), self_exe)
+        && (shim_opt.is_none()
+            || grep_cmds_wired_on(claude_path.as_deref(), shim_opt) == 3);
+    let lead: Option<&str> = match zrg_dir_opt {
+        Ok(d) => match d.to_str() {
+            Some(dir) => Some(dir),
+            None => {
+                eprintln!(
+                    "zrg: warning: kept Claude Code on its embedded rg because the zrg directory is not UTF-8"
+                );
+                return Ok(false);
+            }
+        },
+        Err(_) if inherited_ok => None,
         Err(why) => {
             eprintln!(
                 "zrg: warning: kept Claude Code on its embedded rg because `rg` cannot point at zrg: {why}"
-            );
-            return Ok(false);
-        }
-    };
-    let lead = match lead_dir.as_deref().map(Path::to_str) {
-        None => None,
-        Some(Some(dir)) => Some(dir),
-        Some(None) => {
-            eprintln!(
-                "zrg: warning: kept Claude Code on its embedded rg because the zrg directory is not UTF-8"
             );
             return Ok(false);
         }
@@ -724,33 +1154,52 @@ fn repair_claude_settings(
         st.get("added_prefix").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut created_path =
         st.get("created_path").and_then(|v| v.as_bool()).unwrap_or(false);
-    let sep = if cfg!(windows) { ';' } else { ':' };
-    let new_path = match lead {
-        Some(_) if rg_is_zrg_on(claude_path.as_deref(), self_exe) => None,
-        Some(dir) => {
+    let new_path = match (lead, claude_path.as_deref()) {
+        (Some(dir), Some(p)) => {
+            let mut parts: Vec<&str> = p
+                .split(sep)
+                .filter(|x| {
+                    !x.is_empty()
+                        && *x != dir
+                        && !prev_pfxs.iter().any(|old| old == x)
+                })
+                .collect();
+            parts.insert(0, dir);
+            let joined = parts.join(&sep.to_string());
+            if joined == p {
+                None
+            } else {
+                added_pfx = true;
+                if !prev_pfxs.iter().any(|x| x == dir) {
+                    prev_pfxs.push(dir.to_owned());
+                }
+                Some(joined)
+            }
+        }
+        (Some(_), None) if inherited_ok => None,
+        (Some(dir), None) => {
             added_pfx = true;
-            if !prev_pfxs.iter().any(|p| p == dir) {
+            created_path = true;
+            if !prev_pfxs.iter().any(|x| x == dir) {
                 prev_pfxs.push(dir.to_owned());
             }
-            Some(match claude_path {
-                Some(p) => format!("{dir}{sep}{p}"),
-                None => {
-                    created_path = true;
-                    let base = env::var("PATH")
-                        .ok()
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or_else(|| {
-                            if cfg!(windows) {
-                                r"C:\Windows\System32;C:\Windows".to_owned()
-                            } else {
-                                "/usr/local/bin:/usr/bin:/bin".to_owned()
-                            }
-                        });
-                    format!("{dir}{sep}{base}")
-                }
-            })
+            let base = env::var("PATH")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| {
+                    if cfg!(windows) {
+                        r"C:\Windows\System32;C:\Windows".to_owned()
+                    } else {
+                        "/usr/local/bin:/usr/bin:/bin".to_owned()
+                    }
+                });
+            let mut parts = vec![dir];
+            parts.extend(
+                base.split(sep).filter(|x| !x.is_empty() && *x != dir),
+            );
+            Some(parts.join(&sep.to_string()))
         }
-        None => None,
+        (None, _) => None,
     };
     let cursor_now = env_map
         .get("CURSOR_RIPGREP_PATH")
@@ -794,11 +1243,7 @@ fn repair_claude_settings(
         );
     }
     let serialized = serde_json::to_string_pretty(&root)? + "\n";
-    crate::telemetry::write_atomic_private(
-        &claude_dir.join(format!("settings.json.zrg.{}", std::process::id())),
-        &settings_p,
-        serialized.as_bytes(),
-    )?;
+    write_file_preserving_mode(&settings_p, serialized.as_bytes(), 0o600)?;
 
     let _ = fs::create_dir_all(&state_dir);
     #[cfg(unix)]
@@ -900,12 +1345,43 @@ pub(crate) fn repair_agent_wiring() -> anyhow::Result<usize> {
         .ok_or_else(|| anyhow::anyhow!("HOME/USERPROFILE is unset"))?;
     let target_zrg = resolve_installed_zrg_for_fix(&roots.home, &self_exe)?;
     let mut fixed = 0usize;
+    let bin_shims = ensure_bin_dir_shims(&target_zrg, &self_exe);
+    let shim_opt = match &bin_shims {
+        #[cfg_attr(not(unix), allow(unused_variables))]
+        Ok((zrg_dir, n, sh)) => {
+            fixed += *n;
+            #[cfg(unix)]
+            {
+                fixed += usize::from(
+                    ensure_unix_noninteractive_bashrc_path(
+                        &roots,
+                        zrg_dir,
+                        &target_zrg,
+                        sh.as_deref(),
+                    )
+                    .unwrap_or(false),
+                );
+            }
+            sh.clone()
+        }
+        Err(_) => sibling_grep_shim(&target_zrg),
+    };
+    let zrg_dir_res = match &bin_shims {
+        Ok((d, _, _)) => Ok(d.as_path()),
+        Err(e) => Err(e.as_str()),
+    };
     for spec in AGENT_ADAPTERS {
         match spec.kind {
             AdapterKind::ClaudeJsonEnv => {
                 fixed += usize::from(
-                    repair_claude_settings(&roots, &target_zrg, &self_exe)
-                        .unwrap_or(false),
+                    repair_claude_settings(
+                        &roots,
+                        &target_zrg,
+                        &self_exe,
+                        zrg_dir_res,
+                        shim_opt.as_deref(),
+                    )
+                    .unwrap_or(false),
                 );
             }
             AdapterKind::Bundled { globs, .. } => {
@@ -921,10 +1397,518 @@ pub(crate) fn repair_agent_wiring() -> anyhow::Result<usize> {
     Ok(fixed)
 }
 
+fn collect_cfg_bases(roots: &AgentEnvRoots) -> Vec<PathBuf> {
+    let mut bases = vec![roots.xdg_cfg.clone()];
+    let def_cfg = roots.home.join(".config");
+    if !bases.contains(&def_cfg) {
+        bases.push(def_cfg.clone());
+    }
+    let anchor = def_cfg.join("zrg/install_xdg_base");
+    if fs::symlink_metadata(&anchor).is_ok_and(|m| m.is_file())
+        && let Ok(txt) = fs::read_to_string(&anchor)
+    {
+        let p = PathBuf::from(txt.trim());
+        if p.is_absolute() && !bases.contains(&p) {
+            bases.push(p);
+        }
+    }
+    bases
+}
+
+fn remove_zrg_generated_conf(conf_p: &Path, header_prefix: &str) -> bool {
+    let Ok(lmd) = fs::symlink_metadata(conf_p) else { return false };
+    if lmd.file_type().is_symlink() || !lmd.is_file() {
+        return false;
+    }
+    let Ok(txt) = fs::read_to_string(conf_p) else { return false };
+    txt.starts_with(header_prefix) && fs::remove_file(conf_p).is_ok()
+}
+
+fn clean_rc_path_block(
+    rc_link: &Path,
+    created_by_zrg: bool,
+) -> anyhow::Result<bool> {
+    let Ok(lmd) = fs::symlink_metadata(rc_link) else { return Ok(false) };
+    if lmd.is_dir() || (lmd.file_type().is_symlink() && !rc_link.exists()) {
+        return Ok(false);
+    }
+    let wt = if lmd.file_type().is_symlink() {
+        fs::canonicalize(rc_link)?
+    } else {
+        rc_link.to_path_buf()
+    };
+    let raw = fs::read(&wt)?;
+    let stripped = strip_rc_block_bytes(raw.clone(), ZRG_RC_BEGIN, ZRG_RC_END);
+    if stripped == raw {
+        return Ok(false);
+    }
+    if created_by_zrg
+        && !lmd.file_type().is_symlink()
+        && stripped.iter().all(u8::is_ascii_whitespace)
+    {
+        let _ = fs::remove_file(rc_link);
+        return Ok(true);
+    }
+    write_file_preserving_mode(&wt, &stripped, 0o644)?;
+    Ok(true)
+}
+
+fn replace_with_backup(src_bak: &Path, dest: &Path) -> bool {
+    let Ok(bmd) = fs::symlink_metadata(src_bak) else { return false };
+    if bmd.is_dir() {
+        return false;
+    }
+    #[cfg(windows)]
+    if fs::symlink_metadata(dest).is_ok() && fs::remove_file(dest).is_err() {
+        let old = path_with_suffix(
+            dest,
+            &format!(".zrg-old.{}", std::process::id()),
+        );
+        let _ = fs::rename(dest, &old);
+        let ok = fs::rename(src_bak, dest).is_ok();
+        let _ = fs::remove_file(&old);
+        return ok;
+    }
+    fs::rename(src_bak, dest).is_ok()
+}
+
+fn restore_or_unwire_binary(
+    dest: &Path,
+    manifest: &mut std::collections::BTreeMap<PathBuf, PathBuf>,
+    self_exe: &Path,
+    shim_opt: Option<&Path>,
+    remove_managed_if_no_stock: bool,
+) -> bool {
+    if let Some(rec) = manifest.get(dest).cloned()
+        && replace_with_backup(&rec, dest)
+    {
+        manifest.remove(dest);
+        return true;
+    }
+    let stock = path_with_suffix(dest, ".stock");
+    if replace_with_backup(&stock, dest) {
+        manifest.remove(dest);
+        return true;
+    }
+    if remove_managed_if_no_stock
+        && let Ok(lmd) = fs::symlink_metadata(dest)
+        && !lmd.is_dir()
+        && (is_zrg_binary(dest, self_exe)
+            || is_shim_binary(dest, shim_opt)
+            || (lmd.file_type().is_symlink()
+                && fs::read_link(dest).ok().is_some_and(|t| {
+                    t.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                        matches!(
+                            n,
+                            "zrg"
+                                | "zrg.exe"
+                                | "zrg-grep-shim"
+                                | "zrg-grep-shim.exe"
+                        )
+                    })
+                })))
+    {
+        manifest.remove(dest);
+        if fs::remove_file(dest).is_ok() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            let old = path_with_suffix(
+                dest,
+                &format!(".zrg-old.{}", std::process::id()),
+            );
+            if fs::rename(dest, &old).is_ok() {
+                let _ = fs::remove_file(&old);
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn unwire_claude_settings(
+    roots: &AgentEnvRoots,
+    cfg_bases: &[PathBuf],
+    zrg_dir_opt: Option<&Path>,
+) -> bool {
+    let claude_dir = roots.home.join(".claude");
+    let settings_p = claude_dir.join("settings.json");
+    let bak_p = claude_dir.join("settings.json.zrg-bak");
+    let state_paths: Vec<PathBuf> = cfg_bases
+        .iter()
+        .map(|cb| cb.join("zrg/claude_wiring_state.json"))
+        .collect();
+    let active_state = state_paths.iter().find(|sp| {
+        fs::symlink_metadata(sp)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    });
+    let bak_valid = fs::symlink_metadata(&bak_p)
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+    if active_state.is_none() && !bak_valid {
+        return false;
+    }
+    let cleanup_artifacts = |created_dir: bool| {
+        for sp in &state_paths {
+            let _ = fs::remove_file(sp);
+        }
+        let _ = fs::remove_file(&bak_p);
+        if created_dir {
+            let _ = fs::remove_dir(&claude_dir);
+        }
+    };
+    let mut st: serde_json::Map<String, serde_json::Value> = active_state
+        .and_then(|sp| fs::read_to_string(sp).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let st_loaded = !st.is_empty();
+    let mut prior_bak_path: Option<Option<String>> = None;
+    if !st_loaded
+        && bak_valid
+        && let Ok(btxt) = fs::read_to_string(&bak_p)
+        && let Ok(serde_json::Value::Object(bmap)) =
+            serde_json::from_str(&btxt)
+    {
+        let benv = bmap.get("env").and_then(|v| v.as_object());
+        for (ek, hk, pk) in [
+            ("ZRG_TELEMETRY", "had_prior_telemetry", "prior_telemetry"),
+            (
+                "USE_BUILTIN_RIPGREP",
+                "had_prior_use_builtin_rg",
+                "prior_use_builtin_rg",
+            ),
+            (
+                "CURSOR_RIPGREP_PATH",
+                "had_prior_cursor_rg_path",
+                "prior_cursor_rg_path",
+            ),
+        ] {
+            let had = benv.is_some_and(|e| e.contains_key(ek));
+            let val = benv
+                .and_then(|e| e.get(ek))
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            st.insert(hk.to_owned(), serde_json::Value::Bool(had));
+            st.insert(pk.to_owned(), val);
+        }
+        prior_bak_path = Some(
+            benv.and_then(|e| e.get("PATH"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned),
+        );
+    }
+    let created_dir =
+        st.get("created_dir").and_then(|v| v.as_bool()).unwrap_or(false);
+    let Ok(smd) = fs::symlink_metadata(&settings_p) else {
+        cleanup_artifacts(created_dir);
+        return true;
+    };
+    if smd.file_type().is_symlink() || !smd.is_file() {
+        eprintln!(
+            "zrg: warning: {} is not a regular file; leaving untouched",
+            settings_p.display()
+        );
+        return false;
+    }
+    let Ok(raw) = fs::read_to_string(&settings_p) else { return false };
+    let Ok(mut root) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        eprintln!(
+            "zrg: warning: {} is not valid JSON; leaving untouched",
+            settings_p.display()
+        );
+        return false;
+    };
+    let Some(obj) = root.as_object_mut() else { return false };
+    let mut changed = false;
+    if let Some(serde_json::Value::Object(env_map)) = obj.get_mut("env") {
+        for (ek, hk, pk) in [
+            ("ZRG_TELEMETRY", "had_prior_telemetry", "prior_telemetry"),
+            (
+                "USE_BUILTIN_RIPGREP",
+                "had_prior_use_builtin_rg",
+                "prior_use_builtin_rg",
+            ),
+            (
+                "CURSOR_RIPGREP_PATH",
+                "had_prior_cursor_rg_path",
+                "prior_cursor_rg_path",
+            ),
+        ] {
+            if ek != "ZRG_TELEMETRY" && !st.contains_key(hk) {
+                continue;
+            }
+            if st.get(hk).and_then(|v| v.as_bool()) == Some(true) {
+                let pv =
+                    st.get(pk).cloned().unwrap_or(serde_json::Value::Null);
+                if env_map.get(ek) != Some(&pv) {
+                    env_map.insert(ek.to_owned(), pv);
+                    changed = true;
+                }
+            } else if env_map.remove(ek).is_some() {
+                changed = true;
+            }
+        }
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        if let Some(ref bak_path_opt) = prior_bak_path {
+            match bak_path_opt {
+                Some(p) => {
+                    let pv = serde_json::Value::String(p.clone());
+                    if env_map.get("PATH") != Some(&pv) {
+                        env_map.insert("PATH".to_owned(), pv);
+                        changed = true;
+                    }
+                }
+                None => {
+                    changed |= env_map.remove("PATH").is_some();
+                }
+            }
+        } else if st.get("created_path").and_then(|v| v.as_bool())
+            == Some(true)
+        {
+            changed |= env_map.remove("PATH").is_some();
+        } else if let Some(cur_p) =
+            env_map.get("PATH").and_then(|v| v.as_str()).map(str::to_owned)
+            && (st
+                .get("added_prefix")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(st_loaded)
+                || st.get("added_prefixes").is_some())
+        {
+            let mut rem: Vec<String> = st
+                .get("added_prefixes")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(d) = zrg_dir_opt.and_then(|d| d.to_str())
+                && !rem.iter().any(|x| x == d)
+            {
+                rem.push(d.to_owned());
+            }
+            let parts: Vec<&str> = cur_p
+                .split(sep)
+                .filter(|x| !x.is_empty() && !rem.iter().any(|r| r == x))
+                .collect();
+            if parts.is_empty() {
+                env_map.remove("PATH");
+                changed = true;
+            } else {
+                let joined = parts.join(&sep.to_string());
+                if joined != cur_p {
+                    env_map.insert(
+                        "PATH".to_owned(),
+                        serde_json::Value::String(joined),
+                    );
+                    changed = true;
+                }
+            }
+        }
+        if env_map.is_empty() {
+            obj.remove("env");
+            changed = true;
+        }
+    }
+    let created_file =
+        st.get("created_file").and_then(|v| v.as_bool()).unwrap_or(false);
+    if created_file && obj.is_empty() {
+        let _ = fs::remove_file(&settings_p);
+        cleanup_artifacts(created_dir);
+        return true;
+    }
+    if changed {
+        #[cfg(unix)]
+        if bak_valid {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(bm) = fs::metadata(&bak_p) {
+                let _ = fs::set_permissions(
+                    &settings_p,
+                    fs::Permissions::from_mode(
+                        bm.permissions().mode() & 0o7777,
+                    ),
+                );
+            }
+        }
+        let Ok(out) = serde_json::to_string_pretty(&root) else {
+            return false;
+        };
+        if write_file_preserving_mode(
+            &settings_p,
+            format!("{out}\n").as_bytes(),
+            0o600,
+        )
+        .is_err()
+        {
+            return false;
+        }
+    }
+    cleanup_artifacts(created_dir);
+    true
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn unwire_agent_wiring() -> anyhow::Result<usize> {
+    #[cfg(any(unix, windows))]
+    crate::trigram_index::run_watch_daemon_for_root(Path::new("--stop-all"));
+
+    let self_exe = env::current_exe()?;
+    let roots = AgentEnvRoots::from_env()
+        .ok_or_else(|| anyhow::anyhow!("HOME/USERPROFILE is unset"))?;
+    let target_zrg = resolve_installed_zrg_for_fix(&roots.home, &self_exe)
+        .unwrap_or_else(|_| self_exe.clone());
+    let shim_opt = sibling_grep_shim(&target_zrg);
+    let zrg_dir_opt = target_zrg.parent().filter(|d| d.is_absolute());
+    let cfg_bases = collect_cfg_bases(&roots);
+    let mut unwired = 0usize;
+
+    unwired +=
+        usize::from(unwire_claude_settings(&roots, &cfg_bases, zrg_dir_opt));
+
+    let mut rc_targets: std::collections::BTreeMap<PathBuf, bool> =
+        std::collections::BTreeMap::new();
+    for def_rc in [roots.home.join(".bashrc"), roots.home.join(".zshenv")] {
+        rc_targets.entry(def_rc).or_insert(false);
+    }
+    for cb in &cfg_bases {
+        let sf = cb.join("zrg/shell_path_state.tsv");
+        if fs::symlink_metadata(&sf)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            && let Ok(txt) = fs::read_to_string(&sf)
+        {
+            for ln in txt.lines() {
+                let mut cols = ln.split('\t');
+                if let Some(p) = cols.next().filter(|s| !s.is_empty()) {
+                    let created = cols.next() == Some("1");
+                    rc_targets
+                        .entry(PathBuf::from(p))
+                        .and_modify(|c| *c |= created)
+                        .or_insert(created);
+                }
+            }
+            let _ = fs::remove_file(&sf);
+        }
+        unwired += usize::from(remove_zrg_generated_conf(
+            &cb.join("environment.d/10-zengrep-path.conf"),
+            "# Prepend ZenGrep bin directory",
+        ));
+        unwired += usize::from(remove_zrg_generated_conf(
+            &cb.join("environment.d/45-zengrep.conf"),
+            "# Route Cursor, Grok CLI, and Claude Code search engines to ZenGrep",
+        ));
+    }
+    for (rc_p, created) in rc_targets {
+        unwired +=
+            usize::from(clean_rc_path_block(&rc_p, created).unwrap_or(false));
+    }
+
+    let mut manifest: std::collections::BTreeMap<PathBuf, PathBuf> =
+        std::collections::BTreeMap::new();
+    for cb in &cfg_bases {
+        let mf = cb.join("zrg/backup_manifest.tsv");
+        if fs::symlink_metadata(&mf)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            && let Ok(txt) = fs::read_to_string(&mf)
+        {
+            for ln in txt.lines() {
+                if let Some((d, b)) = ln.split_once('\t')
+                    && !d.is_empty()
+                    && !b.is_empty()
+                {
+                    manifest.insert(PathBuf::from(d), PathBuf::from(b));
+                }
+            }
+        }
+    }
+
+    for spec in AGENT_ADAPTERS {
+        if let AdapterKind::Bundled { globs, .. } = spec.kind {
+            for cand in expand_agent_restore_targets(&roots, globs) {
+                unwired += usize::from(restore_or_unwire_binary(
+                    &cand,
+                    &mut manifest,
+                    &self_exe,
+                    shim_opt.as_deref(),
+                    false,
+                ));
+            }
+        }
+    }
+
+    let mf_keys: Vec<PathBuf> = manifest.keys().cloned().collect();
+    let skip_bin_dir = is_ephemeral_build_path(&target_zrg)
+        && crate::telemetry::env_bool_flag("ZRG_ALLOW_BUILD_FIX")
+            != Some(true);
+    for k in mf_keys {
+        if skip_bin_dir && zrg_dir_opt.is_some_and(|d| k.parent() == Some(d)) {
+            continue;
+        }
+        unwired += usize::from(restore_or_unwire_binary(
+            &k,
+            &mut manifest,
+            &self_exe,
+            shim_opt.as_deref(),
+            true,
+        ));
+    }
+
+    if !skip_bin_dir
+        && let Ok(zrg_dir) = check_owned_writable_bin_dir(&target_zrg)
+    {
+        let ext = if cfg!(windows) { ".exe" } else { "" };
+        for g in ["rg", "grep", "egrep", "fgrep"] {
+            unwired += usize::from(restore_or_unwire_binary(
+                &zrg_dir.join(format!("{g}{ext}")),
+                &mut manifest,
+                &self_exe,
+                shim_opt.as_deref(),
+                true,
+            ));
+        }
+    }
+
+    for cb in &cfg_bases {
+        let zrg_cfg = cb.join("zrg");
+        let mf = zrg_cfg.join("backup_manifest.tsv");
+        if manifest.is_empty() {
+            let _ = fs::remove_file(&mf);
+        } else if fs::symlink_metadata(&mf).is_ok() {
+            let body: String = manifest
+                .iter()
+                .filter_map(|(d, b)| {
+                    Some(format!("{}\t{}\n", d.to_str()?, b.to_str()?))
+                })
+                .collect();
+            let tmp = zrg_cfg.join(format!(
+                ".backup_manifest.tsv.zrg.{}",
+                std::process::id()
+            ));
+            let _ = crate::telemetry::write_atomic_private(
+                &tmp,
+                &mf,
+                body.as_bytes(),
+            );
+        }
+    }
+    Ok(unwired)
+}
+
+#[cold]
+#[inline(never)]
+pub(crate) fn run_unwire_agents_cli() -> anyhow::Result<String> {
+    let n = unwire_agent_wiring()?;
+    Ok(format!(
+        "Unwired {n} coding-agent/shell override(s) (.stock backups restored)."
+    ))
+}
+
 fn eval_agent_spec(
     spec: &AgentSpec,
     roots: Option<&AgentEnvRoots>,
     exe: &Path,
+    shim_opt: Option<&Path>,
     path_rg_is_zrg: bool,
     local_bin_rg_wired: bool,
 ) -> (AgentState, String) {
@@ -953,15 +1937,28 @@ fn eval_agent_spec(
             let builtin_off = env::var_os("USE_BUILTIN_RIPGREP")
                 .is_some_and(|v| v == "0")
                 || cfg_str("USE_BUILTIN_RIPGREP") == Some("0");
-            let claude_rg_is_zrg =
-                match cfg_str("PATH").filter(|p| !p.is_empty()) {
-                    Some(p) => rg_is_zrg_on(Some(p), exe),
-                    None => path_rg_is_zrg,
-                };
-            if builtin_off && claude_rg_is_zrg {
+            let claude_p = cfg_str("PATH").filter(|p| !p.is_empty());
+            let claude_rg_is_zrg = match claude_p {
+                Some(p) => rg_is_zrg_on(Some(p), exe),
+                None => path_rg_is_zrg,
+            };
+            let claude_grep_ok = shim_opt.is_none()
+                || grep_cmds_wired_on(claude_p, shim_opt) == 3;
+            if builtin_off && claude_rg_is_zrg && claude_grep_ok {
                 (
                     AgentState::Wired,
-                    "USE_BUILTIN_RIPGREP=0 + PATH rg -> zrg".to_owned(),
+                    if shim_opt.is_some() {
+                        "USE_BUILTIN_RIPGREP=0 + PATH rg/grep -> zrg"
+                            .to_owned()
+                    } else {
+                        "USE_BUILTIN_RIPGREP=0 + PATH rg -> zrg".to_owned()
+                    },
+                )
+            } else if builtin_off && claude_rg_is_zrg {
+                (
+                    AgentState::UnwiredPath,
+                    "USE_BUILTIN_RIPGREP=0, PATH grep != zrg-grep-shim"
+                        .to_owned(),
                 )
             } else if builtin_off {
                 let extra = if local_bin_rg_wired {
@@ -1044,8 +2041,8 @@ pub(crate) fn run_audit_agents_cli(
                 return Ok(
                     "Usage: zrg --audit-agents [--fix]\n\n\
                      Checks whether Claude Code, Cursor CLI, Codex CLI, Antigravity, Grok CLI,\n\
-                     and OpenCode route searches through zrg or bypass PATH with private ripgrep binaries.\n\n\
-                     Options:\n  --fix    Back up unwired private rg binaries as .stock (or .bak.<time> if .stock is already there) and route them to zrg\n".to_owned(),
+                     OpenCode, and POSIX grep/egrep/fgrep route searches through ZenGrep.\n\n\
+                     Options:\n  --fix    Back up unwired rg/grep binaries as .stock, wire rg + grep/egrep/fgrep, and ensure agent/shell PATH routing\n".to_owned(),
                 );
             }
             "--fix" | "--zrg-fix" => do_fix = true,
@@ -1072,6 +2069,11 @@ pub(crate) fn render_audit_agents_report(compact_for_doctor: bool) -> String {
     let badge_tty = !compact_for_doctor && tty_stdout;
     let exe = env::current_exe().unwrap_or_else(|_| PathBuf::from("zrg"));
     let roots = AgentEnvRoots::from_env();
+    let audit_zrg = roots
+        .as_ref()
+        .and_then(|r| resolve_installed_zrg_for_fix(&r.home, &exe).ok())
+        .unwrap_or_else(|| exe.clone());
+    let shim_opt = sibling_grep_shim(&audit_zrg);
     let path_rg_is_zrg = rg_is_zrg_on(None, &exe);
     let local_rg_rel =
         if cfg!(windows) { ".local/bin/rg.exe" } else { ".local/bin/rg" };
@@ -1087,23 +2089,82 @@ pub(crate) fn render_audit_agents_report(compact_for_doctor: bool) -> String {
                 spec,
                 roots.as_ref(),
                 &exe,
+                shim_opt.as_deref(),
                 path_rg_is_zrg,
                 local_bin_rg_wired,
             );
-            (spec, st, detail)
+            (spec.display_name, spec.paste_key, st, detail)
         })
         .collect();
-    let any_fixable = rows.iter().any(|(_, st, _)| {
-        matches!(
-            st,
-            AgentState::BypassingBuiltin | AgentState::BypassingPrivate
-        )
+
+    let path_grep_wired = grep_cmds_wired_on(None, shim_opt.as_deref());
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let dir_grep_wired = match (&shim_opt, audit_zrg.parent()) {
+        (Some(sh), Some(d)) => ["grep", "egrep", "fgrep"]
+            .into_iter()
+            .all(|g| is_shim_binary(&d.join(format!("{g}{ext}")), Some(sh))),
+        _ => false,
+    };
+    #[cfg(unix)]
+    let bashrc_ok = roots.as_ref().is_none_or(|r| {
+        shim_opt.is_none()
+            || noninteractive_bashrc_covers(
+                &r.home,
+                &audit_zrg,
+                shim_opt.as_deref(),
+            )
     });
+    #[cfg(not(unix))]
+    let bashrc_ok = true;
+
+    let grep_row = (cfg!(unix) || shim_opt.is_some() || path_grep_wired > 0)
+        .then(|| {
+            if path_grep_wired == 3 && bashrc_ok {
+                (
+                    AgentState::Wired,
+                    "grep/egrep/fgrep -> zrg-grep-shim".to_owned(),
+                )
+            } else if dir_grep_wired && path_grep_wired == 3 {
+                (
+                    AgentState::UnwiredPath,
+                    "grep -> zrg-grep-shim (non-interactive ~/.bashrc unwired)"
+                        .to_owned(),
+                )
+            } else if dir_grep_wired {
+                (
+                    AgentState::UnwiredPath,
+                    "shimmed beside zrg (prepend zrg dir to PATH)".to_owned(),
+                )
+            } else if shim_opt.is_some() {
+                (
+                    AgentState::UnwiredPath,
+                    "stock grep (zrg-grep-shim ready beside zrg)".to_owned(),
+                )
+            } else {
+                (
+                    AgentState::UnwiredPath,
+                    "system grep (zrg-grep-shim not beside zrg)".to_owned(),
+                )
+            }
+        });
+
+    let grep_fixable = shim_opt.is_some() && !(dir_grep_wired && bashrc_ok);
+    let any_fixable = grep_fixable
+        || rows.iter().any(|(_, key, st, _)| {
+            matches!(
+                st,
+                AgentState::BypassingBuiltin | AgentState::BypassingPrivate
+            ) || (*key == "claude"
+                && *st == AgentState::UnwiredPath
+                && shim_opt.is_some())
+        });
 
     let mut paste_line = String::from("paste:");
-    for (spec, st, _) in &rows {
-        let _ =
-            write!(&mut paste_line, " {}={}", spec.paste_key, st.paste_tag());
+    for (_, key, st, _) in &rows {
+        let _ = write!(&mut paste_line, " {key}={}", st.paste_tag());
+    }
+    if let Some((gst, _)) = &grep_row {
+        let _ = write!(&mut paste_line, " grep={}", gst.paste_tag());
     }
     let _ = write!(
         &mut paste_line,
@@ -1112,14 +2173,21 @@ pub(crate) fn render_audit_agents_report(compact_for_doctor: bool) -> String {
         simd_short_tag()
     );
 
-    let mut out = String::with_capacity(768);
+    let mut out = String::with_capacity(896);
     out.push_str(if compact_for_doctor { "\nCoding Agent Search Routing:\n" } else { "ZenGrep (zrg) Coding-Agent Search Audit\n=======================================\n" });
-    for (spec, st, detail) in &rows {
+    for (name, _, st, detail) in &rows {
         let _ = writeln!(
             &mut out,
-            "  {:<14} {} {detail}",
-            spec.display_name,
+            "  {name:<14} {} {detail}",
             st.status_badge(badge_tty)
+        );
+    }
+    if let Some((gst, gdetail)) = grep_row {
+        let _ = writeln!(
+            &mut out,
+            "  {:<14} {} {gdetail}",
+            "POSIX grep",
+            gst.status_badge(badge_tty)
         );
     }
     if any_fixable && !compact_for_doctor {

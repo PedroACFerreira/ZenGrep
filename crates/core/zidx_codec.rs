@@ -2,7 +2,6 @@ use std::{
     collections::HashMap,
     fs,
     io::Read,
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -341,12 +340,20 @@ pub(super) use crate::telemetry::compute_bytes_checksum;
 /// Mixes an ancestor `.git`/`.jj`. A real one is a directory whose own mtime moves on every commit
 /// or `git status`, so only its identity counts here.
 fn mix_ancestor_vcs(h: &mut u64, tag: &[u8], p: &Path) {
-    let Some(m) = fs::metadata(p).ok().filter(fs::Metadata::is_dir) else {
+    if !fs::metadata(p).ok().is_some_and(|m| m.is_dir()) {
+        return mix_meta_stamp(h, tag, p);
+    }
+    let Ok(st) = StatStamp::from_path(p, true) else {
         return mix_meta_stamp(h, tag, p);
     };
     *h = compute_bytes_checksum(*h, tag);
     *h = compute_bytes_checksum(*h, p.as_os_str().as_encoded_bytes());
-    *h = compute_bytes_checksum(*h, &m.ino().to_le_bytes());
+    *h = compute_bytes_checksum(*h, &st.ino.to_le_bytes());
+    #[cfg(windows)]
+    {
+        *h = compute_bytes_checksum(*h, &st.ctime_sec.to_le_bytes());
+        *h = compute_bytes_checksum(*h, &st.ctime_nsec.to_le_bytes());
+    }
     *h = compute_bytes_checksum(
         *h,
         &[2, u8::from(ignore::gitignore::has_valid_git_head(p))],
@@ -364,20 +371,23 @@ fn governing_repo(dir: &Path) -> Option<(PathBuf, &Path)> {
 fn mix_meta_stamp(h: &mut u64, tag: &[u8], p: &Path) {
     *h = compute_bytes_checksum(*h, tag);
     *h = compute_bytes_checksum(*h, p.as_os_str().as_encoded_bytes());
-    match fs::metadata(p) {
-        Ok(m) => {
-            let mut buf = [0u8; 33];
+    match StatStamp::from_path(p, true) {
+        Ok(st) => {
+            let mut buf = [0u8; 49];
             buf[0] = 1;
-            buf[1..9].copy_from_slice(&m.mtime().to_le_bytes());
-            buf[9..17].copy_from_slice(&m.mtime_nsec().to_le_bytes());
-            buf[17..25].copy_from_slice(&m.len().to_le_bytes());
-            buf[25..33].copy_from_slice(&m.ino().to_le_bytes());
+            buf[1..9].copy_from_slice(&st.mtime_sec.to_le_bytes());
+            buf[9..17].copy_from_slice(&st.mtime_nsec.to_le_bytes());
+            buf[17..25].copy_from_slice(&st.ctime_sec.to_le_bytes());
+            buf[25..33].copy_from_slice(&st.ctime_nsec.to_le_bytes());
+            buf[33..41].copy_from_slice(&st.size.to_le_bytes());
+            buf[41..49].copy_from_slice(&st.ino.to_le_bytes());
             *h = compute_bytes_checksum(*h, &buf);
         }
         Err(_) => *h = compute_bytes_checksum(*h, &[0u8]),
     }
 }
 
+#[cfg(unix)]
 #[inline]
 fn resolve_rel_or_abs(base: &Path, raw: &Path) -> PathBuf {
     if raw.is_absolute() { raw.to_path_buf() } else { base.join(raw) }
@@ -386,9 +396,11 @@ fn resolve_rel_or_abs(base: &Path, raw: &Path) -> PathBuf {
 /// WHY: Verifies reciprocal `(st_dev, st_ino)` handshake between `canon_root/.git` and
 /// `<common>/.git/worktrees/<id>/gitdir` plus owner/group-writable ancestor guards so planted
 /// `.git` or `commondir` files cannot probe foreign paths or smuggle excludes.
+#[cfg(unix)]
 fn resolve_verified_worktree_dirs(
     canon_root: &Path,
 ) -> Option<(PathBuf, PathBuf)> {
+    use std::os::unix::fs::MetadataExt;
     let euid = unsafe { libc::geteuid() };
     let dot_git = canon_root.join(".git");
     let (txt, dg_dev, dg_ino) =
@@ -516,7 +528,7 @@ fn mix_repo_git_state(
 /// Fast `< 15 µs` 64-bit fingerprint over ancestor ignores, global git excludes, and worktree/submodule excludes.
 pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
     let mut h = 0xcbf29ce484222325u64;
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let home = crate::proc_shared::user_home_dir();
     let xdg_cfg = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .filter(|p| !p.as_os_str().is_empty())
@@ -530,7 +542,7 @@ pub(super) fn compute_external_ignore_hash(canon_root: &Path) -> u64 {
     ) -> &'a Path {
         probe.clear();
         probe.push(base);
-        probe.push(rel);
+        zidx_vfs::push_rel_segments(probe, rel);
         probe
     }
     let mut probe = PathBuf::with_capacity(canon_root.as_os_str().len() + 32);
@@ -689,7 +701,7 @@ pub(super) fn global_excludes_follow_cwd(
 pub(super) fn is_clean_zidx_rel(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('/')
-        && !s.as_bytes().contains(&0)
+        && !s.as_bytes().iter().any(|&b| matches!(b, 0 | b'\\' | b':'))
         && !s.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
@@ -749,8 +761,8 @@ pub(super) fn collect_nested_git_rel_ignores(
     }
     let stamp_rel =
         |abs_p: &Path, rel_key: String| -> (String, bool, StatStamp) {
-            match fs::metadata(abs_p).ok().filter(|m| m.is_file()) {
-                Some(m) => (rel_key, true, StatStamp::from_meta(&m)),
+            match StatStamp::from_regular_path(abs_p) {
+                Some(st) => (rel_key, true, st),
                 None => (rel_key, false, StatStamp::ZERO),
             }
         };
@@ -762,24 +774,28 @@ pub(super) fn collect_nested_git_rel_ignores(
         return;
     };
     if gm.is_file() {
-        out_ig.push((format!("{drel}/.git"), true, StatStamp::from_meta(&gm)));
+        let gst = StatStamp::from_path(&dot_git, false)
+            .unwrap_or_else(|_| StatStamp::from_meta(&gm));
+        out_ig.push((format!("{drel}/.git"), true, gst));
     } else {
         out_ig.push(stamp_rel(
             &dot_git.join("HEAD"),
             format!("{drel}/.git/HEAD"),
         ));
         out_ig.push(stamp_rel(
-            &dot_git.join("info/exclude"),
+            &zidx_vfs::join_rel(&dot_git, "info/exclude"),
             format!("{drel}/.git/info/exclude"),
         ));
     }
-    for cand in [common_gd.join("info/exclude"), final_gd.join("info/exclude")]
-    {
+    for cand in [
+        zidx_vfs::join_rel(&common_gd, "info/exclude"),
+        zidx_vfs::join_rel(&final_gd, "info/exclude"),
+    ] {
         if let Some(rel_s) =
-            cand.strip_prefix(canon_root).ok().and_then(Path::to_str)
-            && is_clean_zidx_rel(rel_s)
+            cand.strip_prefix(canon_root).ok().and_then(zidx_vfs::to_slash_rel)
+            && is_clean_zidx_rel(&rel_s)
         {
-            out_ig.push(stamp_rel(&cand, rel_s.to_owned()));
+            out_ig.push(stamp_rel(&cand, rel_s.into_owned()));
         }
     }
 }
@@ -811,7 +827,7 @@ pub(super) fn mix_nested_external_ignores(
             h,
             &ignore::gitignore::fnv64_bytes(drel.as_bytes()).to_le_bytes(),
         );
-        let abs_dir = canon_root.join(drel);
+        let abs_dir = zidx_vfs::join_rel(canon_root, drel);
         let Some((common_gd, final_gd)) =
             ignore::resolve_verified_git_dirs(&abs_dir)
         else {
@@ -821,13 +837,13 @@ pub(super) fn mix_nested_external_ignores(
         mix_meta_stamp(
             &mut h,
             b"nested_common_excl",
-            &common_gd.join("info/exclude"),
+            &zidx_vfs::join_rel(&common_gd, "info/exclude"),
         );
         if common_gd != final_gd {
             mix_meta_stamp(
                 &mut h,
                 b"nested_wt_excl",
-                &final_gd.join("info/exclude"),
+                &zidx_vfs::join_rel(&final_gd, "info/exclude"),
             );
         }
         mix_repo_git_state(
@@ -851,40 +867,49 @@ pub(super) struct WorktreeGitPaths {
 pub(super) fn resolve_linked_worktree(
     canon_root: &Path,
 ) -> Option<WorktreeGitPaths> {
-    let (wt_gitdir, common_gitdir) =
-        resolve_verified_worktree_dirs(canon_root)?;
-    let main_root = common_gitdir.parent()?.to_path_buf();
-    if main_root == canon_root
-        || crate::safety_guard::is_umbrella_dir(&main_root)
-        || fs::canonicalize(main_root.join(".git")).ok().as_deref()
-            != Some(common_gitdir.as_path())
+    #[cfg(unix)]
     {
-        return None;
-    }
-    if let Some((cfg_txt, _, _)) = read_bounded_owner_regular_string(
-        &common_gitdir.join("config"),
-        64 * 1024,
-    ) {
-        let lower = cfg_txt.to_ascii_lowercase();
-        if lower.contains("objectformat") && lower.contains("sha256") {
-            return None;
-        }
-    }
-    let (main_git_index, wt_git_index) =
-        (common_gitdir.join("index"), wt_gitdir.join("index"));
-    let euid = unsafe { libc::geteuid() };
-    for p in [&main_git_index, &wt_git_index] {
-        let m = fs::symlink_metadata(p).ok()?;
-        if m.file_type().is_symlink()
-            || !m.is_file()
-            || m.len() == 0
-            || m.len() > (256 << 20)
-            || m.uid() != euid
+        use std::os::unix::fs::MetadataExt;
+        let (wt_gitdir, common_gitdir) =
+            resolve_verified_worktree_dirs(canon_root)?;
+        let main_root = common_gitdir.parent()?.to_path_buf();
+        if main_root == canon_root
+            || crate::safety_guard::is_umbrella_dir(&main_root)
+            || fs::canonicalize(main_root.join(".git")).ok().as_deref()
+                != Some(common_gitdir.as_path())
         {
             return None;
         }
+        if let Some((cfg_txt, _, _)) = read_bounded_owner_regular_string(
+            &common_gitdir.join("config"),
+            64 * 1024,
+        ) {
+            let lower = cfg_txt.to_ascii_lowercase();
+            if lower.contains("objectformat") && lower.contains("sha256") {
+                return None;
+            }
+        }
+        let (main_git_index, wt_git_index) =
+            (common_gitdir.join("index"), wt_gitdir.join("index"));
+        let euid = unsafe { libc::geteuid() };
+        for p in [&main_git_index, &wt_git_index] {
+            let m = fs::symlink_metadata(p).ok()?;
+            if m.file_type().is_symlink()
+                || !m.is_file()
+                || m.len() == 0
+                || m.len() > (256 << 20)
+                || m.uid() != euid
+            {
+                return None;
+            }
+        }
+        Some(WorktreeGitPaths { main_root, main_git_index, wt_git_index })
     }
-    Some(WorktreeGitPaths { main_root, main_git_index, wt_git_index })
+    #[cfg(not(unix))]
+    {
+        let _ = canon_root;
+        None
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1899,7 +1924,7 @@ pub(super) struct EvalScratch {
 
 impl EvalScratch {
     /// Bounds persistent daemon scratch memory on huge monorepos. Returns whether it freed any.
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn trim(&mut self) -> bool {
         let (raw, ids) = (
             self.raw_buf.capacity() > 256 * 1024,
@@ -2458,5 +2483,27 @@ mod eval_set_tests {
         let exp2: Vec<u32> =
             a2.into_iter().filter(|x| b2.binary_search(x).is_ok()).collect();
         assert_eq!(got2, exp2);
+    }
+
+    #[test]
+    fn zidx_rel_rejects_windows_separators_and_drive_colons() {
+        for ok in ["src", "src/lib.rs", "a/b/c.txt"] {
+            assert!(super::is_clean_zidx_rel(ok), "expected clean: {ok:?}");
+        }
+        for bad in [
+            "",
+            "src\\lib.rs",
+            "\\abs",
+            "C:foo",
+            "C:/foo",
+            "dir/file:stream",
+            "../up",
+            "/abs",
+        ] {
+            assert!(
+                !super::is_clean_zidx_rel(bad),
+                "expected rejected: {bad:?}"
+            );
+        }
     }
 }

@@ -69,6 +69,8 @@ textwrap = { version = "0.16.0", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(any(unix, windows))'.dependencies]
 memmap2 = "0.9"
 
 [target.'cfg(all(target_env = "musl", target_pointer_width = "64"))'.dependencies.tikv-jemallocator]

@@ -2,9 +2,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     ffi::{CStr, OsStr},
-    fs::{self, File},
-    io,
-    os::fd::AsRawFd,
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -18,13 +16,14 @@ use super::{
     DiskDirRec, DiskFileRec, DiskStrSpan, FILE_FLAG_HIDDEN_DEFAULT,
     FILE_FLAG_IN_HIDDEN_DIR, FILE_FLAG_SYMLINK, HDR_FLAG_FOLLOW_READY,
     HDR_FLAG_HAD_WALK_ERRORS, HDR_FLAG_HAS_NESTED_GIT, HDR_FLAG_HAS_NON_UTF8,
-    LoadedIndex, OwnedDirFd, build_index_for_root, dir_rel_cptr,
+    LoadedIndex, build_index_for_root, dir_rel_cstr,
     index_exec::build_repo_ignore_walk,
-    index_file_path, load_index, openat_indexed_dir, run_scoped_workers,
+    index_file_path, load_index, open_indexed_dir_owned, run_scoped_workers,
     should_retry_walk_error_index, spawn_background_index_build, zidx_codec,
     zidx_vfs::{
-        DirEntryKind, for_each_dir_entry_fd, fstatat_entry, is_valid_basename,
-        join_rel,
+        DirEntryKind, OwnedDirFd, RawDirRef, RawRootDir, RootDirHandle,
+        is_valid_basename, join_rel, push_rel_segments, raw_dir_has_entry,
+        raw_dir_has_regular_file, stat_root_rel,
     },
 };
 
@@ -58,17 +57,22 @@ pub(super) fn format_display_path(
     has_implicit: bool,
     rel: &str,
 ) -> PathBuf {
-    if has_implicit { PathBuf::from(rel) } else { user_root.join(rel) }
+    let mut out =
+        if has_implicit { PathBuf::new() } else { user_root.to_path_buf() };
+    push_rel_segments(&mut out, rel);
+    out
 }
 
 /// Restores `p` to its first `len` bytes without reallocating (unlike `pop`, keeps the
 /// user's spelling of the root such as `dir//`).
 #[inline]
 pub(super) fn truncate_path(p: &mut PathBuf, len: usize) {
-    use std::os::unix::ffi::OsStringExt;
-    let mut v = std::mem::take(p).into_os_string().into_vec();
+    let mut v = std::mem::take(p).into_os_string().into_encoded_bytes();
     v.truncate(len);
-    *p = PathBuf::from(std::ffi::OsString::from_vec(v));
+    // SAFETY: `len` was captured at a valid `OsStr` boundary before `PathBuf::push` appended UTF-8 segments.
+    *p = PathBuf::from(unsafe {
+        std::ffi::OsString::from_encoded_bytes_unchecked(v)
+    });
 }
 
 #[inline]
@@ -137,7 +141,7 @@ fn ancestors_pass(
     let mut buf = user_root.to_path_buf();
     let base_len = buf.as_os_str().len();
     for anc in iter {
-        buf.push(anc);
+        push_rel_segments(&mut buf, anc);
         let ignored = globs.matched(&buf, true).is_ignore();
         truncate_path(&mut buf, base_len);
         if ignored {
@@ -187,7 +191,7 @@ pub(super) fn passes_globs_and_types(
             );
         }
         return glob_or_type_allows_file(
-            &user_root.join(rel_path),
+            &join_rel(user_root, rel_path),
             p_rel,
             true,
             args.globs(),
@@ -256,7 +260,7 @@ fn changed_dir_walk_root(
     } else {
         args.cwd().join(user_root).components().collect()
     };
-    if local_dir_rel.is_empty() { base } else { base.join(local_dir_rel) }
+    join_rel(&base, local_dir_rel)
 }
 
 #[derive(Clone, Copy)]
@@ -352,9 +356,7 @@ impl<'a> QueryScope<'a> {
         if !self.has_implicit {
             out.push(self.user_root);
         }
-        if !local_dir_rel.is_empty() {
-            out.push(local_dir_rel);
-        }
+        push_rel_segments(out, local_dir_rel);
     }
 
     /// Zero-allocation file-level `-g` / `-t` / `-T` check for a directory that already passed
@@ -813,7 +815,6 @@ impl<'a> QueryScope<'a> {
         dir_ok: impl Fn(usize, &DiskDirRec) -> bool,
         emit_hit: impl Fn(usize, &[u8], &str, &Path, &mut Vec<T>) + Sync,
     ) -> Vec<Vec<T>> {
-        use std::os::unix::ffi::OsStrExt;
         const SLICE_FILES: u32 = 1_024;
         let dirs = self.idx.dirs();
         let exact_suffix = check_visibility
@@ -916,7 +917,7 @@ impl<'a> QueryScope<'a> {
                     } else {
                         emit_hit(
                             fid,
-                            disp_buf.as_os_str().as_bytes(),
+                            disp_buf.as_os_str().as_encoded_bytes(),
                             name_str,
                             Path::new(""),
                             out,
@@ -1022,10 +1023,10 @@ impl<'a> QueryScope<'a> {
         ))
     }
 
-    /// Shared live dirty-directory resolver (`getdents64` fast-skip + scoped `WalkBuilder` delta).
+    /// Shared live dirty-directory resolver (directory sweep fast-skip + scoped `WalkBuilder` delta).
     pub fn resolve_dirty_dirs_delta(
         &self,
-        root_fd: libc::c_int,
+        root_raw: RawRootDir<'_>,
         sorted_changed_dirs: &[u32],
         include_surviving_indexed: bool,
         mut on_local_rel: impl FnMut(&str, bool) -> bool,
@@ -1048,26 +1049,23 @@ impl<'a> QueryScope<'a> {
             {
                 continue;
             }
-            let Some(dir_cptr) = dir_rel_cptr(self.idx, drec) else {
+            let Some(dir_cstr) = dir_rel_cstr(self.idx, drec) else {
                 spawn_background_index_build(self.idx_root);
                 return None;
             };
-            let raw_dfd = openat_indexed_dir(
-                root_fd,
-                dir_cptr,
+            let dfd = match open_indexed_dir_owned(
+                root_raw,
+                dir_cstr,
                 ch_dir,
                 self.args.follow(),
-            );
-            if raw_dfd < 0 {
-                if io::Error::last_os_error().raw_os_error()
-                    == Some(libc::ENOENT)
-                {
-                    continue;
+            ) {
+                Ok(d) => d,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    spawn_background_index_build(self.idx_root);
+                    return None;
                 }
-                spawn_background_index_build(self.idx_root);
-                return None;
-            }
-            let dfd = OwnedDirFd::from_raw(raw_dfd);
+            };
 
             let ch_start = drec.first_file as usize;
             let Some(ch_recs) = self.idx.dir_files(drec) else {
@@ -1093,7 +1091,7 @@ impl<'a> QueryScope<'a> {
             let mut live_known_fids = Vec::new();
             let Some(need_walk) = self
                 .scan_dirty_dir_entries(
-                    dfd.raw(),
+                    &dfd,
                     ch_dir,
                     &known_map,
                     include_surviving_indexed,
@@ -1107,7 +1105,7 @@ impl<'a> QueryScope<'a> {
                             self.idx,
                             self.idx_root,
                             ch_dir,
-                            Some(dfd.raw()),
+                            dfd.raw_opt(),
                         )
                 })
             else {
@@ -1197,7 +1195,7 @@ impl<'a> QueryScope<'a> {
     #[allow(clippy::too_many_arguments)]
     fn scan_dirty_dir_entries(
         &self,
-        dir_fd: libc::c_int,
+        dfd: &OwnedDirFd,
         ch_dir: &str,
         known_map: &HashMap<&str, (usize, bool)>,
         include_surviving: bool,
@@ -1209,10 +1207,9 @@ impl<'a> QueryScope<'a> {
         let check_globs = !self.args.effective_globs_empty();
         let check_types = !self.args.types().is_empty();
         let follow = self.args.follow();
-        let outcome = for_each_dir_entry_fd(
-            dir_fd,
-            |cname, kind| -> std::ops::ControlFlow<Option<bool>> {
-                let Ok(name_str) = cname.to_str() else { return Break(None) };
+        let outcome = dfd.for_each_entry(
+            |name_res, kind| -> std::ops::ControlFlow<Option<bool>> {
+                let Ok(name_str) = name_res else { return Break(None) };
                 if name_str == ".git" {
                     return Continue(());
                 }
@@ -1224,13 +1221,9 @@ impl<'a> QueryScope<'a> {
                             if !was_sym {
                                 if include_surviving
                                     && max_fs.is_none_or(|lim| {
-                                        fstatat_entry(dir_fd, cname, false)
+                                        dfd.stat_entry_str(name_str, false)
                                             .is_some_and(|st| {
-                                                (st.st_mode & libc::S_IFMT)
-                                                    == libc::S_IFREG
-                                                    && (st.st_size.max(0)
-                                                        as u64)
-                                                        <= lim
+                                                st.is_reg() && st.size() <= lim
                                             })
                                     })
                                 {
@@ -1290,13 +1283,10 @@ impl<'a> QueryScope<'a> {
                                     return Continue(());
                                 }
                                 if let Some(st) =
-                                    fstatat_entry(dir_fd, cname, true)
-                                    && (st.st_mode & libc::S_IFMT)
-                                        == libc::S_IFREG
+                                    dfd.stat_entry_str(name_str, true)
+                                    && st.is_reg()
                                 {
-                                    if max_fs.is_none_or(|l| {
-                                        (st.st_size.max(0) as u64) <= l
-                                    }) {
+                                    if max_fs.is_none_or(|l| st.size() <= l) {
                                         live_known_fids.push(fid);
                                     }
                                     return Continue(());
@@ -1798,7 +1788,7 @@ pub(super) fn changed_nonroot_dir_has_nested_git_mutation(
     idx: &LoadedIndex,
     idx_root: &Path,
     drel: &str,
-    dir_fd_opt: Option<libc::c_int>,
+    dir_opt: Option<RawDirRef<'_>>,
 ) -> bool {
     if drel.is_empty() {
         return false;
@@ -1806,11 +1796,11 @@ pub(super) fn changed_nonroot_dir_has_nested_git_mutation(
     if (idx.hdr.flags & HDR_FLAG_HAS_NESTED_GIT) != 0 {
         return true;
     }
-    match dir_fd_opt {
-        Some(dir_fd) => {
-            super::zidx_vfs::fstatat_entry(dir_fd, c".git", false).is_some()
+    match dir_opt {
+        Some(dir) => raw_dir_has_entry(dir, c".git", false),
+        None => {
+            join_rel(idx_root, drel).join(".git").symlink_metadata().is_ok()
         }
-        None => idx_root.join(drel).join(".git").symlink_metadata().is_ok(),
     }
 }
 
@@ -1818,22 +1808,21 @@ pub(super) fn dir_has_untracked_ignore_or_nested_git(
     idx: &LoadedIndex,
     idx_root: &Path,
     drel: &str,
-    dir_fd_opt: Option<libc::c_int>,
+    dir_opt: Option<RawDirRef<'_>>,
     known_ig_rels: &HashSet<String>,
 ) -> bool {
-    dir_has_untracked_ignore(idx_root, drel, dir_fd_opt, known_ig_rels)
+    dir_has_untracked_ignore(idx_root, drel, dir_opt, known_ig_rels)
         || changed_nonroot_dir_has_nested_git_mutation(
-            idx, idx_root, drel, dir_fd_opt,
+            idx, idx_root, drel, dir_opt,
         )
 }
 
 pub(super) fn dir_has_untracked_ignore(
     idx_root: &Path,
     drel: &str,
-    dir_fd_opt: Option<libc::c_int>,
+    dir_opt: Option<RawDirRef<'_>>,
     known_ig_rels: &HashSet<String>,
 ) -> bool {
-    let mut ig_st = std::mem::MaybeUninit::<libc::stat>::uninit();
     for (ign_cstr, ign_name) in IGNORE_NAMES {
         let full_ig = if drel.is_empty() {
             ign_name.to_owned()
@@ -1843,15 +1832,10 @@ pub(super) fn dir_has_untracked_ignore(
         if known_ig_rels.contains(full_ig.as_str()) {
             continue;
         }
-        let exists = if let Some(dir_fd) = dir_fd_opt {
-            unsafe {
-                libc::fstatat(dir_fd, ign_cstr.as_ptr(), ig_st.as_mut_ptr(), 0)
-                    == 0
-                    && (ig_st.assume_init_ref().st_mode & libc::S_IFMT)
-                        == libc::S_IFREG
-            }
+        let exists = if let Some(dir) = dir_opt {
+            raw_dir_has_regular_file(dir, ign_cstr)
         } else {
-            idx_root.join(&full_ig).metadata().is_ok_and(|m| m.is_file())
+            join_rel(idx_root, &full_ig).metadata().is_ok_and(|m| m.is_file())
         };
         if exists {
             return true;
@@ -1860,18 +1844,18 @@ pub(super) fn dir_has_untracked_ignore(
     false
 }
 
-/// `true` when folder `drel`, open as `dir_fd`, holds an ignore file or a repository that the index was
+/// `true` when folder `drel`, open as `dir`, holds an ignore file or a repository that the index was
 /// built without. `known_ig_rels` comes from [`ignore_stamps_match`].
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(super) fn dir_gained_ignore_or_git(
     idx_root: &Path,
     drel: &str,
-    dir_fd: libc::c_int,
+    dir: RawDirRef<'_>,
     known_ig_rels: &HashSet<String>,
 ) -> bool {
-    dir_has_untracked_ignore(idx_root, drel, Some(dir_fd), known_ig_rels)
+    dir_has_untracked_ignore(idx_root, drel, Some(dir), known_ig_rels)
         || (!drel.is_empty()
-            && super::zidx_vfs::fstatat_entry(dir_fd, c".git", false)
-                .is_some()
+            && raw_dir_has_entry(dir, c".git", false)
             && ![".git", ".git/HEAD"]
                 .iter()
                 .any(|git| known_ig_rels.contains(&format!("{drel}/{git}"))))
@@ -1975,7 +1959,7 @@ pub(super) fn for_each_dot_git_supplement(
 }
 
 pub(super) fn push_dot_git_supplement(
-    out: &mut Vec<(PathBuf, Option<(Arc<File>, String)>)>,
+    out: &mut Vec<(PathBuf, Option<(Arc<RootDirHandle>, String)>)>,
     args: &HiArgs,
     idx_root: &Path,
     user_root: &Path,
@@ -2242,26 +2226,24 @@ pub(super) fn resolve_and_gate_root_scope(
     Some(ScopedTargetIndex { supplement_dot_git, ..scoped })
 }
 
-/// Verifies nanosecond stamps of every recorded ignore file under `root_fd`, returning the
+/// Verifies nanosecond stamps of every recorded ignore file under `root_raw`, returning the
 /// relative paths of those that existed at build time.
 pub(super) fn ignore_stamps_match(
     idx: &LoadedIndex,
-    root_fd: libc::c_int,
+    root_raw: RawRootDir<'_>,
 ) -> Option<HashSet<String>> {
     let mut known_ig_rels = HashSet::with_capacity(idx.ignore_files().len());
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
     for ig in idx.ignore_files() {
-        let (rel_s, cptr) = idx.pool_span(ig.rel_off, ig.rel_len)?;
-        let ok = if unsafe { libc::fstatat(root_fd, cptr, st.as_mut_ptr(), 0) }
-            == 0
-        {
-            let st_ref = unsafe { st.assume_init_ref() };
-            ig.existed != 0
-                && (st_ref.st_mode & libc::S_IFMT) == libc::S_IFREG
-                // A nested repository's HEAD only has to exist; `ext_ignore_hash` covers its effects.
-                && (ig.matches_libc_file(st_ref) || rel_s.ends_with("/.git/HEAD"))
-        } else {
-            ig.existed == 0
+        let (rel_s, rel_cstr) = idx.pool_cstr(ig.rel_off, ig.rel_len)?;
+        let ok = match stat_root_rel(root_raw, rel_cstr, rel_s, true) {
+            Ok(st) => {
+                ig.existed != 0
+                    && st.is_reg()
+                    // A nested repository's HEAD only has to exist; `ext_ignore_hash` covers its effects.
+                    && (ig.matches_vfs_file(&st)
+                        || rel_s.ends_with("/.git/HEAD"))
+            }
+            Err(_) => ig.existed == 0,
         };
         if !ok {
             return None;
@@ -2276,7 +2258,7 @@ pub(super) fn ignore_stamps_match(
 /// Per-repo state verified once per query and reused across targets in the same index root.
 pub(super) struct CachedRepoState {
     pub idx_root: PathBuf,
-    pub root_dir_file: Arc<File>,
+    pub root_dir: Arc<RootDirHandle>,
     pub known_ig_rels: HashSet<String>,
     pub base_candidate_bits: Vec<u64>,
     pub is_all_plan: bool,
@@ -2292,9 +2274,8 @@ impl CachedRepoState {
         base_bits: impl FnOnce() -> Option<(Vec<u64>, bool)>,
     ) -> Option<&'c Self> {
         if !cached.as_ref().is_some_and(|st| st.idx_root == idx_root) {
-            let root_dir_file = File::open(idx_root).ok()?;
-            let Some(known_ig_rels) =
-                ignore_stamps_match(idx, root_dir_file.as_raw_fd())
+            let root_dir = RootDirHandle::open(idx_root).ok()?;
+            let Some(known_ig_rels) = ignore_stamps_match(idx, root_dir.raw())
             else {
                 crate::telemetry::record_index_miss(
                     crate::telemetry::MISS_STALE_ZIDX,
@@ -2305,7 +2286,7 @@ impl CachedRepoState {
             let (base_candidate_bits, is_all_plan) = base_bits()?;
             *cached = Some(Self {
                 idx_root: idx_root.to_path_buf(),
-                root_dir_file: Arc::new(root_dir_file),
+                root_dir: Arc::new(root_dir),
                 known_ig_rels,
                 base_candidate_bits,
                 is_all_plan,

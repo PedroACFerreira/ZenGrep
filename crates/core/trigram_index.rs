@@ -14,11 +14,9 @@ Architecture:
 
 use std::{
     collections::{HashMap, HashSet},
+    ffi::CStr,
     fs::{self, File},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{FileExt, MetadataExt},
-    },
+    io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
@@ -134,18 +132,88 @@ impl StatStamp {
 
     #[inline]
     fn from_meta(m: &fs::Metadata) -> Self {
-        Self {
-            mtime_sec: m.mtime(),
-            mtime_nsec: m.mtime_nsec(),
-            ctime_sec: m.ctime(),
-            ctime_nsec: m.ctime_nsec(),
-            size: m.len(),
-            ino: m.ino(),
-            multi_hardlink: m.is_file() && m.nlink() > 1,
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                mtime_sec: m.mtime(),
+                mtime_nsec: m.mtime_nsec(),
+                ctime_sec: m.ctime(),
+                ctime_nsec: m.ctime_nsec(),
+                size: m.len(),
+                ino: m.ino(),
+                multi_hardlink: m.is_file() && m.nlink() > 1,
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            let (mtime_sec, mtime_nsec) =
+                zidx_vfs::win_filetime_to_unix_ns(m.last_write_time());
+            let (ctime_sec, ctime_nsec) =
+                zidx_vfs::win_filetime_to_unix_ns(m.creation_time());
+            Self {
+                mtime_sec,
+                mtime_nsec,
+                ctime_sec,
+                ctime_nsec,
+                size: m.len(),
+                ino: 1,
+                multi_hardlink: false,
+            }
+        }
+    }
+
+    #[inline]
+    fn from_file(f: &File) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            f.metadata().ok().map(|m| Self::from_meta(&m))
+        }
+        #[cfg(windows)]
+        {
+            zidx_vfs::stat_open_file(f).ok().map(|st| st.to_stamp())
+        }
+    }
+
+    #[inline]
+    fn from_path(path: &Path, follow_symlink: bool) -> io::Result<Self> {
+        #[cfg(unix)]
+        {
+            let m = if follow_symlink {
+                fs::metadata(path)?
+            } else {
+                fs::symlink_metadata(path)?
+            };
+            Ok(Self::from_meta(&m))
+        }
+        #[cfg(windows)]
+        {
+            zidx_vfs::stat_path_os(path, follow_symlink)
+                .map(|st| st.to_stamp())
+        }
+    }
+
+    #[inline]
+    fn from_regular_path(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            fs::metadata(path)
+                .ok()
+                .filter(fs::Metadata::is_file)
+                .map(|m| Self::from_meta(&m))
+        }
+        #[cfg(windows)]
+        {
+            zidx_vfs::stat_path_os(path, true)
+                .ok()
+                .filter(|st| st.is_reg())
+                .map(|st| st.to_stamp())
         }
     }
 }
 
+#[cfg(unix)]
 #[inline]
 fn libc_times_ino_match(
     st: &libc::stat,
@@ -234,10 +302,22 @@ impl DiskDirRec {
         (self.rel_len_and_flags & DIR_LEN_FLAG_FOLLOW_UNSAFE) != 0
     }
 
+    #[cfg(unix)]
     #[inline]
     fn matches_libc_dir(&self, st: &libc::stat) -> bool {
         libc_times_ino_match(
             st,
+            self.mtime_sec,
+            i64::from(self.mtime_nsec),
+            self.ctime_sec,
+            i64::from(self.ctime_nsec),
+            self.ino,
+        )
+    }
+
+    #[inline]
+    fn matches_vfs_dir(&self, st: &zidx_vfs::VfsStat) -> bool {
+        st.matches_times_ino(
             self.mtime_sec,
             i64::from(self.mtime_nsec),
             self.ctime_sec,
@@ -264,10 +344,9 @@ struct DiskFileRec {
 
 impl DiskFileRec {
     #[inline]
-    fn matches_libc_file(&self, st: &libc::stat) -> bool {
-        self.size == (st.st_size.max(0) as u64)
-            && libc_times_ino_match(
-                st,
+    fn matches_vfs_file(&self, st: &zidx_vfs::VfsStat) -> bool {
+        self.size == st.size()
+            && st.matches_times_ino(
                 self.mtime_sec,
                 i64::from(self.mtime_nsec),
                 self.ctime_sec,
@@ -305,10 +384,9 @@ struct DiskIgnoreRec {
 
 impl DiskIgnoreRec {
     #[inline]
-    fn matches_libc_file(&self, st: &libc::stat) -> bool {
-        self.size == (st.st_size.max(0) as u64)
-            && libc_times_ino_match(
-                st,
+    fn matches_vfs_file(&self, st: &zidx_vfs::VfsStat) -> bool {
+        self.size == st.size()
+            && st.matches_times_ino(
                 self.mtime_sec,
                 self.mtime_nsec,
                 self.ctime_sec,
@@ -396,31 +474,37 @@ use self::simd_lower::ascii_lowercase_in_place;
 
 #[path = "zidx_vfs.rs"]
 mod zidx_vfs;
+#[cfg(unix)]
+pub(crate) use self::zidx_vfs::ParentDirFd;
 use self::zidx_vfs::{
-    CachedIndexedDirFd, OwnedDirFd, dir_rel_cptr, dir_stat_is_rx,
-    ensure_private_cache_dir, fstatat_dir, hash_root, index_file_path,
-    is_valid_basename, lock_file_path, open_verified_zidx_file,
-    openat_indexed_dir, pread_pod_vec, run_scoped_workers,
-    should_retry_walk_error_index,
+    CachedIndexedDirFd, OwnedDirFd, RawRootDir, RootDirHandle, dir_rel_cstr,
+    ensure_private_cache_dir, hash_root, index_file_path, is_valid_basename,
+    lock_file_path, open_indexed_dir_owned, open_verified_zidx_file,
+    pread_pod_vec, read_exact_at_file, root_dir_stat_is_rx,
+    run_scoped_workers, should_retry_walk_error_index, stat_root_dir,
 };
-pub(crate) use self::zidx_vfs::{ParentDirFd, cache_dir, read_at_full};
+pub(crate) use self::zidx_vfs::{cache_dir, canonicalize_clean, read_at_full};
+#[cfg(all(test, unix))]
+use self::zidx_vfs::{dir_stat_is_rx, fstatat_dir};
 
 #[path = "zidx_codec.rs"]
 mod zidx_codec;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use self::zidx_codec::EvalSet;
 
 #[path = "zidx_scope.rs"]
 mod zidx_scope;
 use self::zidx_scope::{
     CachedRepoState, QueryScope, dir_has_untracked_ignore_or_nested_git,
-    for_each_dot_git_supplement, format_display_path, indexed_dir_in_scope,
-    is_ignore_name, push_dot_git_supplement, rel_has_dot_component,
-    rel_within_sub, resolve_and_gate_root_scope,
+    for_each_dot_git_supplement, is_ignore_name, push_dot_git_supplement,
+    rel_has_dot_component, rel_within_sub, resolve_and_gate_root_scope,
     resolve_index_for_target_cached,
 };
-#[cfg(target_os = "linux")]
-use self::zidx_scope::{ignore_stamps_match, passes_globs_and_types};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use self::zidx_scope::{
+    format_display_path, ignore_stamps_match, indexed_dir_in_scope,
+    passes_globs_and_types,
+};
 
 #[path = "index_build.rs"]
 mod index_build;
@@ -489,7 +573,7 @@ fn open_verified_zidx_header(
             HDR_SIZE,
         )
     };
-    f.read_exact_at(hdr_bytes, 0).ok()?;
+    read_exact_at_file(&f, hdr_bytes, 0).ok()?;
     let hdr: DiskHeader =
         unsafe { *(hdr_aligned.as_ptr().cast::<DiskHeader>()) };
     if &hdr.magic != MAGIC
@@ -546,7 +630,8 @@ fn inspect_zidx_header(
     }
     let modified = f.metadata().ok().and_then(|m| m.modified().ok());
     let mut root_buf = vec![0u8; hdr.root_len as usize];
-    f.read_exact_at(
+    read_exact_at_file(
+        &f,
         &mut root_buf,
         (HDR_SIZE as u64) + (hdr.str_pool_off as u64) + (hdr.root_off as u64),
     )
@@ -560,6 +645,8 @@ fn inspect_zidx_header(
 }
 
 fn load_index(canon_root: &Path) -> Option<LoadedIndex> {
+    let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
+    let canon_root = canon_root_cow.as_ref();
     let (idx_file, file_len, hdr, block_csums) =
         open_verified_zidx_header(&index_file_path(canon_root), true)?;
     if hdr.str_pool_len == 0 {
@@ -772,7 +859,7 @@ impl LoadedIndex {
     }
 
     /// Trusts every meta block as verified (the watcher daemon vouched for this exact inode).
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn mark_all_meta_verified(&self) {
         for w in self.verified_blocks.iter() {
             w.store(!0u64, Ordering::Relaxed);
@@ -930,23 +1017,27 @@ impl LoadedIndex {
         self.pool_bytes(0, self.hdr.str_pool_len)
     }
 
-    /// The string at `off` plus a pointer to its NUL-terminated bytes, valid while `self` lives.
+    /// The string at `off` plus its NUL-terminated `CStr`, valid while `self` lives.
     #[inline]
-    pub(super) fn pool_span(
+    pub(super) fn pool_cstr(
         &self,
         off: u32,
         len: u32,
-    ) -> Option<(&str, *const libc::c_char)> {
+    ) -> Option<(&str, &CStr)> {
         let bytes = self.pool_bytes(off, len.checked_add(1)?)?;
         let (&0, s) = bytes.split_last()? else { return None };
-        (!s.contains(&0))
-            .then(|| std::str::from_utf8(s).ok())?
-            .map(|s| (s, bytes.as_ptr().cast::<libc::c_char>()))
+        if s.contains(&0) {
+            return None;
+        }
+        let utf8 = std::str::from_utf8(s).ok()?;
+        // SAFETY: `bytes` ends with `0` and `s` (`&bytes[..len]`) contains no interior `0`.
+        let cstr = unsafe { CStr::from_bytes_with_nul_unchecked(bytes) };
+        Some((utf8, cstr))
     }
 
     #[inline]
     fn str_at(&self, off: u32, len: u32) -> Option<&str> {
-        self.pool_span(off, len).map(|(s, _)| s)
+        self.pool_cstr(off, len).map(|(s, _)| s)
     }
 
     #[inline]
@@ -958,9 +1049,9 @@ impl LoadedIndex {
     pub(super) fn rec_basename_cstr(
         &self,
         frec: &DiskFileRec,
-    ) -> Option<*const libc::c_char> {
-        self.pool_span(frec.name_off, frec.name_len)
-            .and_then(|(s, p)| is_valid_basename(s).then_some(p))
+    ) -> Option<&CStr> {
+        self.pool_cstr(frec.name_off, frec.name_len)
+            .and_then(|(s, c)| is_valid_basename(s).then_some(c))
     }
 
     #[inline]
@@ -1009,6 +1100,7 @@ impl LoadedIndex {
         self.hdr.ext_ignore_hash == expected
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn bounded_always_scan_fids(
         &self,
         cap: usize,
@@ -1061,42 +1153,37 @@ impl LoadedIndex {
         else {
             return false;
         };
-        let Ok(root_dir) = File::open(root) else { return false };
-        let root_fd = root_dir.as_raw_fd();
+        let Ok(root_dir) = RootDirHandle::open(Path::new(root)) else {
+            return false;
+        };
+        let root_raw = root_dir.raw();
         let dirs = self.dirs();
-        let mut cached_dir: Option<(u32, zidx_vfs::OwnedDirFd)> = None;
+        let mut cached_dir: Option<(u32, OwnedDirFd)> = None;
         for &fid in fids.iter() {
             let Some(frec) = self.file_at(fid as usize) else {
                 return false;
             };
-            let dir_fd = match cached_dir {
-                Some((di, ref guard)) if di == frec.dir_idx => guard.raw(),
+            let guard = match cached_dir {
+                Some((di, ref g)) if di == frec.dir_idx => g,
                 _ => {
                     let Some(drec) = dirs.get(frec.dir_idx as usize) else {
                         return false;
                     };
-                    let Some(guard) =
-                        zidx_vfs::open_indexed_dir_guard(self, root_fd, drec)
+                    let Some(g) =
+                        zidx_vfs::open_indexed_dir_guard(self, root_raw, drec)
                     else {
                         return false;
                     };
-                    let raw = guard.raw();
-                    cached_dir = Some((frec.dir_idx, guard));
-                    raw
+                    &cached_dir.insert((frec.dir_idx, g)).1
                 }
             };
-            let Some(name_ptr) = self.rec_basename_cstr(frec) else {
+            let Some(cname) = self.rec_basename_cstr(frec) else {
                 return false;
             };
-            // SAFETY: `rec_basename_cstr` returns a NUL-terminated pointer into `self.meta_map`.
-            let cname = unsafe { std::ffi::CStr::from_ptr(name_ptr) };
-            let Some(st) = zidx_vfs::fstatat_entry(dir_fd, cname, false)
-            else {
+            let Some(st) = guard.stat_entry(cname, false) else {
                 return false;
             };
-            if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-                || !frec.matches_libc_file(&st)
-            {
+            if !st.is_reg() || !frec.matches_vfs_file(&st) {
                 return false;
             }
         }
@@ -1128,14 +1215,22 @@ pub(super) fn should_trigger_async_refresh(
 }
 
 pub(crate) fn spawn_background_index_build(canon_root: &Path) {
+    let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
+    let canon_root = canon_root_cow.as_ref();
     if std::env::var_os("ZRG_CACHE_DIR").is_none()
         && is_ephemeral_or_daemon_target(canon_root)
     {
         return;
     }
+    #[cfg(unix)]
     zidx_vfs::spawn_holding_flock(
         &lock_file_path(canon_root),
         "--zrg-build-index-internal",
+        canon_root,
+    );
+    #[cfg(windows)]
+    zidx_vfs::spawn_background_index_build_os(
+        &lock_file_path(canon_root),
         canon_root,
     );
 }
@@ -1162,10 +1257,17 @@ pub(crate) fn promote_to_enclosing_git_root(canon_root: &Path) -> PathBuf {
 fn is_hard_daemon_or_tmp_path(p: &Path) -> bool {
     crate::proc_shared::is_ram_tmpfs_path(p)
         || p.starts_with("/var/tmp")
-        || p.to_str().is_some_and(|s| {
-            ["/.cache/zrg", "/.grok/", "/.cursor/", "/.claude/", "/.codex/"]
-                .iter()
-                .any(|sub| s.contains(sub))
+        || zidx_vfs::to_slash_rel(p).is_some_and(|s| {
+            [
+                "/.cache/zrg",
+                "/zrg/v2",
+                "/.grok/",
+                "/.cursor/",
+                "/.claude/",
+                "/.codex/",
+            ]
+            .iter()
+            .any(|sub| s.contains(sub))
         })
 }
 
@@ -1174,7 +1276,7 @@ fn is_non_git_home_dot_tree_with_home(target: &Path, home: &Path) -> bool {
         return false;
     }
     let rest = target.strip_prefix(home).ok().or_else(|| {
-        fs::canonicalize(home)
+        canonicalize_clean(home)
             .ok()
             .and_then(|ch| target.strip_prefix(&ch).ok())
     });
@@ -1189,7 +1291,8 @@ fn is_ephemeral_or_daemon_target(target: &Path) -> bool {
     let in_tmpdir = zidx_vfs::is_under_tmpdir(target);
     is_hard_daemon_or_tmp_path(target)
         || ((in_tmpdir
-            || target.to_str().is_some_and(|s| s.contains("/.cache/")))
+            || zidx_vfs::to_slash_rel(target)
+                .is_some_and(|s| s.contains("/.cache/")))
             && !(in_tmpdir && target.join(".git").exists()))
         || crate::proc_shared::user_home_dir()
             .is_some_and(|h| is_non_git_home_dot_tree_with_home(target, &h))
@@ -1250,7 +1353,7 @@ pub(crate) use self::index_exec::{
 enum RootSearchPrep {
     FusedDone(bool),
     Candidates {
-        paths: Vec<(PathBuf, Option<(Arc<File>, String)>)>,
+        paths: Vec<(PathBuf, Option<(Arc<RootDirHandle>, String)>)>,
         pruned_searches: u64,
         pruned_bytes: u64,
         eligible_files: u64,
@@ -1423,7 +1526,7 @@ fn try_watcher_search_plan(
     mode: SearchMode,
     has_narrowing_scope: bool,
     supplement_dot_git: bool,
-    root_dir_arc: &Arc<File>,
+    root_dir_arc: &Arc<RootDirHandle>,
     base_candidate_bits: &[u64],
 ) -> anyhow::Result<(Option<RootSearchPrep>, bool)> {
     let hardlink_flags =
@@ -1584,7 +1687,7 @@ fn try_fused_dirfd_fastpath(
     qsc: &QueryScope<'_>,
     mode: SearchMode,
     matcher: &PatternMatcher,
-    root_fd: libc::c_int,
+    root_raw: RawRootDir<'_>,
     has_narrowing_scope: bool,
     allow_fused_direct: bool,
     supplement_dot_git: bool,
@@ -1609,16 +1712,23 @@ fn try_fused_dirfd_fastpath(
                     if abort.load(Ordering::Relaxed) {
                         return false;
                     }
-                    let Some(dir_cptr) = dir_rel_cptr(qsc.idx, drec) else {
+                    let (Some(dir_cstr), Some(drel)) = (
+                        dir_rel_cstr(qsc.idx, drec),
+                        qsc.idx.str_at(drec.rel_off, drec.rel_len()),
+                    ) else {
                         abort.store(true, Ordering::Relaxed);
                         return false;
                     };
-                    if !fstatat_dir(root_fd, dir_cptr, drec.is_follow_only())
-                        .is_ok_and(|st| {
-                            dir_stat_is_rx(root_fd, dir_cptr, &st)
-                                && drec.matches_libc_dir(&st)
-                        })
-                    {
+                    if !stat_root_dir(
+                        root_raw,
+                        dir_cstr,
+                        drel,
+                        drec.is_follow_only(),
+                    )
+                    .is_ok_and(|st| {
+                        root_dir_stat_is_rx(root_raw, dir_cstr, &st)
+                            && drec.matches_vfs_dir(&st)
+                    }) {
                         abort.store(true, Ordering::Relaxed);
                         return false;
                     }
@@ -1665,7 +1775,7 @@ fn try_fused_dirfd_fastpath(
                 qsc,
                 mode,
                 matcher.clone(),
-                root_fd,
+                root_raw,
                 &sc.slices,
                 &sc.candidate_bits,
                 sc.hidden_excluded_bits.as_deref(),
@@ -1719,10 +1829,9 @@ impl StatWorkerScratch {
         qsc: &QueryScope<'_>,
         sc: &ScopedSearchSlices,
         sl: DirWorkSlice,
-        dir_fd: libc::c_int,
+        batch_hint: usize,
         fid: usize,
         frec: &DiskFileRec,
-        fst: &mut std::mem::MaybeUninit<libc::stat>,
         unreadable_dir: &AtomicBool,
     ) {
         if sc
@@ -1732,39 +1841,39 @@ impl StatWorkerScratch {
         {
             return;
         }
-        let Some(name_cptr) = qsc.idx.rec_basename_cstr(frec) else {
+        let Some(name_cstr) = qsc.idx.rec_basename_cstr(frec) else {
             if sl.check_dir_meta {
                 self.local_dirs.push(sl.dir_idx);
             }
             self.local_muts = self.local_muts.saturating_add(1);
             return;
         };
-        let flags = if (frec.flags & FILE_FLAG_SYMLINK) != 0 {
-            0
-        } else {
-            libc::AT_SYMLINK_NOFOLLOW
-        };
-        if unsafe { libc::fstatat(dir_fd, name_cptr, fst.as_mut_ptr(), flags) }
-            != 0
+        let follow_sym = (frec.flags & FILE_FLAG_SYMLINK) != 0;
+        let st = match self
+            .dir_cache
+            .stat_file(name_cstr, follow_sym, batch_hint)
         {
-            if !matches!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(libc::ENOENT | libc::ENOTDIR)
-            ) {
-                unreadable_dir.store(true, Ordering::Relaxed);
+            Ok(st) => st,
+            Err(err) => {
+                if !matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound
+                        | std::io::ErrorKind::NotADirectory
+                ) {
+                    unreadable_dir.store(true, Ordering::Relaxed);
+                }
+                self.local_muts += 1;
+                return;
             }
-            self.local_muts += 1;
-            return;
-        }
-        let st_ref = unsafe { fst.assume_init_ref() };
-        if (st_ref.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        };
+        if !st.is_reg() {
             self.local_muts += 1;
             return;
         }
         let max_fs = qsc.args.max_filesize();
-        if !frec.matches_libc_file(st_ref) {
+        if !frec.matches_vfs_file(&st) {
             self.local_muts += 1;
-            if max_fs.is_none_or(|lim| (st_ref.st_size.max(0) as u64) <= lim) {
+            if max_fs.is_none_or(|lim| st.size() <= lim) {
                 self.local_ids.push(fid);
             }
             return;
@@ -1785,7 +1894,7 @@ impl StatWorkerScratch {
     fn process_slice(
         &mut self,
         qsc: &QueryScope<'_>,
-        root_fd: libc::c_int,
+        root_raw: RawRootDir<'_>,
         known_ig_rels: &HashSet<String>,
         sc: &ScopedSearchSlices,
         sl: DirWorkSlice,
@@ -1802,76 +1911,66 @@ impl StatWorkerScratch {
         }
         let idx = qsc.idx;
         let drec = &idx.dirs()[sl.dir_idx as usize];
-        let Some(dir_cptr) = dir_rel_cptr(idx, drec) else { return };
+        let Some(dir_cstr) = dir_rel_cstr(idx, drec) else { return };
+        let drel = idx.str_at(drec.rel_off, drec.rel_len()).unwrap_or("");
 
         if !has_active_file
             && let Ok(st_ref) =
-                fstatat_dir(root_fd, dir_cptr, drec.is_follow_only())
+                stat_root_dir(root_raw, dir_cstr, drel, drec.is_follow_only())
         {
-            if !dir_stat_is_rx(root_fd, dir_cptr, &st_ref) {
+            if !root_dir_stat_is_rx(root_raw, dir_cstr, &st_ref) {
                 unreadable_dir.store(true, Ordering::Relaxed);
                 return;
             }
-            if drec.matches_libc_dir(&st_ref) {
+            if drec.matches_vfs_dir(&st_ref) {
                 return;
             }
         }
 
-        let drel = idx.str_at(drec.rel_off, drec.rel_len()).unwrap_or("");
-        let dir_fd = match self.dir_cache.open_dir(
-            root_fd,
+        if let Err(first_err) = self.dir_cache.open_dir(
+            root_raw,
             sl.dir_idx,
-            dir_cptr,
+            dir_cstr,
             drel,
             drec.is_follow_only(),
         ) {
-            Ok(fd) => fd,
-            Err(first_err) => {
-                if let Some(err) = first_err
-                    && (err.raw_os_error() != Some(libc::ENOENT)
-                        || (drec.is_follow_only()
-                            && fstatat_dir(root_fd, dir_cptr, false).is_ok()))
-                {
-                    unreadable_dir.store(true, Ordering::Relaxed);
-                }
-                if sl.check_dir_meta {
-                    self.local_dirs.push(sl.dir_idx);
-                }
-                self.local_muts += (sl.file_end - sl.file_start) as usize;
-                return;
-            }
-        };
-
-        if sl.check_dir_meta {
-            let mut dst = std::mem::MaybeUninit::<libc::stat>::uninit();
-            let drc = unsafe { libc::fstat(dir_fd, dst.as_mut_ptr()) };
-            if drc == 0
-                && !dir_stat_is_rx(root_fd, dir_cptr, unsafe {
-                    dst.assume_init_ref()
-                })
+            if let Some(err) = first_err
+                && (err.kind() != std::io::ErrorKind::NotFound
+                    || (drec.is_follow_only()
+                        && stat_root_dir(root_raw, dir_cstr, drel, false)
+                            .is_ok()))
             {
                 unreadable_dir.store(true, Ordering::Relaxed);
-                return;
             }
-            if drc != 0
-                || !drec.matches_libc_dir(unsafe { dst.assume_init_ref() })
+            if sl.check_dir_meta {
+                self.local_dirs.push(sl.dir_idx);
+            }
+            self.local_muts += (sl.file_end - sl.file_start) as usize;
+            return;
+        }
+
+        if sl.check_dir_meta {
+            match self
+                .dir_cache
+                .check_cached_dir_meta(root_raw, dir_cstr, drec)
             {
-                if unsafe { libc::faccessat(root_fd, dir_cptr, libc::X_OK, 0) }
-                    != 0
-                {
+                Ok(true) => {}
+                Ok(false) => {
+                    if dir_has_untracked_ignore_or_nested_git(
+                        idx,
+                        qsc.idx_root,
+                        drel,
+                        self.dir_cache.raw_dir(),
+                        known_ig_rels,
+                    ) {
+                        ignore_added.store(true, Ordering::Relaxed);
+                    }
+                    self.local_dirs.push(sl.dir_idx);
+                }
+                Err(()) => {
                     unreadable_dir.store(true, Ordering::Relaxed);
                     return;
                 }
-                if dir_has_untracked_ignore_or_nested_git(
-                    idx,
-                    qsc.idx_root,
-                    drel,
-                    Some(dir_fd),
-                    known_ig_rels,
-                ) {
-                    ignore_added.store(true, Ordering::Relaxed);
-                }
-                self.local_dirs.push(sl.dir_idx);
             }
         }
 
@@ -1879,16 +1978,15 @@ impl StatWorkerScratch {
             unreadable_dir.store(true, Ordering::Relaxed);
             return;
         };
-        let mut fst = std::mem::MaybeUninit::<libc::stat>::uninit();
+        let batch_hint = drec.num_files as usize;
         for (fid, frec) in (sl.file_start as usize..).zip(recs) {
             self.stat_one_file(
                 qsc,
                 sc,
                 sl,
-                dir_fd,
+                batch_hint,
                 fid,
                 frec,
-                &mut fst,
                 unreadable_dir,
             );
         }
@@ -1896,10 +1994,10 @@ impl StatWorkerScratch {
 }
 
 /// Spawns `0` helper threads for `< 2,000` scoped files and one `64 KiB`-stack worker per
-/// ~1,000 files (up to 16) for larger scopes; `fstatat` scales near-linearly to 16 threads.
+/// ~1,000 files (up to 16) for larger scopes; `fstatat` / `FindFirstFileExW` scales across cores.
 fn stat_candidate_slices(
     qsc: &QueryScope<'_>,
-    root_fd: libc::c_int,
+    root_raw: RawRootDir<'_>,
     known_ig_rels: &HashSet<String>,
     sc: &ScopedSearchSlices,
 ) -> Option<StatSlicesOutcome> {
@@ -1936,7 +2034,7 @@ fn stat_candidate_slices(
             for &sl in &sc.slices[base..(base + 4).min(sc.slices.len())] {
                 w.process_slice(
                     qsc,
-                    root_fd,
+                    root_raw,
                     known_ig_rels,
                     sc,
                     sl,
@@ -1974,8 +2072,8 @@ fn stat_candidate_slices(
 
 fn finalize_root_candidates(
     qsc: &QueryScope<'_>,
-    root_fd: libc::c_int,
-    root_dir_arc: &Arc<File>,
+    root_raw: RawRootDir<'_>,
+    root_dir_arc: &Arc<RootDirHandle>,
     supplement_dot_git: bool,
     should_spawn_watcher: bool,
     mut st_out: StatSlicesOutcome,
@@ -2007,7 +2105,7 @@ fn finalize_root_candidates(
         st_out.changed_dir_indices.sort_unstable();
         st_out.changed_dir_indices.dedup();
         let delta = qsc.resolve_dirty_dirs_delta(
-            root_fd,
+            root_raw,
             &st_out.changed_dir_indices,
             false,
             |local_rel, _| {
@@ -2047,17 +2145,19 @@ fn finalize_root_candidates(
     }
 
     let follow_on = qsc.args.follow();
-    let mut display_paths: Vec<(PathBuf, Option<(Arc<File>, String)>)> =
-        rel_paths_to_scan
-            .into_iter()
-            .map(|rel| {
-                let disp = qsc.display_path(&rel);
-                let nf = (!follow_on).then(|| {
-                    (Arc::clone(root_dir_arc), qsc.full_rel(&rel).into_owned())
-                });
-                (disp, nf)
-            })
-            .collect();
+    let mut display_paths: Vec<(
+        PathBuf,
+        Option<(Arc<RootDirHandle>, String)>,
+    )> = rel_paths_to_scan
+        .into_iter()
+        .map(|rel| {
+            let disp = qsc.display_path(&rel);
+            let nf = (!follow_on).then(|| {
+                (Arc::clone(root_dir_arc), qsc.full_rel(&rel).into_owned())
+            });
+            (disp, nf)
+        })
+        .collect();
 
     if supplement_dot_git {
         push_dot_git_supplement(
@@ -2155,8 +2255,8 @@ fn prepare_indexed_root_search(
         );
         return Ok(None);
     }
-    let root_fd = plan_state.root_dir_file.as_raw_fd();
-    let root_dir_arc = Arc::clone(&plan_state.root_dir_file);
+    let root_raw = plan_state.root_dir.raw();
+    let root_dir_arc = Arc::clone(&plan_state.root_dir);
     let known_ig_rels = &plan_state.known_ig_rels;
 
     let (watcher_prep, should_spawn_watcher) = try_watcher_search_plan(
@@ -2200,7 +2300,7 @@ fn prepare_indexed_root_search(
         &qsc,
         mode,
         matcher,
-        root_fd,
+        root_raw,
         has_narrowing_scope,
         allow_fused_direct,
         scoped.supplement_dot_git,
@@ -2215,13 +2315,13 @@ fn prepare_indexed_root_search(
     }
 
     let Some(st_out) =
-        stat_candidate_slices(&qsc, root_fd, known_ig_rels, &sc)
+        stat_candidate_slices(&qsc, root_raw, known_ig_rels, &sc)
     else {
         return Ok(None);
     };
     Ok(finalize_root_candidates(
         &qsc,
-        root_fd,
+        root_raw,
         &root_dir_arc,
         scoped.supplement_dot_git,
         should_spawn_watcher,
@@ -2361,6 +2461,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn parent_dir_fd_known_len_rx_stat_and_home_dot_guards() {
         use grep::{

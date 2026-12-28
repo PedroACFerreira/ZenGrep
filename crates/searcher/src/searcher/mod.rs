@@ -1660,6 +1660,7 @@ fn slice_has_bom(slice: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use bstr::ByteSlice;
 
     use crate::testutil::{KitchenSink, RegexMatcher};

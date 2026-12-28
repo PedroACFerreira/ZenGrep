@@ -871,3 +871,258 @@ fn grep_shim_invalid_utf8() {
         check(lc, &["-cxE", "-e", "z?[^a-c]?.?", "text"]);
     }
 }
+
+/// Non-TTY stdin pipelines, `-` operands, and small 1–2 file invocations
+/// accelerate through `zrg` (`rg_exec`) with byte-identical GNU `grep` output.
+#[test]
+fn shim_stdin_pipelines_and_tiny_files_accelerate_through_zrg() {
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_stdin_and_tiny");
+    let Some(lay) = layout(&dir) else { return };
+    let telem = dir.path().join("telem");
+    fs::create_dir_all(&telem).unwrap();
+    write_tree(
+        dir.path(),
+        &[("tiny1.txt", "alpha\nbeta\n"), ("tiny2.txt", "beta\ngamma\n")],
+    );
+
+    let run_both = |args: &[&str], stdin_opt: Option<&[u8]>| {
+        let exec = |prog: &Path, with_telem: bool| {
+            let mut cmd = Command::new(prog);
+            cmd.current_dir(dir.path())
+                .env("PATH", &lay.path)
+                .env("LC_ALL", "C.UTF-8")
+                .env_remove("POSIXLY_CORRECT")
+                .args(args)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if with_telem {
+                cmd.env("ZRG_TELEMETRY", "1").env("ZRG_TELEMETRY_DIR", &telem);
+            } else {
+                cmd.env("ZRG_TELEMETRY", "0");
+            }
+            if let Some(input) = stdin_opt {
+                let mut child = cmd.stdin(Stdio::piped()).spawn().unwrap();
+                let _ = child.stdin.take().unwrap().write_all(input);
+                child.wait_with_output().unwrap()
+            } else {
+                cmd.output().unwrap()
+            }
+        };
+        let got = exec(&lay.grep, true);
+        let exp = exec(&lay.sys, false);
+        let norm = |b: &[u8], p: &Path| {
+            String::from_utf8_lossy(b)
+                .replace(&format!("{}: ", p.display()), "GREP: ")
+        };
+        assert_eq!(got.status.code(), exp.status.code(), "{args:?}");
+        assert_eq!(got.stdout, exp.stdout, "stdout {args:?}");
+        assert_eq!(
+            norm(&got.stderr, &lay.grep),
+            norm(&exp.stderr, &lay.sys),
+            "stderr {args:?}"
+        );
+    };
+
+    for (args, input) in [
+        (&["beta"][..], Some(&b"alpha\nbeta\ngamma\n"[..])),
+        (&["-n", "-i", "-E", "BETA|DELTA"], Some(b"alpha\nbeta\n")),
+        (&["-H", "beta"], Some(b"alpha\nbeta\n")),
+        (&["-l", "beta"], Some(b"alpha\nbeta\n")),
+        (&["-c", "beta"], Some(b"alpha\nbeta\n")),
+        (&["-q", "beta"], Some(b"beta\nrest\n")),
+        (&["beta", "-"], Some(b"alpha\nbeta\n")),
+        (&["beta", "-", "tiny2.txt"], Some(b"beta_stdin\n")),
+        (&["beta", "tiny2.txt", "-"], Some(b"beta_stdin\n")),
+        (&["-r", "beta", "-"], Some(b"beta_stdin\n")),
+        (&["a"], Some(b"a\0b\n")),
+        (&["-H", "a"], Some(b"a\0b\n")),
+        (&["-l", "a"], Some(b"a\0b\n")),
+        (&["-m1", "-l", "a"], Some(b"a\0b\n")),
+        (&["beta", "tiny1.txt"], None),
+        (&["-n", "beta", "tiny1.txt", "tiny2.txt"], None),
+    ] {
+        run_both(args, input);
+    }
+
+    let events = fs::read_to_string(telem.join("events.tsv")).unwrap();
+    assert!(
+        !events.contains("delegated"),
+        "expected 0 shim delegations, got:\n{events}"
+    );
+    assert_eq!(
+        events
+            .lines()
+            .filter(|l| l.contains("\tgrep\tsingle_or_seq\t"))
+            .count(),
+        16,
+        "expected all 16 stdin/tiny-file calls to execute natively via zrg:\n{events}"
+    );
+}
+
+#[test]
+fn shim_self_appending_closed_fds_and_sigpipe_parity() {
+    use std::fs::OpenOptions;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_h1_fds_sigpipe");
+    let Some(lay) = layout(&dir) else { return };
+
+    // 1. H1: Self-appending output (`grep -v zz f >> f`, `< f >> f`, `grep -r . >> ./out`) -> exit 2.
+    let f_path = dir.path().join("self.txt");
+    fs::write(&f_path, "alpha\nbeta\n").unwrap();
+    let append_out =
+        || OpenOptions::new().create(true).append(true).open(&f_path).unwrap();
+
+    let out1 = Command::new(&lay.grep)
+        .current_dir(dir.path())
+        .env("PATH", &lay.path)
+        .env("LC_ALL", "C")
+        .args(["-v", "zz", "self.txt"])
+        .stdout(Stdio::from(append_out()))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out1.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out1.stderr).contains("is also the output"),
+        "stderr={}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(fs::metadata(&f_path).unwrap().len() < 256);
+
+    for extra in [&[][..], &["-"][..]] {
+        let out_stdin = Command::new(&lay.grep)
+            .current_dir(dir.path())
+            .env("PATH", &lay.path)
+            .env("LC_ALL", "C")
+            .args(["-v", "zz"])
+            .args(extra)
+            .stdin(Stdio::from(fs::File::open(&f_path).unwrap()))
+            .stdout(Stdio::from(append_out()))
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(out_stdin.status.code(), Some(2), "extra={extra:?}");
+        assert!(
+            String::from_utf8_lossy(&out_stdin.stderr)
+                .contains("is also the output"),
+            "stderr={}",
+            String::from_utf8_lossy(&out_stdin.stderr)
+        );
+    }
+
+    let rec_out_path = dir.path().join("out");
+    let rec_append = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&rec_out_path)
+        .unwrap();
+    let out_rec = Command::new(&lay.grep)
+        .current_dir(dir.path())
+        .env("PATH", &lay.path)
+        .env("LC_ALL", "C")
+        .args(["-r", "alpha", "."])
+        .stdout(Stdio::from(rec_append))
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out_rec.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out_rec.stderr)
+            .contains("is also the output"),
+        "stderr={}",
+        String::from_utf8_lossy(&out_rec.stderr)
+    );
+
+    // 2. Closed fd 0 / fd 1 parity against `/usr/bin/grep`.
+    for (args, close_fd, want_code) in [
+        (&["alpha", "self.txt"][..], 1, 2),
+        (&["alpha"][..], 0, 2),
+        (&["alpha", "self.txt"][..], 0, 0),
+        (&["-q", "alpha", "self.txt"][..], 1, 0),
+    ] {
+        let run_closed = |prog: &Path| {
+            let mut cmd = Command::new(prog);
+            cmd.current_dir(dir.path())
+                .env("PATH", &lay.path)
+                .env("LC_ALL", "C")
+                .args(args)
+                .stderr(Stdio::piped());
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::close(close_fd);
+                    Ok(())
+                });
+            }
+            cmd.output().unwrap()
+        };
+        let got = run_closed(&lay.grep);
+        let exp = run_closed(&lay.sys);
+        assert_eq!(
+            got.status.code(),
+            Some(want_code),
+            "{args:?} fd={close_fd}"
+        );
+        assert_eq!(
+            got.status.code(),
+            exp.status.code(),
+            "{args:?} fd={close_fd}"
+        );
+    }
+
+    // 3. Default SIGPIPE (signal exit) vs inherited SIG_IGN on SIGPIPE (exit 2 + write error).
+    let big_path = dir.path().join("big.txt");
+    fs::write(&big_path, "alpha line for sigpipe check\n".repeat(20_000))
+        .unwrap();
+
+    let run_broken_pipe = |prog: &Path, ignore_sigpipe: bool| {
+        let mut cmd = Command::new(prog);
+        cmd.current_dir(dir.path())
+            .env("PATH", &lay.path)
+            .env("LC_ALL", "C")
+            .args(["alpha", "big.txt"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::signal(
+                    libc::SIGPIPE,
+                    if ignore_sigpipe { libc::SIG_IGN } else { libc::SIG_DFL },
+                );
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().unwrap();
+        drop(child.stdout.take());
+        let mut stderr = Vec::new();
+        if let Some(mut se) = child.stderr.take() {
+            let _ = se.read_to_end(&mut stderr);
+        }
+        let status = child.wait().unwrap();
+        (status, stderr)
+    };
+
+    let (dfl_status, _) = run_broken_pipe(&lay.grep, false);
+    assert_eq!(dfl_status.signal(), Some(libc::SIGPIPE));
+
+    let (ign_got, ign_stderr) = run_broken_pipe(&lay.grep, true);
+    let (ign_exp, exp_stderr) = run_broken_pipe(&lay.sys, true);
+    assert_eq!(ign_got.code(), Some(2));
+    assert_eq!(ign_got.code(), ign_exp.code());
+    assert!(
+        String::from_utf8_lossy(&ign_stderr).contains("write error"),
+        "stderr={}",
+        String::from_utf8_lossy(&ign_stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&exp_stderr).contains("write error"),
+        "exp_stderr={}",
+        String::from_utf8_lossy(&exp_stderr)
+    );
+}

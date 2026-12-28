@@ -221,6 +221,14 @@ const SPECS: &[ZrgFlagSpec] = &[
         "\nWhen combined with \\fB\\-\\-audit\\-agents\\fP, back up unwired private agent \\fBrg\\fP\nbinaries as \\fB.stock\\fP and route them to \\fBzrg\\fP (alias: \\fB\\-\\-zrg\\-fix\\fP).\n",
     ),
     ZrgFlagSpec::switch(
+        "zrg-unwire-agents",
+        None,
+        &["unwire-agents"],
+        ZrgAction::Special(SpecialMode::ZrgUnwireAgents),
+        "Revert coding-agent, shell, and .stock wiring applied by ZenGrep.",
+        "\nCleanly reverse \\fBzrg \\-\\-audit\\-agents \\-\\-fix\\fP and installer wiring in pure\nRust: restore \\fB~/.claude/settings.json\\fP, remove ZenGrep \\fBPATH\\fP blocks\nfrom \\fB~/.bashrc\\fP and \\fB~/.zshenv\\fP, remove \\fB10\\-zengrep\\-path.conf\\fP,\nand restore \\fB.stock\\fP backups across coding-agent and shim directories\n(alias: \\fB\\-\\-unwire\\-agents\\fP).\n",
+    ),
+    ZrgFlagSpec::switch(
         "zrg-bench",
         None,
         &["bench"],

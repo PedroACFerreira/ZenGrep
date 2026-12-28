@@ -17,8 +17,9 @@ Any rg.exe or grep.exe that is not ZenGrep's is kept next to it as *.stock, and 
   & ([scriptblock]::Create((irm https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.ps1))) -Mode rg-alias
 
 .PARAMETER Mode
-zrg-only (default) installs zrg.exe. rg-alias also installs it as rg.exe. full also installs the grep
-adapter as grep.exe, egrep.exe and fgrep.exe. The names install.sh uses are accepted too.
+full (default) installs zrg.exe, zrg-grep-shim.exe, rg.exe, grep.exe, egrep.exe and fgrep.exe.
+rg-alias installs zrg.exe (+ zrg-grep-shim.exe) and rg.exe. zrg-only (or side-by-side) leaves rg.exe
+and grep.exe untouched. The names install.sh uses are accepted too.
 
 .PARAMETER Prefix
 Where to install. Default: %USERPROFILE%\.local\bin, or ZRG_INSTALL_PREFIX if set.
@@ -47,7 +48,7 @@ Print what would be done without changing anything.
 [CmdletBinding()]
 param(
     [ValidateSet('zrg-only', 'side-by-side', 'standalone', 'rg-alias', 'rg-only', 'full')]
-    [string]$Mode = 'zrg-only',
+    [string]$Mode = 'full',
     [string]$Prefix = '',
     [string]$Version = '',
     [ValidateSet('on', 'off')]
@@ -57,6 +58,8 @@ param(
     [switch]$Uninstall,
     [switch]$DryRun
 )
+
+$ModeExplicit = $PSBoundParameters.ContainsKey('Mode')
 
 # Everything runs in a child scope, and errors are thrown rather than passed to `exit`, so that
 # `irm ... | iex` does not close the session it is run from or leave functions and settings in it.
@@ -428,11 +431,9 @@ param(
             $features = @()
             if ($Pcre2 -eq 'on') { $features = @('--features', 'pcre2') }
             Invoke-Cargo ($common + $features)
-            if ($Mode -eq 'full') {
-                $features = @()
-                if ($Pcre2 -eq 'off') { $features = @('--no-default-features') }
-                Invoke-Cargo ($common + @('-p', 'zrg-grep-shim') + $features)
-            }
+            $shimFeatures = @()
+            if ($Pcre2 -eq 'off') { $shimFeatures = @('--no-default-features') }
+            Invoke-Cargo ($common + @('-p', 'zrg-grep-shim') + $shimFeatures)
             # As cargo does, relative to the folder it runs in.
             $out = @($env:CARGO_TARGET_DIR, $env:CARGO_BUILD_TARGET_DIR, 'target' | Where-Object { $_ })[0]
             if (-not [IO.Path]::IsPathRooted($out)) { $out = Join-Path $Root $out }
@@ -522,7 +523,27 @@ param(
 
     if ($Uninstall) {
         Write-Host "Uninstalling ZenGrep from $Prefix"
+        $zrgExe = Join-Path $Prefix 'zrg.exe'
+        if ($DryRun) {
+            Write-Step "unwire coding agents via $zrgExe --unwire-agents"
+        } elseif ((Test-Path -LiteralPath $zrgExe -PathType Leaf) -and (Test-Managed $zrgExe)) {
+            try { & $zrgExe --unwire-agents | Out-Host } catch {}
+        }
         foreach ($name in $ShimNames + @('zrg-grep-shim', 'zrg')) { Restore-Original $name }
+        foreach ($stk in @(
+            (Join-Path $env:USERPROFILE '.local\share\zrg\rg.stock'),
+            (Join-Path $env:USERPROFILE '.local\share\zrg\rg.exe.stock')
+        )) {
+            if (Test-Path -LiteralPath $stk -PathType Leaf) {
+                if ($DryRun) { Write-Step "remove $stk" }
+                else { Remove-Item -LiteralPath $stk -Force -ErrorAction SilentlyContinue }
+            }
+        }
+        $zrgShareDir = Join-Path $env:USERPROFILE '.local\share\zrg'
+        if (-not $DryRun -and (Test-Path -LiteralPath $zrgShareDir -PathType Container) -and
+            -not @([IO.Directory]::GetFileSystemEntries($zrgShareDir)).Count) {
+            Remove-Item -LiteralPath $zrgShareDir -Force -ErrorAction SilentlyContinue
+        }
         Uninstall-Completion
         Clear-Leftovers
         # Other programs may have come to rely on the folder being on PATH.
@@ -551,8 +572,15 @@ param(
         }
 
         # Check everything that can be before changing anything.
+        if (-not $ModeExplicit -and $Mode -eq 'full' -and -not $DryRun -and
+            -not (Test-Path -LiteralPath (Join-Path $source 'zrg-grep-shim.exe') -PathType Leaf)) {
+            $Mode = 'rg-alias'
+            $aliases = @('rg')
+        }
         $needed = @('zrg')
-        if ($Mode -eq 'full') { $needed += 'zrg-grep-shim' }
+        if ($Mode -eq 'full' -or (Test-Path -LiteralPath (Join-Path $source 'zrg-grep-shim.exe') -PathType Leaf)) {
+            $needed += 'zrg-grep-shim'
+        }
         foreach ($name in $needed) {
             $exe = Join-Path $source "$name.exe"
             if (-not $DryRun -and -not (Test-Managed $exe)) { throw "'$exe' is missing or is not a ZenGrep program" }
@@ -580,6 +608,10 @@ param(
         if (-not $NoPath) {
             if (Edit-UserPath $true) { $Entry.addedPath = $true }
             if (-not $DryRun -and -not (Test-InPath $env:Path)) { $env:Path = "$Prefix;$env:Path" }
+        }
+        $defaultPrefix = Resolve-Prefix (Join-Path $env:USERPROFILE '.local\bin')
+        if (-not $DryRun -and $Mode -ne 'zrg-only' -and (Get-PathKey $Prefix) -eq (Get-PathKey $defaultPrefix)) {
+            & (Join-Path $Prefix 'zrg.exe') --audit-agents --fix | Out-Host
         }
         Save-State
     } finally {

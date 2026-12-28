@@ -49,6 +49,37 @@ fn is_remote_fs_magic(magic: u32) -> bool {
     REMOTE_FS_MAGICS.contains(&magic)
 }
 
+/// Whether files on the macOS filesystem behind `fd` can change without `FSEvents` noticing
+/// (non-local network shares or virtual/FUSE mounts), or when `fstatfs` fails.
+#[cfg(target_os = "macos")]
+pub(crate) fn hides_remote_changes(fd: libc::c_int) -> bool {
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::fstatfs(fd, st.as_mut_ptr()) } != 0 {
+        return true;
+    }
+    let st = unsafe { st.assume_init_ref() };
+    if (st.f_flags & (libc::MNT_LOCAL as u32)) == 0 {
+        return true;
+    }
+    let fs_name = unsafe {
+        std::ffi::CStr::from_ptr(st.f_fstypename.as_ptr()).to_bytes()
+    };
+    matches!(
+        fs_name,
+        b"nfs"
+            | b"smbfs"
+            | b"afpfs"
+            | b"webdav"
+            | b"cifs"
+            | b"ftp"
+            | b"9p"
+            | b"virtiofs"
+            | b"fusefs"
+    ) || fs_name.starts_with(b"osxfuse")
+        || fs_name.starts_with(b"macfuse")
+        || fs_name.starts_with(b"fuse")
+}
+
 const STATIC_UMBRELLA_DIRS: &[&str] = &[
     "/",
     "/home",

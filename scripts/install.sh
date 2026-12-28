@@ -17,10 +17,10 @@ Usage: curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main
        curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.sh | bash -s -- --auto
        ./scripts/install.sh [OPTIONS]
 Modes:
-  --mode side-by-side   Install `zrg` only (default with no flags; leaves `rg`, `grep` & coding agents untouched)
-  --auto                Auto-detect OS, CPU SIMD, shells, and coding CLIs (defaults to --mode full --agents auto)
-  --mode rg-alias       Install `zrg` and point `<prefix>/rg` -> `zrg` (backs up existing `<prefix>/rg` to `rg.stock`)
-  --mode full           Also install `zrg-grep-shim` and wire `<prefix>/grep`, `egrep`, `fgrep` (inode + marker loop-safe)
+  --auto                Auto-detect OS, CPU SIMD, shells, and coding CLIs (default with no flags: --mode full --agents auto)
+  --mode full           Install `zrg` + `zrg-grep-shim` and wire `<prefix>/{rg,grep,egrep,fgrep}` (inode + marker loop-safe)
+  --mode rg-alias       Install `zrg` (+ `zrg-grep-shim`) and point `<prefix>/rg` -> `zrg` (backs up foreign `rg` as `rg.stock`)
+  --mode side-by-side   Install `zrg` (+ `zrg-grep-shim`) without wiring `rg`, `grep`, or coding agents (clean opt-out)
 Options:
   --prefix <DIR>        Target bin directory (default: ~/.local/bin)
   --agents <LIST>       Configure AI coding CLIs: none | auto | all | claude,codex,cursor,antigravity,opencode,grok,raptor,aider
@@ -48,8 +48,8 @@ done
 [[ -n "${HOME:-}" && "$HOME" == /* && "$HOME" != "/" && "$HOME" != *$'\n'* ]] || die2 "HOME must be set to a valid absolute user directory"
 [[ "$PREFIX" != "__ZRG_DEFAULT_PREFIX__" ]] || PREFIX="$HOME/.local/bin"
 _SCRIPT_SRC="${BASH_SOURCE[0]:-}"
-if [[ "$AUTO_DETECT" -eq 1 && "$DO_UNINSTALL" -eq 0 ]]; then
-  [[ "$MODE_EXPLICIT" -eq 1 ]] || MODE="full"; [[ "$AGENTS_EXPLICIT" -eq 1 ]] || AGENTS="auto"
+if [[ "$DO_UNINSTALL" -eq 0 && ( "$AUTO_DETECT" -eq 1 || ( "$MODE_EXPLICIT" -eq 0 && "$AGENTS_EXPLICIT" -eq 0 ) ) ]]; then
+  AUTO_DETECT=1; [[ "$MODE_EXPLICIT" -eq 1 ]] || MODE="full"; [[ "$AGENTS_EXPLICIT" -eq 1 ]] || AGENTS="auto"
 fi
 case "$MODE" in standalone) MODE="side-by-side" ;; rg-only) MODE="rg-alias" ;; esac
 case "$MODE" in side-by-side|rg-alias|full) ;; *) die2 "invalid --mode '$MODE' (expected side-by-side/standalone, rg-alias/rg-only, or full)" ;; esac
@@ -263,11 +263,21 @@ link_or_copy_shim() {
   backup_if_foreign "$dest"
   if [[ -n "$EXE_EXT" ]]; then run cp -f "$src" "$dest"; else run ln -sfn "$src" "$dest"; fi
 }
+install_root_bin_copy() {
+  local src="$1" dest="$2"
+  backup_if_foreign "$dest"
+  [[ ! -L "$dest" ]] || run rm -f "$dest"
+  if [[ "${EUID:-$(id -u)}" -eq 0 ]]; then
+    run install -o 0 -g 0 -m 0755 "$src" "$dest"
+  else
+    run install -m 0755 "$src" "$dest"
+  fi
+}
 sync_shim_set() {
   local action="$1" dir="$2" ext="$3" only_existing="$4" gname
   for gname in rg grep egrep fgrep; do
     if [[ "$action" == "install" && ( "$MODE" == "full" || ( "$gname" == "rg" && "$MODE" == "rg-alias" ) ) ]]; then
-      link_or_copy_shim "$PREFIX/$([[ "$gname" == "rg" ]] && echo zrg || echo zrg-grep-shim)${EXE_EXT}" "$dir/${gname}${ext}" "$only_existing"
+      link_or_copy_shim "$dir/$([[ "$gname" == "rg" ]] && echo zrg || echo zrg-grep-shim)${EXE_EXT}" "$dir/${gname}${ext}" "$only_existing"
     elif [[ "$only_existing" -eq 0 || -e "$dir/${gname}${ext}" || -L "$dir/${gname}${ext}" || -e "$dir/${gname}${ext}.stock" ]]; then
       restore_or_remove "$dir/${gname}${ext}"
     fi
@@ -376,16 +386,19 @@ else:
     created_path = bool(st.get("created_path", False))
     sep, exe_ext = os.pathsep, os.environ.get("ZRG_EXE_EXT", "")
     want_rg_wire = os.environ.get("ZRG_MODE", "side-by-side") in ("rg-alias", "full")
+    want_full = os.environ.get("ZRG_MODE", "side-by-side") == "full"
     if isinstance(env.get("PATH"), str) and env["PATH"].strip():
-        parts = [x for x in env["PATH"].split(sep) if x and (x == prefix or x not in prev_pfxs)]
-        if prefix not in parts:
-            parts.insert(0, prefix); added_pfx = True
-            if prefix not in prev_pfxs: prev_pfxs.append(prefix)
+        parts = [x for x in env["PATH"].split(sep) if x and x != prefix and x not in prev_pfxs]
+        parts.insert(0, prefix); added_pfx = True
+        if prefix not in prev_pfxs: prev_pfxs.append(prefix)
         env["PATH"] = sep.join(parts)
     elif want_rg_wire:
         zrg_real = os.path.realpath(os.path.join(prefix, f"zrg{exe_ext}"))
-        rg_hit = shutil.which("rg")
-        if not (rg_hit and os.path.realpath(rg_hit) == zrg_real):
+        shim_real = os.path.realpath(os.path.join(prefix, f"zrg-grep-shim{exe_ext}"))
+        rg_hit, grep_hit = shutil.which("rg"), shutil.which("grep")
+        rg_ok = bool(rg_hit and os.path.realpath(rg_hit) == zrg_real)
+        grep_ok = (not want_full) or bool(grep_hit and os.path.realpath(grep_hit) == shim_real)
+        if not (rg_ok and grep_ok):
             base_path = os.environ.get("PATH") or (r"C:\Windows\System32;C:\Windows" if os.name == "nt" else "/usr/local/bin:/usr/bin:/bin")
             parts = [prefix] + [x for x in base_path.split(sep) if x and x != prefix]
             env["PATH"] = sep.join(parts); added_pfx = True; created_path = True
@@ -443,8 +456,215 @@ stop_managed_watchers() {
   "$PREFIX/zrg${EXE_EXT}" --zrg-watch-internal --stop-all >/dev/null 2>&1 || true
 }
 
+ZRG_RC_BEGIN="# >>> ZenGrep (zrg) PATH >>>"
+ZRG_RC_END="# <<< ZenGrep (zrg) PATH <<<"
+SYS_LOCAL_BIN="${ZRG_SYS_LOCAL_BIN:-/usr/local/bin}"
+is_root_install() { [[ "${EUID:-$(id -u)}" -eq 0 || "${ZRG_ASSUME_ROOT:-0}" == "1" ]]; }
+
+noninteractive_rc_covers_prefix() {
+  local sh_bin="$1" rc_file="$2" out_p="" first_rg="" first_grep="" d
+  [[ "$DRY_RUN" -eq 0 ]] || return 1
+  command -v "$sh_bin" >/dev/null 2>&1 || return 1
+  mkdir -p -m 0700 "$SCRATCH_DIR" 2>/dev/null || return 1
+  local _rc_probe _rc_out _cpid _ticks=0; local -a _sh_args=()
+  _rc_probe="$(mktemp "$SCRATCH_DIR/.zrg-rc-probe.XXXXXX" 2>/dev/null)" || return 1
+  _rc_out="$(mktemp "$SCRATCH_DIR/.zrg-rc-out.XXXXXX" 2>/dev/null)" || { rm -f "$_rc_probe"; return 1; }
+  if [[ -f "$rc_file" ]]; then
+    LC_ALL=C awk '
+      /^# >>> (zenfind-path|ZenFind \(zf\) PATH) >>>\r?$/ { skip = 1; next }
+      /^# <<< (zenfind-path|ZenFind \(zf\) PATH) <<<\r?$/ { skip = 0; next }
+      !skip { print }
+    ' "$rc_file" > "$_rc_probe" 2>/dev/null || cp -f "$rc_file" "$_rc_probe" 2>/dev/null || true
+  else
+    rm -f "$_rc_probe"
+  fi
+  if [[ "$sh_bin" == "bash" ]]; then _sh_args=(--noprofile --norc -c); else _sh_args=(-f -c); fi
+  env -i HOME="$HOME" PATH="/usr/bin:/bin" "$sh_bin" "${_sh_args[@]}" \
+    '[ ! -f "$1" ] || . "$1" >/dev/null 2>&1 || true; printf "%s" "$PATH" > "$2"' \
+    _ "$_rc_probe" "$_rc_out" </dev/null >/dev/null 2>&1 &
+  _cpid=$!
+  while kill -0 "$_cpid" 2>/dev/null; do
+    if [[ "$_ticks" -ge 20 ]]; then
+      kill -TERM "$_cpid" 2>/dev/null || true
+      kill -KILL "$_cpid" 2>/dev/null || true
+      wait "$_cpid" 2>/dev/null || true
+      rm -f "$_rc_probe" "$_rc_out"
+      echo "  -> warn: $rc_file probe timed out after 2s" >&2
+      return 1
+    fi
+    sleep 0.1 2>/dev/null || { sleep 1; _ticks=$((_ticks + 9)); }
+    _ticks=$((_ticks + 1))
+  done
+  wait "$_cpid" 2>/dev/null || true
+  out_p="$(cat "$_rc_out" 2>/dev/null || true)"
+  rm -f "$_rc_probe" "$_rc_out"
+  case "$out_p" in "$PREFIX"|"$PREFIX:"*) return 0 ;; esac
+  IFS=':' read -r -a _pdirs <<< "$out_p"
+  for d in "${_pdirs[@]+"${_pdirs[@]}"}"; do
+    [[ -n "$d" ]] || continue
+    [[ -n "$first_rg" || ! -x "$d/rg" ]] || first_rg="$d/rg"
+    [[ -n "$first_grep" || ! -x "$d/grep" ]] || first_grep="$d/grep"
+  done
+  [[ -n "$first_rg" ]] && is_zrg_managed_binary "$first_rg" || return 1
+  [[ "$MODE" != "full" ]] || { [[ -n "$first_grep" ]] && is_zrg_managed_binary "$first_grep"; }
+}
+
+sync_rc_path_block() {
+  local op="$1" rc_file="$2" state_file="$3"
+  [[ "$PREFIX" != *'"'* && "$PREFIX" != *'$'* && "$PREFIX" != *'`'* && "$PREFIX" != *'\'* ]] || return 0
+  if [[ "$op" == "clean" ]]; then
+    [[ -f "$rc_file" || -L "$rc_file" ]] || return 0
+  fi
+  [[ ! -d "$rc_file" ]] || return 0
+  [[ ! -L "$rc_file" || -e "$rc_file" ]] || return 0
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "  -> [dry-run] $op ZenGrep PATH block in $rc_file"
+    return 0
+  fi
+  if has_usable_python3; then
+    ZRG_PFX="$PREFIX" ZRG_B="$ZRG_RC_BEGIN" ZRG_E="$ZRG_RC_END" \
+      python3 - "$op" "$rc_file" "$state_file" <<'PY'
+import os, stat, sys, tempfile
+op, rc_p, st_p = sys.argv[1:4]
+pfx, b_mkr, e_mkr = os.environ["ZRG_PFX"], os.environ["ZRG_B"], os.environ["ZRG_E"]
+had = os.path.exists(rc_p)
+if op == "clean" and not had: sys.exit(0)
+wt = os.path.realpath(rc_p) if os.path.islink(rc_p) else rc_p
+raw = open(wt, encoding="utf-8", errors="surrogateescape").read() if had else ""
+if had and op == "wire":
+    try: raw.encode("utf-8")
+    except UnicodeEncodeError: print(f"  -> warn: {rc_p} contains non-UTF-8 bytes; preserving raw bytes", file=sys.stderr)
+stripped = raw
+bi, ei = raw.find(b_mkr), raw.find(e_mkr)
+if 0 <= bi < ei:
+    after = ei + len(e_mkr)
+    if raw[after:].startswith("\r\n"): after += 2
+    elif raw[after:].startswith("\n"): after += 1
+    stripped = raw[:bi] + raw[after:]
+created_Map = {}
+if st_p and os.path.isfile(st_p) and not os.path.islink(st_p):
+    for ln in open(st_p, encoding="utf-8", errors="replace"):
+        ps = ln.rstrip("\r\n").split("\t")
+        if len(ps) >= 2: created_Map[ps[0]] = ps[1]
+if op == "clean":
+    if stripped == raw: sys.exit(0)
+    if not stripped.strip() and created_Map.get(rc_p) == "1" and not os.path.islink(rc_p):
+        try: os.unlink(rc_p)
+        except OSError: pass
+        sys.exit(0)
+    new_txt = stripped
+else:
+    blk = f'{b_mkr}\ncase "${{PATH:-}}" in "{pfx}"|"{pfx}:"*) ;; *) export PATH="{pfx}${{PATH:+:$PATH}}" ;; esac\n{e_mkr}\n'
+    if stripped.startswith("#!") and "\n" in stripped:
+        nl = stripped.index("\n")
+        new_txt = stripped[:nl + 1] + blk + stripped[nl + 1:]
+    else:
+        new_txt = blk + stripped
+    if new_txt == raw: sys.exit(0)
+est = os.stat(wt) if had else None
+if est is not None and est.st_nlink > 1:
+    with open(wt, "w", encoding="utf-8", errors="surrogateescape") as f: f.write(new_txt)
+else:
+    fd, tp = tempfile.mkstemp(prefix=".rc.zrg.", dir=os.path.dirname(os.path.abspath(wt)))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape") as f: f.write(new_txt)
+        os.chmod(tp, stat.S_IMODE(est.st_mode) if est else 0o644); os.replace(tp, wt)
+    except BaseException:
+        try: os.unlink(tp)
+        except OSError: pass
+        raise
+if op == "wire" and st_p and rc_p not in created_Map:
+    os.makedirs(os.path.dirname(st_p), mode=0o700, exist_ok=True)
+    with open(st_p, "a", encoding="utf-8") as sf: sf.write(f"{rc_p}\t{'0' if had else '1'}\n")
+print(f"  -> {'wired' if op == 'wire' else 'cleaned'} non-interactive PATH in {rc_p}")
+PY
+    return 0
+  fi
+  local _had=0 _wt="$rc_file" _tmp
+  [[ ! -e "$rc_file" ]] || _had=1
+  if [[ "$op" == "clean" && "$_had" -eq 0 ]]; then return 0; fi
+  [[ ! -L "$rc_file" ]] || _wt="$(realpath "$rc_file" 2>/dev/null || printf '%s' "$rc_file")"
+  if [[ "$op" == "wire" && "$_had" -eq 1 ]] && command -v iconv >/dev/null 2>&1; then
+    iconv -f UTF-8 -t UTF-8 "$_wt" >/dev/null 2>&1 || echo "  -> warn: $rc_file contains non-UTF-8 bytes; preserving raw bytes" >&2
+  fi
+  _tmp="$(mktemp "$(dirname "$_wt")/.${_wt##*/}.zrg.XXXXXX" 2>/dev/null)" || return 0
+  if [[ "$op" == "clean" ]]; then
+    LC_ALL=C ZRG_B="$ZRG_RC_BEGIN" ZRG_E="$ZRG_RC_END" awk '
+      $0 == ENVIRON["ZRG_B"] { skip = 1; next }
+      $0 == ENVIRON["ZRG_E"] { skip = 0; next }
+      !skip { print }
+    ' "$_wt" > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 0; }
+    if cmp -s "$_tmp" "$_wt" 2>/dev/null; then rm -f "$_tmp"; return 0; fi
+  else
+    {
+      printf '%s\ncase "${PATH:-}" in "%s"|"%s:"*) ;; *) export PATH="%s${PATH:+:$PATH}" ;; esac\n%s\n' "$ZRG_RC_BEGIN" "$PREFIX" "$PREFIX" "$PREFIX" "$ZRG_RC_END"
+      if [[ "$_had" -eq 1 ]]; then
+        LC_ALL=C ZRG_B="$ZRG_RC_BEGIN" ZRG_E="$ZRG_RC_END" awk '
+          $0 == ENVIRON["ZRG_B"] { skip = 1; next }
+          $0 == ENVIRON["ZRG_E"] { skip = 0; next }
+          !skip { print }
+        ' "$_wt"
+      fi
+    } > "$_tmp" 2>/dev/null || { rm -f "$_tmp"; return 0; }
+    if [[ "$_had" -eq 1 ]] && cmp -s "$_tmp" "$_wt" 2>/dev/null; then rm -f "$_tmp"; return 0; fi
+  fi
+  if [[ "$_had" -eq 1 ]]; then
+    local _orig_mode=""
+    _orig_mode="$(stat -c '%a' "$_wt" 2>/dev/null || stat -f '%Lp' "$_wt" 2>/dev/null || true)"
+    if [[ "$_orig_mode" =~ ^[0-7]{3,4}$ ]]; then chmod "$_orig_mode" "$_tmp" 2>/dev/null || true
+    else chmod 0644 "$_tmp" 2>/dev/null || true; fi
+  else
+    chmod 0644 "$_tmp" 2>/dev/null || true
+  fi
+  mv -f "$_tmp" "$_wt" 2>/dev/null || rm -f "$_tmp"
+}
+
+sync_shell_and_sys_paths() {
+  local action="$1" st_f="$CONFIG_DIR/shell_path_state.tsv" slb_f="$CONFIG_DIR/sys_local_bin_wired"
+  local path_env_f="$XDG_CFG/environment.d/10-zengrep-path.conf"
+  local path_env_sig='^# Prepend ZenGrep bin directory'
+  local path_env_val="PATH=${PREFIX}:\${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+  if [[ "$action" == "wire" && -z "$EXE_EXT" ]]; then
+    if is_root_install && [[ -d "$SYS_LOCAL_BIN" && -w "$SYS_LOCAL_BIN" && "$SYS_LOCAL_BIN" != "$PREFIX" ]] && [[ "$MODE" == "full" || "$MODE" == "rg-alias" ]]; then
+      install_root_bin_copy "$PREFIX/zrg" "$SYS_LOCAL_BIN/zrg"
+      [[ ! -x "$PREFIX/zrg-grep-shim" && "$DRY_RUN" -eq 0 ]] || install_root_bin_copy "$PREFIX/zrg-grep-shim" "$SYS_LOCAL_BIN/zrg-grep-shim"
+      sync_shim_set install "$SYS_LOCAL_BIN" "" 0
+      [[ "$DRY_RUN" -eq 1 ]] || { mkdir -p -m 0700 "$CONFIG_DIR"; printf '%s\n' "$SYS_LOCAL_BIN" | write_safe_file 0600 "$slb_f" || true; }
+      echo "  -> wired system SSH PATH shims in $SYS_LOCAL_BIN"
+    elif [[ -f "$slb_f" ]]; then
+      local old_slb; old_slb="$(cat "$slb_f" 2>/dev/null || true)"
+      if [[ -n "$old_slb" && -d "$old_slb" && "$old_slb" != "$PREFIX" ]]; then
+        sync_shim_set restore "$old_slb" "" 0; restore_or_remove "$old_slb/zrg-grep-shim"; restore_or_remove "$old_slb/zrg"
+      fi
+      [[ "$DRY_RUN" -eq 1 ]] || rm -f "$slb_f"
+    fi
+    if [[ "$MODE" == "full" || "$AGENTS" != "none" ]]; then
+      if [[ "$PREFIX" != "/usr/bin" && "$PREFIX" != "/bin" ]]; then
+        if [[ "$DRY_RUN" -eq 1 ]]; then echo "  -> [dry-run] write $path_env_val -> $path_env_f"
+        elif [[ ! -e "$path_env_f" && ! -L "$path_env_f" ]] || { [[ -f "$path_env_f" && ! -L "$path_env_f" ]] && "$SYS_GREP" -Eq "$path_env_sig" "$path_env_f" 2>/dev/null; }; then
+          mkdir -p "$(dirname "$path_env_f")" 2>/dev/null && printf '# Prepend ZenGrep bin directory for non-interactive user services and agents\n%s\n' "$path_env_val" | write_safe_file 0644 "$path_env_f" || true
+        fi
+      fi
+      noninteractive_rc_covers_prefix bash "$HOME/.bashrc" || sync_rc_path_block wire "$HOME/.bashrc" "$st_f"
+      if command -v zsh >/dev/null 2>&1 || [[ -f "$HOME/.zshenv" || -f "$HOME/.zshrc" ]]; then
+        noninteractive_rc_covers_prefix zsh "$HOME/.zshenv" || sync_rc_path_block wire "$HOME/.zshenv" "$st_f"
+      fi
+    else
+      remove_if_zrg_generated_doc "$path_env_f" "$path_env_sig"
+      sync_rc_path_block clean "$HOME/.bashrc" "$st_f"
+      sync_rc_path_block clean "$HOME/.zshenv" "$st_f"
+      [[ "$DRY_RUN" -eq 1 ]] || rm -f "$st_f"
+    fi
+  fi
+}
+
 if [[ "$DO_UNINSTALL" -eq 1 ]]; then
   echo "Uninstalling ZenGrep from $PREFIX ..."; stop_managed_watchers
+  if [[ "$DRY_RUN" -eq 1 ]]; then
+    echo "[dry-run] $PREFIX/zrg${EXE_EXT} --unwire-agents"
+  elif [[ -x "$PREFIX/zrg${EXE_EXT}" ]] && is_zrg_managed_binary "$PREFIX/zrg${EXE_EXT}"; then
+    "$PREFIX/zrg${EXE_EXT}" --unwire-agents </dev/null >/dev/null 2>&1 || true
+  fi
   [[ ! -f "$HOME_ANCHOR_STATE" ]] || { RECORDED_XDG_CFG="$(cat "$HOME_ANCHOR_STATE" 2>/dev/null || true)"; run rm -f "$HOME_ANCHOR_STATE"; }
   [[ ! -f "$HOME_DATA_ANCHOR_STATE" ]] || { RECORDED_XDG_DATA="$(cat "$HOME_DATA_ANCHOR_STATE" 2>/dev/null || true)"; run rm -f "$HOME_DATA_ANCHOR_STATE"; }
   sync_agent_rgs restore all
@@ -481,18 +701,38 @@ if [[ "$DO_UNINSTALL" -eq 1 ]]; then
   fi
   cfg_bases
   for cfg_base in "${_UNIQ_DIRS[@]}"; do
+    if [[ -f "$cfg_base/zrg/sys_local_bin_wired" ]]; then
+      _slb="$(cat "$cfg_base/zrg/sys_local_bin_wired" 2>/dev/null || true)"
+      if [[ -n "$_slb" && -d "$_slb" && "$_slb" != "$PREFIX" ]]; then
+        sync_shim_set restore "$_slb" "" 0; restore_or_remove "$_slb/zrg-grep-shim"; restore_or_remove "$_slb/zrg"
+      fi
+      run rm -f "$cfg_base/zrg/sys_local_bin_wired"
+    fi
+    sync_rc_path_block clean "$HOME/.bashrc" "$cfg_base/zrg/shell_path_state.tsv"
+    sync_rc_path_block clean "$HOME/.zshenv" "$cfg_base/zrg/shell_path_state.tsv"
+    if [[ -f "$cfg_base/zrg/shell_path_state.tsv" && ! -L "$cfg_base/zrg/shell_path_state.tsv" ]]; then
+      while IFS=$'\t' read -r _rc_p _rc_c; do [[ -z "$_rc_p" ]] || sync_rc_path_block clean "$_rc_p" "$cfg_base/zrg/shell_path_state.tsv"; done < "$cfg_base/zrg/shell_path_state.tsv"
+      run rm -f "$cfg_base/zrg/shell_path_state.tsv"
+    fi
     remove_if_zrg_generated_doc "$cfg_base/fish/completions/rg.fish" "$FISH_RG_WRAP_SIG"
     remove_if_zrg_generated_doc "$cfg_base/nushell/completions-zrg.nu" '^def "nu-complete (zrg|rg) '
     for zrg_state_f in "$cfg_base/zrg/telemetry" "$cfg_base/zrg/install_xdg_base" "$cfg_base/zrg/install_xdg_data_base"; do [[ ! -f "$zrg_state_f" ]] || run rm -f "$zrg_state_f"; done
     [[ ! -f "$cfg_base/zrg/backup_manifest.tsv" || -s "$cfg_base/zrg/backup_manifest.tsv" ]] || run rm -f "$cfg_base/zrg/backup_manifest.tsv"
+    remove_if_zrg_generated_doc "$cfg_base/environment.d/10-zengrep-path.conf" '^# Prepend ZenGrep bin directory'
     remove_if_zrg_generated_doc "$cfg_base/environment.d/45-zengrep.conf" '^# Route Cursor, Grok CLI, and Claude Code search engines to ZenGrep'
     claude_json_sync clean "$cfg_base/zrg/claude_wiring_state.json"
-    [[ "$DRY_RUN" -eq 1 ]] || rmdir "$cfg_base/zrg" "$cfg_base/fish/completions" "$cfg_base/fish" "$cfg_base/nushell/autoload" "$cfg_base/nushell" "$cfg_base/environment.d" 2>/dev/null || true
+    [[ "$DRY_RUN" -eq 1 ]] || rmdir "$cfg_base/zrg" "$cfg_base/fish/completions" "$cfg_base/fish" "$cfg_base/nushell/autoload" "$cfg_base/nushell" 2>/dev/null || true
+  done
+  data_bases
+  for _db in "${_UNIQ_DIRS[@]}"; do
+    for _stk in "$_db/zrg/rg.stock" "$_db/zrg/rg.exe.stock"; do
+      [[ ! -f "$_stk" && ! -L "$_stk" ]] || run rm -f "$_stk"
+    done
   done
   if [[ "$DRY_RUN" -eq 0 ]]; then
     rmdir "$SHARE_DIR/man/man1" "$SHARE_DIR/man" "$SHARE_DIR/bash-completion/completions" "$SHARE_DIR/bash-completion" \
       "$SHARE_DIR/zsh/site-functions" "$SHARE_DIR/zsh" "$SHARE_DIR/fish/vendor_completions.d" "$SHARE_DIR/fish" 2>/dev/null || true
-    data_bases; for _db in "${_UNIQ_DIRS[@]}"; do rmdir "$_db/bash-completion/completions" "$_db/bash-completion" 2>/dev/null || true; done
+    data_bases; for _db in "${_UNIQ_DIRS[@]}"; do rmdir "$_db/zrg" "$_db/bash-completion/completions" "$_db/bash-completion" 2>/dev/null || true; done
   fi
   echo "Uninstall complete."; exit 0
 fi
@@ -617,7 +857,7 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
     if [[ "$_FETCHED_PREBUILT" -eq 0 ]]; then
       command -v git >/dev/null 2>&1 || die1 "git is required to bootstrap ZenGrep from source"
       echo "[0/4] Cloning https://github.com/${REPO_SLUG}.git into scratch workspace ..."
-      git clone --depth 1 "https://github.com/${REPO_SLUG}.git" "$BOOTSTRAP_CLEANUP_DIR/src"; ROOT_DIR="$BOOTSTRAP_CLEANUP_DIR/src"
+      git clone --depth 1 "https://github.com/${REPO_SLUG}.git" "$BOOTSTRAP_CLEANUP_DIR/src" </dev/null; ROOT_DIR="$BOOTSTRAP_CLEANUP_DIR/src"
     fi
   fi
 fi
@@ -637,12 +877,12 @@ elif [[ -n "$ROOT_DIR" ]] && is_zengrep_cargo_toml "$ROOT_DIR/Cargo.toml"; then
   echo "[1/4] Building ZenGrep (mode=$MODE) with LTO ..."
   if [[ "$DRY_RUN" -eq 1 ]]; then
     echo "[dry-run] (cd $ROOT_DIR && TMPDIR=$SCRATCH_DIR PCRE2_SYS_STATIC=1 RUSTFLAGS='$EXTRA_RUSTFLAGS' cargo build --target-dir $BUILD_TARGET_DIR ${LOCKED_ARGS[*]+"${LOCKED_ARGS[*]}"} --profile release-lto --bin zrg ${FEATURES_ARGS[*]+"${FEATURES_ARGS[*]}"})"
-    [[ "$MODE" != "full" ]] || echo "[dry-run] (cd $ROOT_DIR && TMPDIR=$SCRATCH_DIR PCRE2_SYS_STATIC=1 RUSTFLAGS='$EXTRA_RUSTFLAGS' cargo build --target-dir $BUILD_TARGET_DIR ${LOCKED_ARGS[*]+"${LOCKED_ARGS[*]}"} --profile release-lto -p zrg-grep-shim --bin zrg-grep-shim ${SHIM_FEATURES_ARGS[*]+"${SHIM_FEATURES_ARGS[*]}"})"
+    echo "[dry-run] (cd $ROOT_DIR && TMPDIR=$SCRATCH_DIR PCRE2_SYS_STATIC=1 RUSTFLAGS='$EXTRA_RUSTFLAGS' cargo build --target-dir $BUILD_TARGET_DIR ${LOCKED_ARGS[*]+"${LOCKED_ARGS[*]}"} --profile release-lto -p zrg-grep-shim --bin zrg-grep-shim ${SHIM_FEATURES_ARGS[*]+"${SHIM_FEATURES_ARGS[*]}"})"
     ZRG_SRC_BIN="$BUILD_PROFILE_DIR/zrg${EXE_EXT}"; SHIM_SRC_BIN="$BUILD_PROFILE_DIR/zrg-grep-shim${EXE_EXT}"
   else
     _CARGO_MSG_LOG="$SCRATCH_DIR/cargo-build-artifacts.$$.jsonl"
     (cd "$ROOT_DIR" && TMPDIR="$SCRATCH_DIR" PCRE2_SYS_STATIC="${PCRE2_SYS_STATIC:-1}" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build --target-dir "$BUILD_TARGET_DIR" --message-format=json-render-diagnostics ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --profile release-lto --bin zrg ${FEATURES_ARGS[@]+"${FEATURES_ARGS[@]}"} >"$_CARGO_MSG_LOG" && \
-      { [[ "$MODE" != "full" ]] || TMPDIR="$SCRATCH_DIR" PCRE2_SYS_STATIC="${PCRE2_SYS_STATIC:-1}" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build --target-dir "$BUILD_TARGET_DIR" --message-format=json-render-diagnostics ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --profile release-lto -p zrg-grep-shim --bin zrg-grep-shim ${SHIM_FEATURES_ARGS[@]+"${SHIM_FEATURES_ARGS[@]}"} >>"$_CARGO_MSG_LOG"; })
+      TMPDIR="$SCRATCH_DIR" PCRE2_SYS_STATIC="${PCRE2_SYS_STATIC:-1}" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build --target-dir "$BUILD_TARGET_DIR" --message-format=json-render-diagnostics ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --profile release-lto -p zrg-grep-shim --bin zrg-grep-shim ${SHIM_FEATURES_ARGS[@]+"${SHIM_FEATURES_ARGS[@]}"} >>"$_CARGO_MSG_LOG")
     ZRG_SRC_BIN="$(grep '"reason":"compiler-artifact"' "$_CARGO_MSG_LOG" 2>/dev/null | grep '"kind":\["bin"\]' | grep '"name":"zrg"' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1 || true)"
     SHIM_SRC_BIN="$(grep '"reason":"compiler-artifact"' "$_CARGO_MSG_LOG" 2>/dev/null | grep '"kind":\["bin"\]' | grep '"name":"zrg-grep-shim"' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1 || true)"
     rm -f "$_CARGO_MSG_LOG"
@@ -660,7 +900,8 @@ else die1 "neither Cargo.toml nor prebuilt './zrg' (or './zrg.exe') binary found
 echo "[2/4] Installing binaries to $PREFIX (mode=$MODE) ..."
 [[ "$MODE" != "full" || ( -n "${SHIM_SRC_BIN:-}" && ( -f "$SHIM_SRC_BIN" || "$DRY_RUN" -eq 1 ) ) ]] || die1 "zrg-grep-shim is required for --mode full"
 ensure_not_directory "$PREFIX/zrg${EXE_EXT}"; [[ "$MODE" != "rg-alias" && "$MODE" != "full" ]] || ensure_not_directory "$PREFIX/rg${EXE_EXT}"
-if [[ "$MODE" == "full" ]]; then for _n in zrg-grep-shim grep egrep fgrep; do ensure_not_directory "$PREFIX/${_n}${EXE_EXT}"; done; fi
+[[ -z "${SHIM_SRC_BIN:-}" ]] || ensure_not_directory "$PREFIX/zrg-grep-shim${EXE_EXT}"
+if [[ "$MODE" == "full" ]]; then for _n in grep egrep fgrep; do ensure_not_directory "$PREFIX/${_n}${EXE_EXT}"; done; fi
 
 stop_managed_watchers
 if [[ "$DRY_RUN" -eq 0 && ! -f "$XDG_DAT/zrg/rg.stock" ]]; then
@@ -673,7 +914,11 @@ fi
 
 install_managed_bin() { backup_if_foreign "$2"; [[ ! -L "$2" ]] || run rm -f "$2"; run install -m 0755 "$1" "$2"; }
 install_managed_bin "$ZRG_SRC_BIN" "$PREFIX/zrg${EXE_EXT}"
-if [[ "$MODE" == "full" ]]; then install_managed_bin "$SHIM_SRC_BIN" "$PREFIX/zrg-grep-shim${EXE_EXT}"; else restore_or_remove "$PREFIX/zrg-grep-shim${EXE_EXT}"; fi
+if [[ -n "${SHIM_SRC_BIN:-}" && ( -f "$SHIM_SRC_BIN" || "$DRY_RUN" -eq 1 ) ]]; then
+  install_managed_bin "$SHIM_SRC_BIN" "$PREFIX/zrg-grep-shim${EXE_EXT}"
+elif [[ "$MODE" != "full" ]]; then
+  restore_or_remove "$PREFIX/zrg-grep-shim${EXE_EXT}"
+fi
 if [[ "$DRY_RUN" -eq 0 ]] && has_usable_python3; then
   python3 -c 'import os,sys
 for p in [x for x in sys.argv[1:] if os.path.isfile(x)]:
@@ -769,7 +1014,8 @@ if [[ "$HOST_OS" == "Linux" && "$AGENTS" != "none" && ( "$MODE" == "rg-alias" ||
   elif [[ ! -e "$_env_d_file" && ! -L "$_env_d_file" ]] || { [[ -f "$_env_d_file" && ! -L "$_env_d_file" ]] && "$SYS_GREP" -Eq "$_env_d_sig" "$_env_d_file" 2>/dev/null; }; then
     mkdir -p "$_env_d_dir" 2>/dev/null && printf '# Route Cursor, Grok CLI, and Claude Code search engines to ZenGrep (zrg)\nCURSOR_RIPGREP_PATH=%s/zrg\nUSE_BUILTIN_RIPGREP=0\n' "$PREFIX" | write_safe_file 0644 "$_env_d_file" || true
   fi
-else remove_if_zrg_generated_doc "$_env_d_file" "$_env_d_sig"; [[ "$DRY_RUN" -eq 1 ]] || rmdir "$_env_d_dir" 2>/dev/null || true; fi
+else remove_if_zrg_generated_doc "$_env_d_file" "$_env_d_sig"; fi
+sync_shell_and_sys_paths wire
 
 if [[ "$AGENTS" != "none" ]]; then
   case "$MODE" in side-by-side) _agent_bins="zrg" ;; rg-alias) _agent_bins="zrg/rg" ;; *) _agent_bins="zrg/rg/grep" ;; esac
@@ -800,5 +1046,5 @@ if [[ "$MODE" == "side-by-side" && "$AGENTS" == "none" ]]; then
   echo "      tip: run 'zrg --audit-agents --fix' (or re-run install.sh with '--auto') to also wire rg, grep, and coding agents."
 else
   echo "[4/4] Auditing coding-agent search routing (run 'zrg --doctor' for full hardware diagnostics) ..."
-  [[ "$DRY_RUN" -eq 1 ]] || PATH="$PREFIX:$PATH" "$PREFIX/zrg${EXE_EXT}" --audit-agents
+  [[ "$DRY_RUN" -eq 1 ]] || PATH="$PREFIX:$PATH" "$PREFIX/zrg${EXE_EXT}" --audit-agents </dev/null
 fi

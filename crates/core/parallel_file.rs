@@ -43,9 +43,8 @@ use crate::{
 };
 
 #[cfg(unix)]
-use crate::{
-    search::dispatch_matcher, trigram_index::read_at_full as pread_full,
-};
+use crate::search::dispatch_matcher;
+use crate::trigram_index::read_at_full as pread_full;
 
 const MIN_SINGLE_FILE_BYTES: u64 = 512 * 1024;
 /// Upper bound on the per-chunk bookkeeping table for very large files.
@@ -78,22 +77,6 @@ enum ScanOutcome {
         binary_nul_offset: Option<u64>,
         file_len: u64,
     },
-}
-
-/// Fills `buf` from `offset`, returning fewer bytes only at end of file.
-#[cfg(windows)]
-fn pread_full(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
-    use std::os::windows::fs::FileExt;
-    let mut filled = 0usize;
-    while filled < buf.len() {
-        match file.seek_read(&mut buf[filled..], offset + filled as u64) {
-            Ok(0) => break,
-            Ok(n) => filled += n,
-            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(filled)
 }
 
 /// Gives a helper thread its own handle where sharing one would serialize it.

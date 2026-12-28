@@ -18,6 +18,13 @@ fn set_windows_exe_options() {
     if !(target_os == "windows" && target_env == "msvc") {
         return;
     }
+    if !cfg!(windows)
+        && std::env::var_os("PATH").is_none_or(|p| {
+            !std::env::split_paths(&p).any(|d| d.join("mt.exe").is_file())
+        })
+    {
+        return;
+    }
 
     let Ok(mut manifest) = std::env::current_dir() else { return };
     manifest.push(MANIFEST);

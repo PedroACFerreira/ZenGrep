@@ -149,6 +149,8 @@ pub(crate) enum SpecialMode {
     ZrgGainJson,
     /// Audit whether coding agents bypass PATH with private/builtin `rg` copies.
     ZrgAuditAgents,
+    /// Revert coding-agent and shell wiring applied by `--audit-agents --fix`.
+    ZrgUnwireAgents,
     /// Benchmark `zrg` vs stock `ripgrep` on a local repository (`zrg --bench [DIR]`).
     ZrgBench,
     /// Toggle or inspect opt-in local timing (`zrg --telemetry on|off|status`).

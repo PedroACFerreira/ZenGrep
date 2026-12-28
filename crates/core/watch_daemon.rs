@@ -1,17 +1,22 @@
 /*!
-Ephemeral, self-terminating kernel `inotify` directory watcher for `ZenGrep` (`zrg`).
+Ephemeral, self-terminating kernel filesystem watcher daemon (`inotify` on Linux, `FSEvents` on
+macOS) for `ZenGrep` (`zrg`).
 
 - Holds an exclusive `flock` on `<cache>/<stem>.wlock` (passed race-free across `exec` via
   `ZRG_LOCK_FD`), listens on owner-only (`0600`) `<stem>.wsock`, and exits after
   `ZRG_WATCH_IDLE_SECS` (default 900s), when `.zidx` is removed, or on `STOP`.
 - `<stem>` is the root hash ending in the engine fingerprint (`zidx_vfs::watch_stem`), so
   clients and watchers built from different sources never talk to each other.
-- `watch_client.rs` holds the half that runs inside a searching `zrg`.
+- `watch_client.rs` holds the half that runs inside a searching `zrg`; `watch_os.rs` holds the
+  OS-native filesystem watch backend.
 */
 
 #[path = "watch_client.rs"]
 mod watch_client;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "watch_os.rs"]
+mod watch_os;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use self::imp::run_watch_daemon_for_root;
 pub(super) use self::watch_client::{
     WatchStatus, count_active_watchers_in_dir, query_repo_status,
@@ -19,29 +24,28 @@ pub(super) use self::watch_client::{
     try_direct_watcher_eval, try_direct_watcher_files,
     try_prepare_watcher_sparse,
 };
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn run_watch_daemon_for_root(_: &std::path::Path) {}
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod imp {
     use std::{
         cell::OnceCell,
-        collections::{BTreeSet, HashMap, HashSet},
-        ffi::{CStr, CString, OsStr},
+        collections::BTreeSet,
         fs::{self, File},
         io::{self, Read, Write},
         ops::ControlFlow,
         os::{
-            fd::{AsRawFd, FromRawFd, OwnedFd},
+            fd::{AsRawFd, FromRawFd},
             unix::{
                 ffi::OsStrExt,
                 fs::{MetadataExt, PermissionsExt},
                 net::{UnixListener, UnixStream},
             },
         },
-        path::{Component, Path, PathBuf},
+        path::{Path, PathBuf},
         sync::{
-            Mutex, OnceLock,
+            Mutex,
             atomic::{AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
@@ -50,6 +54,7 @@ mod imp {
     use grep::regex::TrigramPlan;
 
     use super::watch_client::{clear_watch_fail, record_watch_fail};
+    use super::watch_os::OsRepoWatch;
     use crate::safety_guard::hides_remote_changes;
     use crate::trigram_index::{
         DiskDirRec, DiskFileRec, EvalSet, FILE_FLAG_BINARY_NUL,
@@ -58,7 +63,7 @@ mod imp {
         HDR_FLAG_BOUNDED_HARDLINKS, HDR_FLAG_HAD_WALK_ERRORS,
         HDR_FLAG_HAS_NESTED_GIT, HDR_FLAG_HAS_NON_UTF8,
         HDR_FLAG_IDENTITY_CHUNKS, HDR_FLAG_INCLUDES_HIDDEN_FILES,
-        HDR_FLAG_NO_MULTI_HARDLINK, LoadedIndex, cache_dir,
+        HDR_FLAG_NO_MULTI_HARDLINK, LoadedIndex, RootDirHandle, cache_dir,
         ensure_private_cache_dir,
         files_index::{
             CompactStampedFile, visit_files_by_path, visit_files_by_time,
@@ -74,9 +79,9 @@ mod imp {
     };
 
     pub(super) const MAX_DIRTY_DIRS: usize = 64;
-    const MAX_WATCHED_DIRS: usize = 65_536;
+    pub(super) const MAX_WATCHED_DIRS: usize = 65_536;
     /// Folders created since the index was built that are watched until a new index covers them.
-    const MAX_NEW_DIRS: usize = 1_024;
+    pub(super) const MAX_NEW_DIRS: usize = 1_024;
     const DIRECT_ALL_CANDIDATE_CAP: usize = 512;
     pub(super) const DIRECT_EMIT_CANDIDATE_CAP: usize = 4_096;
     const MAX_DIRECT_CANDIDATE_BYTES: u64 = 64 * 1024 * 1024;
@@ -109,17 +114,6 @@ mod imp {
     pub(super) const REQ_BY_MTIME: u8 = 32;
     pub(super) const REQ_REVERSE: u8 = 64;
 
-    const DIR_MASK: u32 = libc::IN_MODIFY
-        | libc::IN_ATTRIB
-        | libc::IN_CLOSE_WRITE
-        | libc::IN_CREATE
-        | libc::IN_DELETE
-        | libc::IN_MOVED_FROM
-        | libc::IN_MOVED_TO
-        | libc::IN_DELETE_SELF
-        | libc::IN_MOVE_SELF;
-    const CACHE_MASK: u32 = DIR_MASK & !(libc::IN_MODIFY | libc::IN_ATTRIB);
-
     fn decode_trigram_plan(
         buf: &[u8],
         pos: &mut usize,
@@ -151,14 +145,6 @@ mod imp {
             }
             _ => None,
         }
-    }
-
-    #[derive(Clone, Copy)]
-    enum WatchKind {
-        /// An indexed folder, or a new one somewhere below it.
-        IndexedDir(u32),
-        GitMetaDir,
-        CacheDir,
     }
 
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -254,8 +240,9 @@ mod imp {
         SockNameBuf(buf)
     }
 
-    fn open_dir_fd_nofollow(dir: &Path) -> Option<OwnedFd> {
-        let cdir = CString::new(dir.as_os_str().as_bytes()).ok()?;
+    #[cfg(target_os = "linux")]
+    fn open_dir_fd_nofollow(dir: &Path) -> Option<std::os::fd::OwnedFd> {
+        let cdir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
         let fd = unsafe {
             libc::open(
                 cdir.as_ptr(),
@@ -265,15 +252,15 @@ mod imp {
                     | libc::O_CLOEXEC,
             )
         };
-        (fd >= 0).then(|| unsafe { OwnedFd::from_raw_fd(fd) }).filter(
-            |owned| {
+        (fd >= 0)
+            .then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
+            .filter(|owned| {
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
                 unsafe {
                     libc::fstat(owned.as_raw_fd(), &mut st) == 0
                         && st.st_uid == libc::geteuid()
                 }
-            },
-        )
+            })
     }
 
     fn with_sock_path<T>(
@@ -285,8 +272,16 @@ mod imp {
         if direct.as_os_str().as_bytes().len() <= SUN_PATH_SAFE_MAX {
             return f(&direct).ok();
         }
-        let dfd = open_dir_fd_nofollow(dir)?;
-        f(Path::new(&format!("/dev/fd/{}/{sock_name}", dfd.as_raw_fd()))).ok()
+        #[cfg(target_os = "linux")]
+        {
+            let dfd = open_dir_fd_nofollow(dir)?;
+            f(Path::new(&format!("/dev/fd/{}/{sock_name}", dfd.as_raw_fd())))
+                .ok()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
     }
 
     #[inline]
@@ -309,20 +304,38 @@ mod imp {
         let dur = Some(Duration::from_millis(timeout_ms));
         let _ = stream.set_read_timeout(dur);
         let _ = stream.set_write_timeout(dur);
-        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        let rc = unsafe {
-            libc::getsockopt(
+        #[cfg(target_os = "linux")]
+        {
+            let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+            let mut len =
+                std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    stream.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_PEERCRED,
+                    (&mut cred as *mut libc::ucred).cast(),
+                    &mut len,
+                )
+            };
+            rc == 0
+                && (len as usize) == std::mem::size_of::<libc::ucred>()
+                && cred.uid == unsafe { libc::geteuid() }
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let one: libc::c_int = 1;
+            let _ = libc::setsockopt(
                 stream.as_raw_fd(),
                 libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast(),
-                &mut len,
-            )
-        };
-        rc == 0
-            && (len as usize) == std::mem::size_of::<libc::ucred>()
-            && cred.uid == unsafe { libc::geteuid() }
+                libc::SO_NOSIGPIPE,
+                (&raw const one).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let (mut euid, mut egid) = (0, 0);
+            libc::getpeereid(stream.as_raw_fd(), &mut euid, &mut egid) == 0
+                && euid == libc::geteuid()
+        }
     }
 
     /// A message of `iov` with room for one open file in `control`.
@@ -351,6 +364,10 @@ mod imp {
         };
         let mut control = [0u64; 4];
         let msg = one_file_message(&mut iov, &mut control);
+        #[cfg(target_os = "linux")]
+        let send_flags = libc::MSG_NOSIGNAL;
+        #[cfg(target_os = "macos")]
+        let send_flags = 0;
         unsafe {
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
@@ -359,7 +376,7 @@ mod imp {
             libc::CMSG_DATA(cmsg)
                 .cast::<libc::c_int>()
                 .write_unaligned(file.as_raw_fd());
-            libc::sendmsg(stream.as_raw_fd(), &msg, libc::MSG_NOSIGNAL)
+            libc::sendmsg(stream.as_raw_fd(), &msg, send_flags)
                 == head.len() as isize
         }
     }
@@ -375,12 +392,12 @@ mod imp {
         };
         let mut control = [0u64; 4];
         let mut msg = one_file_message(&mut iov, &mut control);
+        #[cfg(target_os = "linux")]
+        let recv_flags = libc::MSG_CMSG_CLOEXEC;
+        #[cfg(target_os = "macos")]
+        let recv_flags = 0;
         unsafe {
-            let n = libc::recvmsg(
-                stream.as_raw_fd(),
-                &mut msg,
-                libc::MSG_CMSG_CLOEXEC,
-            );
+            let n = libc::recvmsg(stream.as_raw_fd(), &mut msg, recv_flags);
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
             if n < 0
                 || cmsg.is_null()
@@ -391,9 +408,13 @@ mod imp {
             {
                 return None;
             }
-            let file = File::from_raw_fd(
-                libc::CMSG_DATA(cmsg).cast::<libc::c_int>().read_unaligned(),
-            );
+            let raw_fd =
+                libc::CMSG_DATA(cmsg).cast::<libc::c_int>().read_unaligned();
+            #[cfg(target_os = "macos")]
+            {
+                let _ = libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+            let file = File::from_raw_fd(raw_fd);
             (n as usize == head.len()).then_some(file)
         }
     }
@@ -831,12 +852,12 @@ mod imp {
         }
     }
 
-    fn all_files(idx: &LoadedIndex) -> Option<&[DiskFileRec]> {
+    pub(super) fn all_files(idx: &LoadedIndex) -> Option<&[DiskFileRec]> {
         idx.try_files().filter(|f| f.len() >= idx.hdr.num_files as usize)
     }
 
     #[inline]
-    fn files_in<'f>(
+    pub(super) fn files_in<'f>(
         files: &'f [DiskFileRec],
         drec: &DiskDirRec,
     ) -> Option<&'f [DiskFileRec]> {
@@ -1061,102 +1082,9 @@ mod imp {
         ignore::gitignore::fnv64_bytes(&buf)
     }
 
-    fn add_watch(ifd: i32, path: &Path, mask: u32) -> io::Result<i32> {
-        let cpath = CString::new(path.as_os_str().as_bytes())?;
-        let wd = unsafe { libc::inotify_add_watch(ifd, cpath.as_ptr(), mask) };
-        if wd < 0 { Err(io::Error::last_os_error()) } else { Ok(wd) }
-    }
-
-    /// How many indexed folders one watcher may watch. Older distributions allow 8,192 watches per
-    /// user, editors included, so it takes at most half of the quota.
-    fn watch_budget() -> usize {
-        static BUDGET: OnceLock<usize> = OnceLock::new();
-        *BUDGET.get_or_init(|| {
-            let quota =
-                fs::read_to_string("/proc/sys/fs/inotify/max_user_watches");
-            budget_for_quota(quota.ok().and_then(|s| s.trim().parse().ok()))
-        })
-    }
-
-    fn budget_for_quota(quota: Option<usize>) -> usize {
-        quota.map_or(MAX_WATCHED_DIRS, |max| {
-            (max / 2).clamp(1_024, MAX_WATCHED_DIRS)
-        })
-    }
-
-    fn is_missing(err: &io::Error) -> bool {
-        matches!(
-            err.kind(),
-            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
-        )
-    }
-
-    fn is_ignore_or_git(name: &[u8]) -> bool {
-        matches!(name, b".ignore" | b".rgignore" | b".gitignore" | b".git")
-    }
-
-    #[derive(Default, PartialEq, Eq)]
-    enum ExternalState {
-        /// Something the fingerprint depends on may have changed.
-        #[default]
-        Unknown,
-        /// The fingerprint matched, and nothing it depends on has been touched since.
-        Matching,
-        /// Some folder cannot be watched, so every request takes the fingerprint again.
-        Unwatchable,
-    }
-
-    /// Watches on whatever decides the ignore rules from outside the index: ignore files of the folders
-    /// above it, git's configuration, and git directories that live elsewhere (linked worktrees).
-    #[derive(Default)]
-    struct ExternalIgnores {
-        state: ExternalState,
-        wds: HashSet<i32>,
-        names: HashSet<Vec<u8>>,
-        armed: HashSet<PathBuf>,
-    }
-
-    impl ExternalIgnores {
-        /// Watches every folder on the way to `path`, including the ways symlinks take.
-        fn arm(
-            &mut self,
-            ifd: i32,
-            path: &Path,
-            links_left: u8,
-        ) -> Option<()> {
-            if !path.is_absolute() {
-                return None;
-            }
-            let mut at = PathBuf::new();
-            for part in path.components() {
-                let parent = at.clone();
-                at.push(part);
-                let Component::Normal(name) = part else { continue };
-                if !self.armed.insert(at.clone()) {
-                    continue;
-                }
-                self.names.insert(name.as_bytes().to_vec());
-                match add_watch(ifd, &parent, DIR_MASK | libc::IN_ONLYDIR) {
-                    Ok(wd) => self.wds.insert(wd),
-                    // Whatever would create the folder is seen by the watch above it.
-                    Err(e) if is_missing(&e) => return Some(()),
-                    Err(_) => return None,
-                };
-                if let Ok(target) = fs::read_link(&at) {
-                    self.arm(
-                        ifd,
-                        &parent.join(target),
-                        links_left.checked_sub(1)?,
-                    )?;
-                }
-            }
-            Some(())
-        }
-    }
-
     /// Every path that decides [`LoadedIndex::matches_live_external_ignores`], as far as it can be told
     /// without reading the files. `None` when a `.git` leads nowhere, as what would mend it is unknown.
-    fn external_ignore_paths(
+    pub(super) fn external_ignore_paths(
         canon_root: &Path,
         idx: &LoadedIndex,
     ) -> Option<Vec<PathBuf>> {
@@ -1221,6 +1149,252 @@ mod imp {
         Some(out)
     }
 
+    pub(super) struct VerifiedTree<W> {
+        pub root_fd: RootDirHandle,
+        pub root_dev_ino: (u64, u64),
+        pub watches: Vec<W>,
+        pub dirty: Vec<u32>,
+        pub new_dirs: Vec<(u32, PathBuf)>,
+    }
+
+    /// Compares every indexed folder and file against the live tree in parallel, rejecting remote/FUSE
+    /// mounts (`Err(false)`) and stale structural changes (`Err(true)`). `pre_watch` runs before each
+    /// directory is opened so changes racing setup are observed either by the OS watch or by `fstat`.
+    pub(super) fn verify_and_compare_dirs<W: Send>(
+        canon_root: &Path,
+        idx: &LoadedIndex,
+        pre_watch: impl Fn(usize, &Path) -> Result<Option<W>, bool> + Sync,
+    ) -> Result<VerifiedTree<W>, bool> {
+        struct Found<W> {
+            watches: Vec<W>,
+            dirty: Vec<u32>,
+            new_dirs: Vec<(u32, PathBuf)>,
+        }
+        impl<W> Default for Found<W> {
+            fn default() -> Self {
+                Self {
+                    watches: Vec::new(),
+                    dirty: Vec::new(),
+                    new_dirs: Vec::new(),
+                }
+            }
+        }
+
+        let root_dir = RootDirHandle::open(canon_root).map_err(|_| true)?;
+        let root_fd = root_dir.raw();
+        if hides_remote_changes(root_fd) {
+            return Err(false);
+        }
+        let mut root_st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(root_fd, root_st.as_mut_ptr()) } != 0 {
+            return Err(true);
+        }
+        let root_st = unsafe { root_st.assume_init() };
+        let root_dev = root_st.st_dev as u64;
+        let root_dev_ino = (root_dev, root_st.st_ino as u64);
+        let known_ig_rels = ignore_stamps_match(idx, root_fd).ok_or(true)?;
+        let (dirs, files) = (idx.dirs(), all_files(idx).ok_or(true)?);
+        let n_dirty = AtomicUsize::new(0);
+
+        let compare_dir = |di: usize,
+                           found: &mut Found<W>|
+         -> Result<(), bool> {
+            let drec = &dirs[di];
+            if drec.is_follow_only() {
+                return Ok(());
+            }
+            let rel = idx.str_at(drec.rel_off, drec.rel_len()).ok_or(true)?;
+            let abs = zidx_vfs::join_rel(canon_root, rel);
+            if let Some(w) = pre_watch(di, &abs)? {
+                found.watches.push(w);
+            }
+            let dfd = zidx_vfs::open_indexed_dir_guard(idx, root_fd, drec)
+                .ok_or(true)?;
+            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+            if unsafe { libc::fstat(dfd.raw(), st.as_mut_ptr()) } != 0 {
+                return Err(true);
+            }
+            let st = unsafe { st.assume_init_ref() };
+            if (st.st_ino as u64) != drec.ino {
+                return Err(true);
+            }
+            if (st.st_dev as u64) != root_dev
+                && hides_remote_changes(dfd.raw())
+            {
+                return Err(false);
+            }
+            let mut is_dirty = !drec.matches_libc_dir(st);
+            if is_dirty {
+                if dir_gained_ignore_or_git(
+                    canon_root,
+                    rel,
+                    dfd.raw(),
+                    &known_ig_rels,
+                ) {
+                    return Err(true);
+                }
+                let unreadable = dfd.for_each_entry_bytes(|bytes, kind| {
+                    let Ok(name) = std::str::from_utf8(bytes) else {
+                        return ControlFlow::Break(());
+                    };
+                    if kind == DirEntryKind::Dir
+                        && name != ".git"
+                        && !is_indexed_or_skipped_dir(
+                            idx,
+                            false,
+                            &child_rel(rel, name),
+                        )
+                    {
+                        found.new_dirs.push((di as u32, abs.join(name)));
+                    }
+                    ControlFlow::Continue(())
+                });
+                if !matches!(unreadable, Ok(None)) {
+                    return Err(true);
+                }
+            }
+            for frec in files_in(files, drec).ok_or(true)? {
+                let name = idx.rec_basename_cstr(frec).ok_or(true)?;
+                let st = dfd.stat_entry(name, false);
+                is_dirty |= !st.is_some_and(|st| {
+                    if st.is_symlink() {
+                        (frec.flags & FILE_FLAG_SYMLINK) != 0
+                    } else if st.is_reg() {
+                        (frec.flags & FILE_FLAG_SYMLINK) == 0
+                            && (!st.is_multi_hardlink()
+                                || (frec.flags & FILE_FLAG_MULTI_HARDLINK)
+                                    != 0)
+                            && frec.matches_vfs_file(&st)
+                    } else {
+                        false
+                    }
+                });
+            }
+            if is_dirty {
+                found.dirty.push(di as u32);
+                if n_dirty.fetch_add(1, Ordering::Relaxed) >= MAX_DIRTY_DIRS {
+                    return Err(true);
+                }
+            }
+            Ok(())
+        };
+
+        const DIRS_PER_BATCH: usize = 16;
+        let next = AtomicUsize::new(0);
+        let (merged, failure) =
+            (Mutex::new(Found::<W>::default()), Mutex::new(None));
+        let n_workers =
+            std::thread::available_parallelism().map_or(1, |n| n.get());
+        let n_workers = n_workers
+            .min(8)
+            .min(dirs.len().div_ceil(DIRS_PER_BATCH * 4))
+            .max(1);
+        zidx_vfs::run_scoped_workers(n_workers, 128 * 1024, || {
+            let mut found = Found::<W>::default();
+            loop {
+                let start = next.fetch_add(DIRS_PER_BATCH, Ordering::Relaxed);
+                if start >= dirs.len() {
+                    break;
+                }
+                for di in start..(start + DIRS_PER_BATCH).min(dirs.len()) {
+                    if let Err(is_stale) = compare_dir(di, &mut found) {
+                        next.store(dirs.len(), Ordering::Relaxed);
+                        *failure.lock().unwrap() = Some(is_stale);
+                        return;
+                    }
+                }
+            }
+            let mut all = merged.lock().unwrap();
+            all.watches.append(&mut found.watches);
+            all.dirty.append(&mut found.dirty);
+            all.new_dirs.append(&mut found.new_dirs);
+        });
+        if let Some(is_stale) = failure.into_inner().unwrap() {
+            return Err(is_stale);
+        }
+        let found = merged.into_inner().unwrap();
+        Ok(VerifiedTree {
+            root_fd: root_dir,
+            root_dev_ino,
+            watches: found.watches,
+            dirty: found.dirty,
+            new_dirs: found.new_dirs,
+        })
+    }
+
+    fn watch_budget() -> usize {
+        #[cfg(target_os = "linux")]
+        {
+            static BUDGET: std::sync::OnceLock<usize> =
+                std::sync::OnceLock::new();
+            *BUDGET.get_or_init(|| {
+                let q = fs::read_to_string(
+                    "/proc/sys/fs/inotify/max_user_watches",
+                );
+                budget_for_quota(q.ok().and_then(|s| s.trim().parse().ok()))
+            })
+        }
+        #[cfg(target_os = "macos")]
+        {
+            budget_for_quota(None)
+        }
+    }
+
+    fn budget_for_quota(quota: Option<usize>) -> usize {
+        quota.map_or(MAX_WATCHED_DIRS, |m| {
+            (m / 2).clamp(1_024, MAX_WATCHED_DIRS)
+        })
+    }
+
+    #[inline]
+    pub(super) fn is_missing(err: &io::Error) -> bool {
+        matches!(
+            err.kind(),
+            io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+        )
+    }
+
+    #[inline]
+    pub(super) fn is_ignore_or_git(name: &[u8]) -> bool {
+        matches!(name, b".ignore" | b".rgignore" | b".gitignore" | b".git")
+    }
+
+    pub(super) fn walk_unindexed_tree(
+        top: PathBuf,
+        mut on_dir: impl FnMut(&Path) -> Option<bool>,
+    ) -> bool {
+        let mut pending = vec![top];
+        while let Some(dir) = pending.pop() {
+            match on_dir(&dir) {
+                None => continue,
+                Some(false) => return false,
+                Some(true) => {}
+            }
+            let entries = match fs::read_dir(&dir) {
+                Ok(e) => e,
+                Err(e) if is_missing(&e) => continue,
+                Err(_) => return false,
+            };
+            for ent in entries {
+                let Ok(ent) = ent else { return false };
+                if is_ignore_or_git(ent.file_name().as_bytes()) {
+                    return false;
+                }
+                if let Ok(ft) = ent.file_type() {
+                    if ft.is_dir() {
+                        pending.push(ent.path());
+                    } else if ft.is_file()
+                        && fs::symlink_metadata(ent.path())
+                            .is_ok_and(|m| m.is_file() && m.nlink() > 1)
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     fn dir_dev_ino(path: &Path) -> Option<(u64, u64)> {
         let m = fs::symlink_metadata(path).ok()?;
         m.is_dir().then_some((m.dev(), m.ino()))
@@ -1230,18 +1404,13 @@ mod imp {
         canon_root: PathBuf,
         root_dev_ino: (u64, u64),
         idx: LoadedIndex,
-        inotify_fd: OwnedFd,
-        wd_map: HashMap<i32, WatchKind>,
-        /// Paths of watched folders that the index does not know.
-        new_dirs: HashMap<i32, PathBuf>,
-        external: ExternalIgnores,
+        os: OsRepoWatch,
         env_fp: u64,
         /// Totals of an unfiltered search, taken when the first one asks for them.
         default_totals: OnceCell<Option<Totals>>,
         always_scan_fids: Option<Vec<u32>>,
         hidden_dir_dis: Vec<u32>,
         zidx_stamp: FileIdStamp,
-        zidx_file_name: Vec<u8>,
         dirty_dirs: BTreeSet<u32>,
         eval_scratch: zidx_codec::EvalScratch,
         nested_git_accounted: bool,
@@ -1286,16 +1455,6 @@ mod imp {
         {
             return None;
         }
-        let raw_ifd = unsafe {
-            libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC)
-        };
-        if raw_ifd < 0 {
-            return None;
-        }
-        let inotify_fd = unsafe { OwnedFd::from_raw_fd(raw_ifd) };
-        let cache_wd =
-            add_watch(raw_ifd, cdir, CACHE_MASK | libc::IN_DONT_FOLLOW)
-                .ok()?;
         let nested_git_accounted = (idx.hdr.flags & HDR_FLAG_HAS_NESTED_GIT)
             == 0
             || idx
@@ -1306,514 +1465,67 @@ mod imp {
                     idx.str_at(sp.off, sp.len)
                         .is_some_and(|s| s.ends_with("/.git"))
                 });
-        let hidden = idx
+        let hidden_dir_dis: Vec<u32> = idx
             .dirs()
             .iter()
             .enumerate()
-            .filter(|(_, d)| d.is_hidden_default());
-        let mut watch = ActiveRepoWatch {
+            .filter(|(_, d)| d.is_hidden_default())
+            .map(|(i, _)| i as u32)
+            .collect();
+        let always_scan_fids = idx.bounded_always_scan_fids(512);
+        let ascii_casefold_safe = idx
+            .try_pool()
+            .is_some_and(|p| !pool_has_unicode_ascii_casefold(p));
+        let zidx_file_name = idx_path.file_name()?.as_bytes().to_vec();
+
+        let mut root_dev_ino = (0, 0);
+        let mut dirty_dirs = BTreeSet::new();
+        let mut os = match OsRepoWatch::open_and_arm(
+            canon_root,
+            cdir,
+            zidx_file_name,
+            &idx,
+            &mut dirty_dirs,
+            &mut root_dev_ino,
+        ) {
+            Ok(os) => os,
+            Err(is_stale) => {
+                *stale = is_stale;
+                return None;
+            }
+        };
+        let (mut invalidated, mut zidx_replaced) = (false, false);
+        os.drain_events(
+            canon_root,
+            &idx,
+            true,
+            &mut dirty_dirs,
+            &mut invalidated,
+            &mut zidx_replaced,
+        );
+        (!invalidated
+            && dir_dev_ino(canon_root) == Some(root_dev_ino)
+            && FileIdStamp::from_path(idx_path) == Some(zidx_stamp))
+        .then(|| ActiveRepoWatch {
             canon_root: canon_root.to_path_buf(),
-            root_dev_ino: (0, 0),
-            inotify_fd,
-            wd_map: HashMap::from([(cache_wd, WatchKind::CacheDir)]),
-            new_dirs: HashMap::new(),
-            external: ExternalIgnores::default(),
+            root_dev_ino,
+            idx,
+            os,
             env_fp: current_ignore_env_fp(),
             default_totals: OnceCell::new(),
-            always_scan_fids: idx.bounded_always_scan_fids(512),
-            hidden_dir_dis: hidden.map(|(i, _)| i as u32).collect(),
+            always_scan_fids,
+            hidden_dir_dis,
             zidx_stamp,
-            zidx_file_name: idx_path.file_name()?.as_bytes().to_vec(),
-            dirty_dirs: BTreeSet::new(),
+            dirty_dirs,
             eval_scratch: Default::default(),
             nested_git_accounted,
-            ascii_casefold_safe: idx
-                .try_pool()
-                .is_some_and(|p| !pool_has_unicode_ascii_casefold(p)),
-            invalidated: false,
-            zidx_replaced: false,
-            idx,
-        };
-        if let Err(is_stale) = watch.arm_and_compare() {
-            *stale = is_stale;
-            return None;
-        }
-        watch.drain_events();
-        (!watch.invalidated
-            && dir_dev_ino(canon_root) == Some(watch.root_dev_ino)
-            && FileIdStamp::from_path(idx_path) == Some(zidx_stamp))
-        .then_some(watch)
+            ascii_casefold_safe,
+            invalidated,
+            zidx_replaced,
+        })
     }
 
     impl ActiveRepoWatch {
-        /// Watches every indexed folder and compares it with the index; folders with changed or new
-        /// entries start out dirty. `Err(true)` means the tree needs a new index first, `Err(false)`
-        /// that the system refused a watch (`ENOSPC` once the user's quota is used up). There is no
-        /// partial watch: clients then check every folder themselves.
-        fn arm_and_compare(&mut self) -> Result<(), bool> {
-            #[derive(Default)]
-            struct Found {
-                watches: Vec<(i32, WatchKind)>,
-                dirty: Vec<u32>,
-                new_dirs: Vec<(u32, PathBuf)>,
-            }
-            let (idx, ifd) = (&self.idx, self.inotify_fd.as_raw_fd());
-            let root_file = File::open(&self.canon_root).map_err(|_| true)?;
-            let root_fd = root_file.as_raw_fd();
-            if hides_remote_changes(root_fd) {
-                return Err(false);
-            }
-            let root_meta = root_file.metadata().map_err(|_| true)?;
-            let root_dev = root_meta.dev();
-            self.root_dev_ino = (root_dev, root_meta.ino());
-            let known_ig_rels =
-                ignore_stamps_match(idx, root_fd).ok_or(true)?;
-            let (dirs, files) = (idx.dirs(), all_files(idx).ok_or(true)?);
-            let n_dirty = AtomicUsize::new(0);
-
-            let compare_dir = |di: usize,
-                               found: &mut Found|
-             -> Result<(), bool> {
-                let drec = &dirs[di];
-                if drec.is_follow_only() {
-                    return Ok(());
-                }
-                let rel =
-                    idx.str_at(drec.rel_off, drec.rel_len()).ok_or(true)?;
-                let abs = zidx_vfs::join_rel(&self.canon_root, rel);
-                // Watch first, then look: a change in between shows up in at least one of the two.
-                let wd = add_watch(ifd, &abs, DIR_MASK | libc::IN_DONT_FOLLOW)
-                    .map_err(|e| is_missing(&e))?;
-                found.watches.push((wd, WatchKind::IndexedDir(di as u32)));
-                let dfd = zidx_vfs::open_indexed_dir_guard(idx, root_fd, drec)
-                    .ok_or(true)?;
-                let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-                if unsafe { libc::fstat(dfd.raw(), st.as_mut_ptr()) } != 0 {
-                    return Err(true);
-                }
-                let st = unsafe { st.assume_init_ref() };
-                if (st.st_ino as u64) != drec.ino {
-                    return Err(true);
-                }
-                if st.st_dev != root_dev && hides_remote_changes(dfd.raw()) {
-                    return Err(false);
-                }
-                let mut is_dirty = !drec.matches_libc_dir(st);
-                if is_dirty {
-                    if dir_gained_ignore_or_git(
-                        &self.canon_root,
-                        rel,
-                        dfd.raw(),
-                        &known_ig_rels,
-                    ) {
-                        return Err(true);
-                    }
-                    let unreadable_name = zidx_vfs::for_each_dir_entry_fd(
-                        dfd.raw(),
-                        |cname, kind| {
-                            let Ok(name) = cname.to_str() else {
-                                return ControlFlow::Break(());
-                            };
-                            if kind == DirEntryKind::Dir
-                                && name != ".git"
-                                && !is_indexed_or_skipped_dir(
-                                    idx,
-                                    false,
-                                    &child_rel(rel, name),
-                                )
-                            {
-                                found
-                                    .new_dirs
-                                    .push((di as u32, abs.join(name)));
-                            }
-                            ControlFlow::Continue(())
-                        },
-                    );
-                    if !matches!(unreadable_name, Ok(None)) {
-                        return Err(true);
-                    }
-                }
-                for frec in files_in(files, drec).ok_or(true)? {
-                    let name = idx.rec_basename_cstr(frec).ok_or(true)?;
-                    // SAFETY: names in the pool are NUL-terminated and `idx` outlives this borrow.
-                    let st = zidx_vfs::fstatat_entry(
-                        dfd.raw(),
-                        unsafe { CStr::from_ptr(name) },
-                        false,
-                    );
-                    is_dirty |= !st.is_some_and(|st| {
-                        match st.st_mode & libc::S_IFMT {
-                            libc::S_IFLNK => {
-                                (frec.flags & FILE_FLAG_SYMLINK) != 0
-                            }
-                            libc::S_IFREG => {
-                                (frec.flags & FILE_FLAG_SYMLINK) == 0
-                                    && (st.st_nlink <= 1
-                                        || (frec.flags
-                                            & FILE_FLAG_MULTI_HARDLINK)
-                                            != 0)
-                                    && frec.matches_libc_file(&st)
-                            }
-                            _ => false,
-                        }
-                    });
-                }
-                if is_dirty {
-                    found.dirty.push(di as u32);
-                    if n_dirty.fetch_add(1, Ordering::Relaxed)
-                        >= MAX_DIRTY_DIRS
-                    {
-                        return Err(true);
-                    }
-                }
-                Ok(())
-            };
-
-            const DIRS_PER_BATCH: usize = 16;
-            let next = AtomicUsize::new(0);
-            let (merged, failure) =
-                (Mutex::new(Found::default()), Mutex::new(None));
-            let n_workers =
-                std::thread::available_parallelism().map_or(1, |n| n.get());
-            let n_workers = n_workers
-                .min(8)
-                .min(dirs.len().div_ceil(DIRS_PER_BATCH * 4))
-                .max(1);
-            zidx_vfs::run_scoped_workers(n_workers, 128 * 1024, || {
-                let mut found = Found::default();
-                loop {
-                    let start =
-                        next.fetch_add(DIRS_PER_BATCH, Ordering::Relaxed);
-                    if start >= dirs.len() {
-                        break;
-                    }
-                    for di in start..(start + DIRS_PER_BATCH).min(dirs.len()) {
-                        if let Err(is_stale) = compare_dir(di, &mut found) {
-                            next.store(dirs.len(), Ordering::Relaxed);
-                            *failure.lock().unwrap() = Some(is_stale);
-                            return;
-                        }
-                    }
-                }
-                let mut all = merged.lock().unwrap();
-                all.watches.append(&mut found.watches);
-                all.dirty.append(&mut found.dirty);
-                all.new_dirs.append(&mut found.new_dirs);
-            });
-            if let Some(is_stale) = failure.into_inner().unwrap() {
-                return Err(is_stale);
-            }
-            let found = merged.into_inner().unwrap();
-            self.wd_map.extend(found.watches);
-            self.dirty_dirs.extend(found.dirty);
-
-            let git_dir = self.canon_root.join(".git");
-            for dir in [git_dir.join("info"), git_dir] {
-                if dir.is_dir() {
-                    let wd =
-                        add_watch(ifd, &dir, DIR_MASK | libc::IN_DONT_FOLLOW)
-                            .map_err(|e| is_missing(&e))?;
-                    self.wd_map.insert(wd, WatchKind::GitMetaDir);
-                }
-            }
-            // Once more now that every ignore file is watched, for edits made since the first look.
-            if ignore_stamps_match(&self.idx, root_fd).is_none()
-                || !found
-                    .new_dirs
-                    .into_iter()
-                    .all(|(di, dir)| self.watch_new_tree(di, dir))
-                || !self.external_ignores_match()
-            {
-                return Err(true);
-            }
-            Ok(())
-        }
-
-        /// Watches the folder `top`, which the index does not know, and all folders in it. Whatever
-        /// changes in there makes `di`, the indexed folder above, dirty, and clients read the new part
-        /// themselves. `false` when it brings ignore rules or a repository along, or gets too big.
-        fn watch_new_tree(&mut self, di: u32, top: PathBuf) -> bool {
-            let mut pending = vec![top];
-            while let Some(dir) = pending.pop() {
-                let mask = DIR_MASK | libc::IN_ONLYDIR | libc::IN_DONT_FOLLOW;
-                // Watch first, then look, as above. A folder that is gone again was reported as deleted.
-                let wd =
-                    match add_watch(self.inotify_fd.as_raw_fd(), &dir, mask) {
-                        Ok(wd) => wd,
-                        Err(e) if is_missing(&e) => continue,
-                        Err(_) => return false,
-                    };
-                self.wd_map.insert(wd, WatchKind::IndexedDir(di));
-                let entries = match fs::read_dir(&dir) {
-                    Ok(entries) => entries,
-                    Err(e) if is_missing(&e) => continue,
-                    Err(_) => return false,
-                };
-                for entry in entries {
-                    let Ok(entry) = entry else { return false };
-                    if is_ignore_or_git(entry.file_name().as_bytes()) {
-                        return false;
-                    }
-                    if let Ok(ft) = entry.file_type() {
-                        if ft.is_dir() {
-                            pending.push(entry.path());
-                        } else if ft.is_file()
-                            && fs::symlink_metadata(entry.path())
-                                .is_ok_and(|m| m.is_file() && m.nlink() > 1)
-                        {
-                            return false;
-                        }
-                    }
-                }
-                self.new_dirs.insert(wd, dir);
-                if self.new_dirs.len() > MAX_NEW_DIRS {
-                    return false;
-                }
-            }
-            true
-        }
-
-        /// Classifies `name` created or moved into `wd`/`di`:
-        /// - `Some(true)`: regular file with `st_nlink > 1` (hard link).
-        /// - `Some(false)`: still exists with a single link (or non-regular).
-        /// - `None`: already vanished (`ENOENT`) before `drain_events` inspected it.
-        fn classify_new_entry(
-            &self,
-            wd: i32,
-            di: u32,
-            name: &[u8],
-        ) -> Option<bool> {
-            if name.is_empty() || name.contains(&0) {
-                return Some(false);
-            }
-            let dir_path = if let Some(parent) = self.new_dirs.get(&wd) {
-                parent.clone()
-            } else {
-                let Some(drec) = self.idx.dirs().get(di as usize) else {
-                    return Some(true);
-                };
-                let Some(rel) = self.idx.str_at(drec.rel_off, drec.rel_len())
-                else {
-                    return Some(true);
-                };
-                zidx_vfs::join_rel(&self.canon_root, rel)
-            };
-            let full = dir_path.join(OsStr::from_bytes(name));
-            let Ok(cpath) = CString::new(full.as_os_str().as_bytes()) else {
-                return Some(false);
-            };
-            zidx_vfs::fstatat_entry(libc::AT_FDCWD, &cpath, false).map(|st| {
-                (st.st_mode & libc::S_IFMT) == libc::S_IFREG && st.st_nlink > 1
-            })
-        }
-
-        /// Handles folder `name` having been created in the folder behind `wd`.
-        fn watch_created_dir(
-            &mut self,
-            wd: i32,
-            di: u32,
-            name: &[u8],
-        ) -> bool {
-            let name = OsStr::from_bytes(name);
-            if let Some(parent) = self.new_dirs.get(&wd) {
-                return self.watch_new_tree(di, parent.join(name));
-            }
-            let drec = &self.idx.dirs()[di as usize];
-            let (Some(rel), Some(name)) =
-                (self.idx.str_at(drec.rel_off, drec.rel_len()), name.to_str())
-            else {
-                return false;
-            };
-            let created = child_rel(rel, name);
-            is_indexed_or_skipped_dir(&self.idx, false, &created)
-                || self.watch_new_tree(
-                    di,
-                    zidx_vfs::join_rel(&self.canon_root, &created),
-                )
-        }
-
-        /// Whether the ignore rules from outside the index are still those it was built with. Costs
-        /// nothing while no file they depend on is touched.
-        fn external_ignores_match(&mut self) -> bool {
-            if self.external.state == ExternalState::Matching {
-                return true;
-            }
-            self.external.armed.clear();
-            // The first round finds what to watch, the second looks again with the watches in place.
-            for _ in 0..4 {
-                let may_watch =
-                    self.external.state != ExternalState::Unwatchable;
-                let reads = may_watch
-                    .then(ignore::gitignore::WalkIgnoreObserverGuard::start);
-                let paths = may_watch
-                    .then(|| {
-                        external_ignore_paths(&self.canon_root, &self.idx)
-                    })
-                    .flatten();
-                if !self.idx.matches_live_external_ignores(&self.canon_root) {
-                    self.invalidated = true;
-                    return false;
-                }
-                let (ifd, armed_before) =
-                    (self.inotify_fd.as_raw_fd(), self.external.armed.len());
-                let is_watched = paths.is_some_and(|paths| {
-                    let read = reads.map(|r| r.snapshot()).unwrap_or_default();
-                    paths
-                        .into_iter()
-                        .chain(read.into_keys())
-                        .all(|p| self.external.arm(ifd, &p, 8).is_some())
-                });
-                if !is_watched {
-                    self.external.state = ExternalState::Unwatchable;
-                    break;
-                }
-                if self.external.armed.len() == armed_before {
-                    self.external.state = ExternalState::Matching;
-                    break;
-                }
-            }
-            true
-        }
-
-        fn drain_events(&mut self) {
-            let mut buf = [0u64; 1024];
-            let raw_buf = unsafe {
-                std::slice::from_raw_parts_mut(
-                    buf.as_mut_ptr().cast::<u8>(),
-                    std::mem::size_of_val(&buf),
-                )
-            };
-            let hdr_sz = std::mem::size_of::<libc::inotify_event>();
-            // Tracks files created/moved-in that already vanished (`ENOENT`) by drain time:
-            // atomic saves (`rename`) clear the entry on `IN_MOVED_FROM`, whereas transient
-            // `link` + `write` + `unlink` leaves it unrenamed (`IN_DELETE`) and invalidates.
-            let mut vanished_creations: HashSet<(i32, Box<[u8]>)> =
-                HashSet::new();
-            loop {
-                let n = unsafe {
-                    libc::read(
-                        self.inotify_fd.as_raw_fd(),
-                        raw_buf.as_mut_ptr().cast(),
-                        raw_buf.len(),
-                    )
-                };
-                if n <= 0 {
-                    break;
-                }
-                let (n, mut off) = (n as usize, 0usize);
-                while off + hdr_sz <= n {
-                    let ev = unsafe {
-                        std::ptr::read_unaligned(
-                            raw_buf
-                                .as_ptr()
-                                .add(off)
-                                .cast::<libc::inotify_event>(),
-                        )
-                    };
-                    let next_off = off + hdr_sz + (ev.len as usize);
-                    let name_bytes = if ev.len > 0 && next_off <= n {
-                        let raw_name = &raw_buf[(off + hdr_sz)..next_off];
-                        &raw_name[..memchr::memchr(0, raw_name)
-                            .unwrap_or(raw_name.len())]
-                    } else {
-                        &[][..]
-                    };
-                    self.handle_one_event(
-                        ev.wd,
-                        ev.mask,
-                        name_bytes,
-                        &mut vanished_creations,
-                    );
-                    if next_off > n {
-                        break;
-                    }
-                    off = next_off;
-                }
-            }
-            if !vanished_creations.is_empty() {
-                self.invalidated = true;
-            }
-        }
-
-        fn handle_one_event(
-            &mut self,
-            wd: i32,
-            mask: u32,
-            name: &[u8],
-            vanished_creations: &mut HashSet<(i32, Box<[u8]>)>,
-        ) {
-            if (mask & (libc::IN_Q_OVERFLOW | libc::IN_UNMOUNT)) != 0 {
-                self.invalidated = true;
-                return;
-            }
-            // One folder can be indexed and also lead to an ignore file outside the index.
-            if self.external.state == ExternalState::Matching
-                && self.external.wds.contains(&wd)
-                && (name.is_empty() || self.external.names.contains(name))
-            {
-                self.external.state = ExternalState::Unknown;
-            }
-            if (mask & libc::IN_IGNORED) != 0 {
-                self.external.wds.remove(&wd);
-                match self.wd_map.remove(&wd) {
-                    Some(WatchKind::CacheDir) => self.zidx_replaced = true,
-                    Some(_) => self.invalidated = true,
-                    None => {}
-                }
-                return;
-            }
-            let Some(&kind) = self.wd_map.get(&wd) else { return };
-            let self_gone =
-                (mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF)) != 0;
-            match kind {
-                WatchKind::CacheDir => {
-                    self.zidx_replaced |=
-                        self_gone || name == self.zidx_file_name.as_slice();
-                }
-                WatchKind::GitMetaDir => {
-                    self.invalidated |=
-                        self_gone || matches!(name, b"exclude" | b"info")
-                }
-                WatchKind::IndexedDir(di) => {
-                    let is_dir_event = |bits: u32| {
-                        (mask & libc::IN_ISDIR) != 0 && (mask & bits) != 0
-                    };
-                    let mut new_hardlink = false;
-                    if (mask & libc::IN_ISDIR) == 0 {
-                        if (mask & (libc::IN_CREATE | libc::IN_MOVED_TO)) != 0
-                        {
-                            match self.classify_new_entry(wd, di, name) {
-                                Some(true) => new_hardlink = true,
-                                Some(false) => {}
-                                None => {
-                                    vanished_creations
-                                        .insert((wd, Box::from(name)));
-                                }
-                            }
-                        }
-                        if (mask & libc::IN_MOVED_FROM) != 0
-                            && !vanished_creations.is_empty()
-                        {
-                            vanished_creations.remove(&(wd, Box::from(name)));
-                        }
-                    }
-                    let lost = self_gone
-                        || is_ignore_or_git(name)
-                        || new_hardlink
-                        || is_dir_event(
-                            libc::IN_DELETE
-                                | libc::IN_MOVED_FROM
-                                | libc::IN_MOVED_TO,
-                        )
-                        || (is_dir_event(libc::IN_CREATE)
-                            && !self.watch_created_dir(wd, di, name));
-                    self.dirty_dirs.insert(di);
-                    self.invalidated |=
-                        lost || self.dirty_dirs.len() > MAX_DIRTY_DIRS;
-                }
-            }
-        }
-
         /// Whether the index alone answers a request over `scope`. `exact` rules out scopes the client
         /// would have to narrow down further.
         fn can_answer(
@@ -1845,13 +1557,16 @@ mod imp {
             {
                 return false;
             }
-            if !self.external_ignores_match()
-                || (scope.glob_whitelist
-                    && glob_touches_skipped_or_hidden_dir(
-                        self,
-                        scope,
-                        !with_totals,
-                    ))
+            if !self.os.external_ignores_match(
+                &self.canon_root,
+                &self.idx,
+                &mut self.invalidated,
+            ) || (scope.glob_whitelist
+                && glob_touches_skipped_or_hidden_dir(
+                    self,
+                    scope,
+                    !with_totals,
+                ))
             {
                 return false;
             }
@@ -1903,7 +1618,14 @@ mod imp {
         only_when_replaced: bool,
     ) -> Option<&'a mut ActiveRepoWatch> {
         let active = active_slot.as_mut()?;
-        active.drain_events();
+        active.os.drain_events(
+            canon_root,
+            &active.idx,
+            !only_when_replaced,
+            &mut active.dirty_dirs,
+            &mut active.invalidated,
+            &mut active.zidx_replaced,
+        );
         let root_swapped =
             dir_dev_ino(canon_root) != Some(active.root_dev_ino);
         if root_swapped || !only_when_replaced || active.zidx_replaced {
@@ -2218,7 +1940,7 @@ mod imp {
                     revents: 0,
                 },
                 libc::pollfd {
-                    fd: active_ref.inotify_fd.as_raw_fd(),
+                    fd: active_ref.os.poll_fd(),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -2383,7 +2105,7 @@ mod imp {
             term: u8,
             stage: &'a mut Vec<u8>,
         ) -> Option<Self> {
-            // Some systems insist on a non-executable file, which kernels before 6.3 do not know.
+            #[cfg(target_os = "linux")]
             let fd =
                 [libc::MFD_NOEXEC_SEAL, 0].into_iter().find_map(|noexec| {
                     // glibc before 2.27 has no `memfd_create` to link against.
@@ -2396,6 +2118,37 @@ mod imp {
                     };
                     (fd >= 0).then_some(fd as libc::c_int)
                 })?;
+            #[cfg(target_os = "macos")]
+            let fd = {
+                static SEQ: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
+                let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tmp = cache_dir().join(format!(
+                    ".zrg-lst.{}.{}",
+                    std::process::id(),
+                    n
+                ));
+                let cpath =
+                    std::ffi::CString::new(tmp.as_os_str().as_bytes()).ok()?;
+                let fd = unsafe {
+                    libc::open(
+                        cpath.as_ptr(),
+                        libc::O_RDWR
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        0o600 as libc::c_uint,
+                    )
+                };
+                if fd < 0 {
+                    return None;
+                }
+                unsafe {
+                    let _ = libc::unlink(cpath.as_ptr());
+                }
+                fd
+            };
             stage.clear();
             Some(Self {
                 prefix,
@@ -2457,10 +2210,10 @@ mod imp {
             if !extras.is_empty() {
                 return None;
             }
-            let root = File::open(canon_root).ok()?;
+            let root = RootDirHandle::open(canon_root).ok()?;
             visit_files_by_time(
                 idx,
-                root.as_raw_fd(),
+                root.raw(),
                 scope.sub,
                 1,
                 256,
@@ -2735,13 +2488,13 @@ mod imp {
     mod tests {
         #[test]
         fn watch_budget_leaves_half_the_quota() {
-            for (quota, budget) in [
+            for (q, b) in [
                 (None, 65_536),
                 (Some(0), 1_024),
                 (Some(8_192), 4_096),
                 (Some(4_194_304), 65_536),
             ] {
-                assert_eq!(super::budget_for_quota(quota), budget);
+                assert_eq!(super::budget_for_quota(q), b);
             }
         }
     }

@@ -64,11 +64,16 @@ fn contains_any_marker(cand: &Path, needles: &[&[u8]]) -> bool {
     ) != 0
 }
 
-fn contains_shim_marker(cand: &Path) -> bool {
+pub(crate) fn contains_shim_marker(cand: &Path) -> bool {
+    const MASKED: [u8; 31] = [
+        0x00, 0x08, 0x1d, 0x05, 0x1d, 0x08, 0x1f, 0x0a, 0x05, 0x09, 0x12,
+        0x13, 0x17, 0x05, 0x18, 0x13, 0x14, 0x1b, 0x08, 0x03, 0x05, 0x17,
+        0x1b, 0x08, 0x11, 0x1f, 0x08, 0x05, 0x0c, 0x6a, 0x6b,
+    ]; // b"ZRG_GREP_SHIM_BINARY_MARKER_V01" ^ 0x5a
     let mut needle = [0u8; 31];
-    needle[..20]
-        .copy_from_slice(std::hint::black_box(b"ZRG_GREP_SHIM_BINARY"));
-    needle[20..].copy_from_slice(std::hint::black_box(b"_MARKER_V01"));
+    for (dst, &b) in needle.iter_mut().zip(std::hint::black_box(&MASKED)) {
+        *dst = b ^ std::hint::black_box(0x5au8);
+    }
     contains_any_marker(cand, &[&needle])
 }
 
@@ -373,8 +378,15 @@ pub(crate) fn render_doctor_report() -> anyhow::Result<String> {
         }
     };
     #[cfg(not(unix))]
-    let cache_perm_str =
-        "n/a (.zidx catalog active on Unix targets)".to_owned();
+    let cache_perm_str = {
+        let cdir = crate::trigram_index::cache_dir();
+        let disp = sp(&cdir);
+        if cdir.is_dir() {
+            format!("active ({disp})")
+        } else {
+            format!("not yet initialized (creates on first index at {disp})")
+        }
+    };
 
     let mut out = String::with_capacity(1024);
     let _ = write!(

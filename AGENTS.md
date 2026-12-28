@@ -8,15 +8,17 @@
    - Runtime-dispatched `AVX-512 BW+VL` (`64 B/iter`), `AVX2` (`32 B/iter`), and `ARM64 NEON` (`16 B/iter`) nibble lookup prefilters for `2..=16` case-insensitive alternation branches, plus conservative UTF-8 byte-trigram algebra (`TrigramPlan`, including file-level `FileAnd` conjunctions across chunks).
 2. **`Chunk-0` Bandwidth-Probed Parallel File Slicer (`crates/core/parallel_file.rs`):**
    - Benchmarks single-core `GiB/s` on the first `2 MiB` of large files (`>= 512 KiB` on standalone files, `>= 16 MiB` inside parallel directory walks on Unix) and caps worker concurrency at the memory-bandwidth roof using reusable `256 KiB` / `1 MiB` (`+ 32 KiB` overlap) chunked `pread` worker buffers.
-3. **Self-Verifying `ZRGIDX10` Superchunk Trigram Catalog (`crates/core/trigram_index.rs`, `crates/core/zidx_codec.rs`, `crates/core/index_build.rs`, `crates/core/index_exec.rs`, `crates/core/files_index.rs`):**
-   - Out-of-repo `.zidx` indexes live under `${XDG_CACHE_HOME:-$HOME/.cache}/zrg/v2` (override via `ZRG_CACHE_DIR`; never inside target repositories and never in `/tmp`).
-   - Validates header + 64 KiB Merkle metadata block checksums + per-trigram posting checksums, external/global ignore-file hashes, and nanosecond `(mtime, ctime, size, ino)` stamps via fused `openat` + `fstatat` before trusting any cached entry.
-   - Non-Unix targets (`Windows`, `wasm32-wasip1`) compile cleanly through `crates/core/non_unix_stubs.rs` using standard SIMD-accelerated search.
+3. **Self-Verifying `ZRGIDX10` Superchunk Trigram Catalog (`crates/core/trigram_index.rs`, `crates/core/zidx_codec.rs`, `crates/core/zidx_vfs.rs`, `crates/core/zidx_vfs_win.rs`, `crates/core/index_build.rs`, `crates/core/index_exec.rs`, `crates/core/files_index.rs`):**
+   - Out-of-repo `.zidx` indexes live under `${XDG_CACHE_HOME:-$HOME/.cache}/zrg/v2` on Unix and `%LOCALAPPDATA%\zrg\v2` on Windows (override via `ZRG_CACHE_DIR`; never inside target repositories and never in `/tmp`).
+   - Validates header + 64 KiB Merkle metadata block checksums + per-trigram posting checksums, external/global ignore-file hashes, and nanosecond `(mtime, ctime, size, ino)` stamps via fused `openat` + `fstatat` on Unix or `CreateFileW` (`FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`) + `GetFileInformationByHandle` / `FindFirstFileExW` on Windows before trusting any cached entry.
+   - Paired with an ephemeral OS filesystem watcher (`crates/core/watch_daemon.rs` + `crates/core/watch_os.rs`): `inotify` on Linux and `CoreServices` `FSEvents` on macOS, auto-exiting after 15 idle minutes (`ZRG_WATCH_IDLE_SECS=900`) and rejecting remote/network mounts.
+   - Non-OS targets (`wasm32-wasip1`) compile cleanly through `crates/core/non_unix_stubs.rs` using standard SIMD-accelerated search.
 4. **Umbrella Safety Guard & Opt-In Local Telemetry (`crates/core/safety_guard.rs`, `crates/core/telemetry.rs`, `crates/core/doctor.rs`):**
    - Blocks accidental unbounded recursive crawls on filesystem umbrella roots (`~`, `/`, `/home`, `/Users`, `/Volumes`, `/mnt`, `/media`, `/run`, `~/.cache`, `~/.local/share`, `~/Library`, `~/AppData`, plus custom `ZRG_EXTRA_UMBRELLA_DIRS`) across both `zrg`/`rg` and `zrg`-accelerated recursive `grep -rn` unless `--max-depth <= 2` or `ZRG_ALLOW_UMBRELLA=1`.
    - Local-only TSV latency telemetry is disabled by default and only active when opted in via `ZRG_TELEMETRY=1` or `~/.config/zrg/telemetry`.
-5. **Loop-Safe `grep` / `egrep` / `fgrep` Shim (`crates/grep-shim/src/main.rs`):**
-   - Routes recursive directory `grep -rn` searches to `zrg` while delegating `stdin` pipes and unsupported GNU-only edge cases to the first system `grep` on `PATH` that neither shares `(st_dev, st_ino)` nor embeds `ZRG_GREP_SHIM_BINARY_MARKER_V01`.
+5. **Loop-Safe `grep` / `egrep` / `fgrep` Shim (`crates/grep-shim/src/main.rs`) & Universal Agent Wiring (`crates/core/agent_tools.rs`, `scripts/install.sh`, `scripts/install.ps1`):**
+   - Routes recursive directory `grep -rn` searches, regular file `grep` calls, non-TTY `stdin` pipelines (`cmd | grep ...`), and `-` (`stdin`) operands to `zrg` with 100% GNU `grep` byte parity, delegating interactive TTY `stdin` and unsupported GNU-only edge cases to the first system `grep` on `PATH` that neither shares `(st_dev, st_ino)` nor embeds `ZRG_GREP_SHIM_BINARY_MARKER_V01`.
+   - Default `./scripts/install.sh` / `install.ps1` and `zrg --audit-agents --fix` wire `rg`, `grep`, `egrep`, `fgrep`, coding-agent private `rg` copies, and non-interactive shell/SSH `PATH` entries reversibly (opt out via `--mode side-by-side` / `--agents none`, undo via `--uninstall`).
 
 ## Build, Test, & Verification Commands
 

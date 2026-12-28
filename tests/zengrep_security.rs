@@ -1069,3 +1069,474 @@ fn installer_fix_backups_slug_and_windows_prebuilt() {
             .contains("WINDOWS_PREBUILT_ZRG")
     );
 }
+
+#[test]
+fn universal_grep_routing_installer_and_audit_agents_fix() {
+    let env = TestEnv::new("sec_universal_routing");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
+    let shim = ensure_shim(&env.zrg);
+    let stage = env.path("stage-u");
+    fs::create_dir_all(&stage).unwrap();
+    fs::copy(&script, stage.join("install.sh")).unwrap();
+    fs::set_permissions(
+        stage.join("install.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    symlink(&env.zrg, stage.join("zrg")).unwrap();
+    symlink(&shim, stage.join("zrg-grep-shim")).unwrap();
+
+    // `zrg` itself must never embed the literal shim marker string.
+    let zrg_bytes = fs::read(&env.zrg).unwrap();
+    assert!(
+        !zrg_bytes
+            .windows(b"ZRG_GREP_SHIM_BINARY_MARKER_V01".len())
+            .any(|w| w == b"ZRG_GREP_SHIM_BINARY_MARKER_V01")
+    );
+
+    // 1. Default no-arg `install.sh` (with `--prefix` + stage) auto-enables `full` + `auto`,
+    //    prepends `$PREFIX` BEFORE any non-interactive guard in `~/.bashrc`, writes `~/.zshenv`
+    //    and `10-zengrep-path.conf`, and wires simulated `/usr/local/bin` when `ZRG_ASSUME_ROOT=1`.
+    let pfx = env.path("u-bin");
+    let fake_sys_bin = env.path("fake-usr-local-bin");
+    fs::create_dir_all(&fake_sys_bin).unwrap();
+    fs::write(fake_sys_bin.join("grep"), b"#!/bin/sh\n#SYS_STOCK_GREP\n")
+        .unwrap();
+    fs::write(
+        env.home.join(".bashrc"),
+        "# header\n[[ $- != *i* ]] && return\nalias ll='ls -l'\n",
+    )
+    .unwrap();
+    fs::write(env.home.join(".zshrc"), "# zsh interactive\n").unwrap();
+    fs::create_dir_all(env.home.join(".claude")).unwrap();
+
+    let run_install = |args: &[&str], assume_root: bool| {
+        let mut cmd = Command::new("bash");
+        cmd.arg(stage.join("install.sh"))
+            .args(args)
+            .env("HOME", &env.home)
+            .env("TMPDIR", &env.home)
+            .env("XDG_CONFIG_HOME", env.home.join(".config"))
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .env("ZRG_SYS_LOCAL_BIN", &fake_sys_bin)
+            .env("PATH", "/usr/bin:/bin");
+        if assume_root {
+            cmd.env("ZRG_ASSUME_ROOT", "1");
+        } else {
+            cmd.env_remove("ZRG_ASSUME_ROOT");
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "install.sh {:?} failed:\nstdout={}\nstderr={}",
+            args,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+
+    run_install(&["--prefix", pfx.to_str().unwrap()], true);
+    for cmd_name in ["zrg", "zrg-grep-shim", "rg", "grep", "egrep", "fgrep"] {
+        assert!(pfx.join(cmd_name).exists(), "missing {cmd_name} in pfx");
+        assert!(
+            fake_sys_bin.join(cmd_name).exists(),
+            "missing {cmd_name} in fake /usr/local/bin"
+        );
+    }
+    // H5: `/usr/local/bin/{zrg,zrg-grep-shim}` must be independent regular binary copies,
+    // and `/usr/local/bin/{rg,grep,egrep,fgrep}` must never symlink into user-owned `pfx`.
+    for copied in ["zrg", "zrg-grep-shim"] {
+        let meta = fs::symlink_metadata(fake_sys_bin.join(copied)).unwrap();
+        assert!(
+            meta.file_type().is_file() && !meta.file_type().is_symlink(),
+            "expected independent binary copy in /usr/local/bin/{copied}"
+        );
+    }
+    for linked in ["rg", "grep", "egrep", "fgrep"] {
+        let target = fs::read_link(fake_sys_bin.join(linked)).unwrap();
+        assert!(
+            target.starts_with(&fake_sys_bin) && !target.starts_with(&pfx),
+            "unexpected /usr/local/bin/{linked} target: {}",
+            target.display()
+        );
+    }
+    assert!(
+        fs::read_to_string(fake_sys_bin.join("grep.stock"))
+            .unwrap()
+            .contains("SYS_STOCK_GREP")
+    );
+    let bashrc = fs::read_to_string(env.home.join(".bashrc")).unwrap();
+    let zrg_pos =
+        bashrc.find("# >>> ZenGrep (zrg) PATH >>>").expect("bashrc block");
+    let guard_pos = bashrc.find("[[ $- != *i* ]]").expect("bashrc guard");
+    assert!(
+        zrg_pos < guard_pos,
+        "zengrep PATH block must precede non-interactive guard:\n{bashrc}"
+    );
+    assert!(env.home.join(".zshenv").exists());
+    let env_conf_path =
+        env.home.join(".config/environment.d/10-zengrep-path.conf");
+    assert!(env_conf_path.exists());
+    assert!(
+        fs::read_to_string(&env_conf_path).unwrap().contains(
+            ":${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}"
+        )
+    );
+    let claude_cfg =
+        fs::read_to_string(env.home.join(".claude/settings.json")).unwrap();
+    assert!(claude_cfg.contains("\"USE_BUILTIN_RIPGREP\": \"0\""));
+
+    // `--uninstall` cleanly reverses prefix, `/usr/local/bin`, `.bashrc`, `.zshenv`, and `environment.d`.
+    run_install(&["--uninstall", "--prefix", pfx.to_str().unwrap()], true);
+    assert!(
+        !fs::read_to_string(env.home.join(".bashrc"))
+            .unwrap()
+            .contains("ZenGrep")
+    );
+    assert!(!env.home.join(".zshenv").exists());
+    assert!(
+        !env.home.join(".config/environment.d/10-zengrep-path.conf").exists()
+    );
+    assert!(
+        fs::read_to_string(fake_sys_bin.join("grep"))
+            .unwrap()
+            .contains("SYS_STOCK_GREP")
+    );
+    assert!(!fake_sys_bin.join("grep.stock").exists());
+
+    // 2. Explicit `--mode side-by-side --agents none` still installs `zrg-grep-shim` alongside `zrg`
+    //    without wiring `rg` or `grep`; then `zrg --audit-agents --fix` wires `rg` + `grep`/`egrep`/`fgrep`
+    //    (with `.stock` backup), puts `<zrg_dir>` at index 0 of `~/.claude/settings.json` `env.PATH`,
+    //    and wires non-interactive `~/.bashrc`.
+    let sbs = env.path("sbs-bin");
+    run_install(
+        &[
+            "--mode",
+            "side-by-side",
+            "--agents",
+            "none",
+            "--prefix",
+            sbs.to_str().unwrap(),
+        ],
+        false,
+    );
+    assert!(sbs.join("zrg").exists());
+    assert!(sbs.join("zrg-grep-shim").exists());
+    assert!(!sbs.join("rg").exists());
+    assert!(!sbs.join("grep").exists());
+
+    // Verify `~/.bashrc` is NOT modified if `~/.config/shell/env.sh` already puts `<pfx>` on non-interactive PATH.
+    let env_sh = env.home.join(".config/shell/env.sh");
+    fs::create_dir_all(env_sh.parent().unwrap()).unwrap();
+    fs::write(&env_sh, format!("export PATH=\"{}:$PATH\"\n", pfx.display()))
+        .unwrap();
+    let custom_bashrc = format!(
+        "[ -f \"{}\" ] && . \"{}\"\n[[ $- != *i* ]] && return\n",
+        env_sh.display(),
+        env_sh.display()
+    );
+    fs::write(env.home.join(".bashrc"), &custom_bashrc).unwrap();
+    run_install(&["--prefix", pfx.to_str().unwrap()], false);
+    assert_eq!(
+        fs::read_to_string(env.home.join(".bashrc")).unwrap(),
+        custom_bashrc
+    );
+    run_install(&["--uninstall", "--prefix", pfx.to_str().unwrap()], false);
+
+    // Plant a foreign `grep` and suboptimal Claude `env.PATH` (with `/usr/bin` ahead of `sbs`).
+    fs::write(sbs.join("grep"), b"#!/bin/sh\n#FOREIGN_USER_GREP\n").unwrap();
+    fs::write(
+        env.home.join(".claude/settings.json"),
+        format!("{{\"env\":{{\"PATH\":\"/usr/bin:{}\"}}}}\n", sbs.display()),
+    )
+    .unwrap();
+    fs::write(
+        env.home.join(".bashrc"),
+        "[[ $- == *i* ]] || return\nexport FOO=1\n",
+    )
+    .unwrap();
+    let fake_appdata = env.path("win-appdata");
+    fs::create_dir_all(fake_appdata.join("Cursor")).unwrap();
+
+    let fix_out = Command::new(sbs.join("zrg"))
+        .args(["--audit-agents", "--fix"])
+        .env("HOME", &env.home)
+        .env("XDG_CONFIG_HOME", env.home.join(".config"))
+        .env("APPDATA", &fake_appdata)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(
+        fix_out.status.success(),
+        "audit-agents --fix failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&fix_out.stdout),
+        String::from_utf8_lossy(&fix_out.stderr)
+    );
+    let fix_stdout = String::from_utf8_lossy(&fix_out.stdout);
+    assert!(fix_stdout.contains("POSIX grep"), "{fix_stdout}");
+    assert!(fix_stdout.contains("Cursor CLI"), "{fix_stdout}");
+    assert!(fix_stdout.contains("shimmed beside zrg"), "{fix_stdout}");
+    for g in ["rg", "grep", "egrep", "fgrep"] {
+        assert!(sbs.join(g).exists(), "expected {g} wired in sbs");
+    }
+    assert!(
+        fs::read_to_string(sbs.join("grep.stock"))
+            .unwrap()
+            .contains("FOREIGN_USER_GREP")
+    );
+    let claude_after =
+        fs::read_to_string(env.home.join(".claude/settings.json")).unwrap();
+    let expected_prefix = format!("\"PATH\": \"{}:", sbs.display());
+    assert!(
+        claude_after.contains(&expected_prefix),
+        "expected sbs at front of Claude env.PATH:\n{claude_after}"
+    );
+    let bashrc_after = fs::read_to_string(env.home.join(".bashrc")).unwrap();
+    assert!(
+        bashrc_after.find("# >>> ZenGrep (zrg) PATH >>>").unwrap()
+            < bashrc_after.find("[[ $- == *i* ]] || return").unwrap(),
+        "expected zengrep block before non-interactive guard:\n{bashrc_after}"
+    );
+    // Sourcing `~/.bashrc` in a non-interactive shell puts `sbs` first on PATH -> `grep=shimmed` & `cursor=ok`!
+    let live_audit = Command::new("bash")
+        .args([
+            "--noprofile",
+            "--norc",
+            "-c",
+            "{ . \"$HOME/.bashrc\" || true; } && zrg --audit-agents && printf 'ok\\n' | grep ok",
+        ])
+        .env("HOME", &env.home)
+        .env("APPDATA", &fake_appdata)
+        .env("PATH", "/usr/bin:/bin")
+        .output()
+        .unwrap();
+    assert!(live_audit.status.success());
+    let live_stdout = String::from_utf8_lossy(&live_audit.stdout);
+    assert!(live_stdout.contains("grep=ok"), "{live_stdout}");
+    assert!(live_stdout.contains("cursor=ok"), "{live_stdout}");
+    assert!(live_stdout.contains("path=zrg"), "{live_stdout}");
+}
+
+#[test]
+fn unwire_agents_no_python_bashrc_timeout_and_zenfind_isolation() {
+    use std::time::{Duration, Instant};
+
+    let env = TestEnv::new("sec_unwire_timeout");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
+    let shim = ensure_shim(&env.zrg);
+    let (fake_bin, fixture) = (env.path("fake-bin-u"), env.path("fixture-u"));
+    fs::create_dir_all(&fake_bin).unwrap();
+    let archive =
+        format!("zengrep-1.0.0-{}-unknown-linux-musl", std::env::consts::ARCH);
+    fs::create_dir_all(fixture.join(&archive)).unwrap();
+    fs::copy(&env.zrg, fixture.join(&archive).join("zrg")).unwrap();
+    fs::copy(&shim, fixture.join(&archive).join("zrg-grep-shim")).unwrap();
+    assert!(
+        Command::new("tar")
+            .args(["-czf", &format!("{archive}.tar.gz"), &archive])
+            .current_dir(&fixture)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let sums = Command::new("sha256sum")
+        .arg(format!("{archive}.tar.gz"))
+        .current_dir(&fixture)
+        .output()
+        .unwrap()
+        .stdout;
+    fs::write(fixture.join("SHA256SUMS"), sums).unwrap();
+    fs::write(
+        fake_bin.join("curl"),
+        "#!/bin/bash\nset -euo pipefail\ndest=\"\"; url=\"\"\nargs=(\"$@\"); i=0\nwhile [[ $i -lt ${#args[@]} ]]; do\n  a=\"${args[$i]}\"\n  case \"$a\" in -o) i=$((i + 1)); dest=\"${args[$i]}\" ;; -o*) dest=\"${a#-o}\" ;; -*) ;; *) url=\"$a\" ;; esac\n  i=$((i + 1))\ndone\ncp \"$ZRG_FIXTURE_DIR/${url##*/}\" \"$dest\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        fake_bin.join("curl"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    // Build a POSIX tool directory WITHOUT `python3`/`python` to prove zero-Python uninstall.
+    let no_py_bin = env.path("no-py-bin");
+    fs::create_dir_all(&no_py_bin).unwrap();
+    for sys_dir in ["/usr/bin", "/bin"] {
+        if let Ok(entries) = fs::read_dir(sys_dir) {
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with("python") {
+                    continue;
+                }
+                let dst = no_py_bin.join(&name);
+                if !dst.exists() {
+                    let _ = symlink(e.path(), dst);
+                }
+            }
+        }
+    }
+    assert!(!no_py_bin.join("python3").exists());
+
+    let pfx = env.path("z-bin");
+    let env_d = env.home.join(".config/environment.d");
+    fs::create_dir_all(&env_d).unwrap();
+    fs::write(env_d.join("99-keep.conf"), "KEEP_ME=1\n").unwrap();
+
+    let claude_dir = env.home.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let claude_settings = claude_dir.join("settings.json");
+    let orig_claude = "{\n  \"customKey\": true\n}\n";
+    fs::write(&claude_settings, orig_claude).unwrap();
+    fs::set_permissions(&claude_settings, fs::Permissions::from_mode(0o600))
+        .unwrap();
+
+    // `.bashrc` has `# >>> zenfind-path >>>` covering `pfx`, a Latin-1 byte (`\xe9`),
+    // AND `cat >/dev/null; sleep 10` (tests `</dev/null` on `curl | bash` + 2s timeout).
+    let mut bashrc_init = Vec::new();
+    bashrc_init.extend_from_slice(
+        format!(
+            "# >>> zenfind-path >>>\nexport PATH=\"{}:$PATH\"\n# <<< zenfind-path <<<\n",
+            pfx.display()
+        )
+        .as_bytes(),
+    );
+    bashrc_init
+        .extend_from_slice(b"# latin1 cafe \xe9\ncat >/dev/null\nsleep 10\n");
+    fs::write(env.home.join(".bashrc"), &bashrc_init).unwrap();
+
+    // 1. Pipe `install.sh` over stdin (`curl | bash` style) to wire Claude + `.bashrc` + shims!
+    let t0 = Instant::now();
+    let mut child = Command::new("bash")
+        .args(["-s", "--", "--prefix", pfx.to_str().unwrap()])
+        .env("HOME", &env.home)
+        .env("TMPDIR", &env.home)
+        .env("XDG_CONFIG_HOME", env.home.join(".config"))
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env("ZRG_FIXTURE_DIR", &fixture)
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&fs::read(&script).unwrap())
+        .unwrap();
+    let inst_out = child.wait_with_output().unwrap();
+    let elapsed = t0.elapsed();
+    assert!(
+        inst_out.status.success(),
+        "piped install.sh failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&inst_out.stdout),
+        String::from_utf8_lossy(&inst_out.stderr)
+    );
+    assert!(
+        elapsed < Duration::from_secs(8),
+        "expected 2s .bashrc probe timeout (not 10s hang), took {elapsed:?}"
+    );
+    let inst_stderr = String::from_utf8_lossy(&inst_out.stderr);
+    assert!(
+        inst_stderr.contains("non-UTF-8"),
+        "expected non-UTF-8 warning on stderr:\n{inst_stderr}"
+    );
+    assert!(
+        fs::read_to_string(&claude_settings)
+            .unwrap()
+            .contains("\"USE_BUILTIN_RIPGREP\": \"0\"")
+    );
+
+    let bashrc_wired = fs::read(env.home.join(".bashrc")).unwrap();
+    assert!(
+        bashrc_wired
+            .windows(b"# >>> ZenGrep (zrg) PATH >>>".len())
+            .any(|w| w == b"# >>> ZenGrep (zrg) PATH >>>"),
+        "expected independent ZenGrep block despite zenfind-path block"
+    );
+    assert!(
+        bashrc_wired
+            .windows(b"# >>> zenfind-path >>>".len())
+            .any(|w| w == b"# >>> zenfind-path >>>")
+    );
+    assert!(bashrc_wired.contains(&0xe9), "expected Latin-1 byte preserved");
+
+    // 2. Direct `zrg --unwire-agents` reverses Claude settings (preserving 0600), `.bashrc`,
+    //    `10-zengrep-path.conf` (keeping `99-keep.conf`), and shims!
+    let unwire = Command::new(pfx.join("zrg"))
+        .arg("--unwire-agents")
+        .env("HOME", &env.home)
+        .env("XDG_CONFIG_HOME", env.home.join(".config"))
+        .env("PATH", &no_py_bin)
+        .output()
+        .unwrap();
+    assert!(
+        unwire.status.success(),
+        "unwire failed: {}",
+        String::from_utf8_lossy(&unwire.stderr)
+    );
+    assert_eq!(fs::read_to_string(&claude_settings).unwrap(), orig_claude);
+    assert_eq!(
+        fs::metadata(&claude_settings).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(fs::read(env.home.join(".bashrc")).unwrap(), bashrc_init);
+    assert!(!env_d.join("10-zengrep-path.conf").exists());
+    assert!(env_d.join("99-keep.conf").exists());
+
+    // 3. Re-wire via `zrg --audit-agents --fix` (verifying 2s timeout + fallback env.d),
+    //    plant `~/.local/share/zrg/rg.stock`, then run `install.sh --uninstall` with NO `python3`!
+    let t_fix = Instant::now();
+    let fix_out = Command::new(pfx.join("zrg"))
+        .args(["--audit-agents", "--fix"])
+        .env("HOME", &env.home)
+        .env("XDG_CONFIG_HOME", env.home.join(".config"))
+        .env("PATH", &no_py_bin)
+        .output()
+        .unwrap();
+    assert!(fix_out.status.success());
+    assert!(t_fix.elapsed() < Duration::from_secs(8));
+    assert!(
+        String::from_utf8_lossy(&fix_out.stderr).contains("non-UTF-8"),
+        "expected non-UTF-8 warning from agent_tools.rs"
+    );
+    assert!(
+        fs::read_to_string(env_d.join("10-zengrep-path.conf"))
+            .unwrap()
+            .contains(":${PATH:-/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin}")
+    );
+
+    let share_stock = env.home.join(".local/share/zrg/rg.stock");
+    fs::create_dir_all(share_stock.parent().unwrap()).unwrap();
+    fs::write(&share_stock, b"stock-rg").unwrap();
+
+    let uninst = Command::new(no_py_bin.join("bash"))
+        .arg(&script)
+        .args(["--uninstall", "--prefix", pfx.to_str().unwrap()])
+        .env("HOME", &env.home)
+        .env("TMPDIR", &env.home)
+        .env("XDG_CONFIG_HOME", env.home.join(".config"))
+        .env_remove("XDG_DATA_HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env("PATH", &no_py_bin)
+        .output()
+        .unwrap();
+    assert!(
+        uninst.status.success(),
+        "zero-python uninstall failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&uninst.stdout),
+        String::from_utf8_lossy(&uninst.stderr)
+    );
+    assert!(!pfx.join("zrg").exists());
+    assert!(!pfx.join("zrg-grep-shim").exists());
+    assert!(!share_stock.exists(), "expected rg.stock cleaned on --uninstall");
+    assert_eq!(fs::read_to_string(&claude_settings).unwrap(), orig_claude);
+    assert_eq!(fs::read(env.home.join(".bashrc")).unwrap(), bashrc_init);
+    assert!(!env_d.join("10-zengrep-path.conf").exists());
+    assert!(env_d.join("99-keep.conf").exists());
+}

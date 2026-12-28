@@ -17,9 +17,9 @@ use std::{
     panic::{RefUnwindSafe, UnwindSafe},
 };
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub(crate) use crate::flags::hiargs::WatcherFilterSpec;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use crate::flags::hiargs::{
     PosDirSpec, expand_clean_rel_dir_prefixes,
 };

@@ -121,9 +121,58 @@ pub(crate) fn diag_prog_prefix() -> &'static str {
         .as_str()
 }
 
+#[cfg(unix)]
+static PRE_SIGPIPE_IGN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn capture_pre_rt_sigpipe() {
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut old) == 0
+            && old.sa_sigaction == libc::SIG_IGN
+        {
+            PRE_SIGPIPE_IGN.store(true, Ordering::Relaxed);
+        }
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    target_os = "solaris",
+    target_os = "illumos"
+))]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static PRE_RT_SIGPIPE_INIT: extern "C" fn() = capture_pre_rt_sigpipe;
+
+#[cfg(target_vendor = "apple")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static PRE_RT_SIGPIPE_INIT: extern "C" fn() = capture_pre_rt_sigpipe;
+
+#[inline]
+pub(crate) fn sigpipe_was_ignored() -> bool {
+    #[cfg(unix)]
+    {
+        PRE_SIGPIPE_IGN.load(Ordering::Relaxed)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 pub(crate) fn exit_broken_pipe() -> ! {
     #[cfg(unix)]
     if is_gnu_grep_compat() {
+        if sigpipe_was_ignored() {
+            std::process::exit(2);
+        }
         unsafe {
             let _ = libc::signal(libc::SIGPIPE, libc::SIG_DFL);
             let _ = libc::raise(libc::SIGPIPE);

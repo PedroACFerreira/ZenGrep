@@ -1,10 +1,8 @@
 use std::{
     cell::RefCell,
     collections::{HashMap, HashSet},
-    ffi::OsStr,
-    fs::{self, File},
-    io,
-    os::fd::AsRawFd,
+    ffi::{CStr, OsStr},
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -26,11 +24,12 @@ use super::{
     is_ignore_name, load_index, lock_file_path, push_cstr,
     rel_has_dot_component, zidx_codec,
     zidx_vfs::{
-        self, BuildFlags, BuildMetaCtx, CachedIndexedDirFd, PostingsWriter,
-        SeqPostingsReader, append_aux_pools, current_vfs_coarse_time,
-        finalize_published_index, join_rel, openat_regular_file,
-        push_bounded_err_path, read_at_full, record_ignore_err_path,
-        run_scoped_workers, tmp_artifact_path, write_identity_incremental,
+        self, BuildFlags, BuildMetaCtx, CachedIndexedDirFd, OwnedDirFd,
+        PostingsWriter, RawRootDir, RootDirHandle, SeqPostingsReader,
+        append_aux_pools, current_vfs_coarse_time, finalize_published_index,
+        join_rel, push_bounded_err_path, read_at_full, record_ignore_err_path,
+        run_scoped_workers, tmp_artifact_path, to_slash_rel,
+        write_identity_incremental,
     },
 };
 
@@ -287,7 +286,7 @@ impl ExtractWorkerState {
 
     fn extract_item(
         &mut self,
-        root_fd: libc::c_int,
+        root_raw: RawRootDir<'_>,
         ectx: ExtractCtx<'_>,
         item: &RawFileItem,
         out: &mut PerFileExtracted,
@@ -309,38 +308,42 @@ impl ExtractWorkerState {
             drel.as_bytes()
         });
         self.cstr_scratch.push(0);
+        let Ok(dir_cstr) = CStr::from_bytes_with_nul(&self.cstr_scratch)
+        else {
+            out.set_always_scan();
+            return;
+        };
         let follow_only = (ectx.dir_flags[item.dir_idx as usize]
             & DIR_LEN_FLAG_FOLLOW_ONLY)
             != 0;
-        let dir_fd = match self.dir_cache.open_dir(
-            root_fd,
-            item.dir_idx,
-            self.cstr_scratch.as_ptr().cast(),
-            drel,
-            follow_only,
-        ) {
-            Ok(fd) => fd,
-            Err(_) => {
-                if self.dir_cache.last_errno() != libc::ENOENT {
-                    out.set_always_scan();
-                }
-                return;
+        if self
+            .dir_cache
+            .open_dir(root_raw, item.dir_idx, dir_cstr, drel, follow_only)
+            .is_err()
+        {
+            if !self.dir_cache.last_err_is_not_found() {
+                out.set_always_scan();
             }
-        };
+            return;
+        }
 
         self.cstr_scratch.clear();
         self.cstr_scratch
             .extend_from_slice(item.basename(ectx.raw_names).as_bytes());
         self.cstr_scratch.push(0);
-        let (f, _) = match openat_regular_file(
-            dir_fd,
-            self.cstr_scratch.as_ptr().cast(),
+        let Ok(name_cstr) = CStr::from_bytes_with_nul(&self.cstr_scratch)
+        else {
+            out.set_always_scan();
+            return;
+        };
+        let (f, _) = match self.dir_cache.open_regular_file(
+            name_cstr,
             (item.extra_flags & FILE_FLAG_SYMLINK) != 0,
         ) {
             Ok(Some(pair)) => pair,
             Ok(None) => return,
             Err(e) => {
-                if e.raw_os_error() != Some(libc::ENOENT) {
+                if e.kind() != io::ErrorKind::NotFound {
                     out.set_always_scan();
                 }
                 return;
@@ -351,10 +354,7 @@ impl ExtractWorkerState {
         self.file_buf.resize(target_len, 0);
         let n_read =
             read_at_full(&f, &mut self.file_buf[..target_len], 0).ok();
-        let post_ok = f
-            .metadata()
-            .ok()
-            .is_some_and(|pm| StatStamp::from_meta(&pm) == item.stamp);
+        let post_ok = StatStamp::from_file(&f) == Some(item.stamp);
         drop(f);
         let ts_racy = |sec: i64, nsec: i64, now_s: i64, now_ns: i64| {
             (sec, nsec) >= (now_s, now_ns) || (nsec == 0 && sec >= now_s)
@@ -434,8 +434,8 @@ fn run_batched_extraction<'a>(
     if total == 0 {
         return Ok(());
     }
-    let root_dir = File::open(ectx.canon_root)?;
-    let root_fd = root_dir.as_raw_fd();
+    let root_dir = RootDirHandle::open(ectx.canon_root)?;
+    let root_raw = root_dir.raw();
     let cap = BUILD_BATCH_FILES.min(total);
     let mut slots: Vec<PerFileExtracted> =
         (0..cap).map(|_| PerFileExtracted::default()).collect();
@@ -479,7 +479,7 @@ fn run_batched_extraction<'a>(
                 }
                 for rel_i in off..(off + claim).min(batch_len) {
                     st.extract_item(
-                        root_fd,
+                        root_raw,
                         ectx,
                         refs[rel_i],
                         &mut slot_refs[rel_i].lock().unwrap(),
@@ -968,115 +968,96 @@ fn scan_dir_slice(
     let mut child_rel = String::with_capacity(128);
     for (drel, walk_stamp) in dir_slice {
         let abs_dir = join_rel(canon_root, drel);
-        let dir_file = {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut oo = fs::OpenOptions::new();
-            oo.read(true).custom_flags(
-                libc::O_DIRECTORY
-                    | if !follow_dir_meta && !drel.is_empty() {
-                        libc::O_NOFOLLOW
-                    } else {
-                        0
-                    },
-            );
-            match oo.open(&abs_dir) {
-                Ok(f) => f,
-                Err(e)
-                    if e.kind() == io::ErrorKind::NotFound
-                        || (!follow_dir_meta
-                            && matches!(
-                                e.raw_os_error(),
-                                Some(libc::ENOTDIR | libc::ELOOP)
-                            )) =>
-                {
-                    out.mut_dirs.insert(drel.clone());
-                    continue;
+        let allow_sym = follow_dir_meta || drel.is_empty();
+        let dir_guard = match OwnedDirFd::open_strict_dir(&abs_dir, allow_sym)
+        {
+            Ok(g) => g,
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    || (!follow_dir_meta
+                        && (e.kind() == io::ErrorKind::NotADirectory
+                            || zidx_vfs::is_eloop_err(&e))) =>
+            {
+                out.mut_dirs.insert(drel.clone());
+                continue;
+            }
+            Err(_) => {
+                out.walk_err = true;
+                if out.err_paths.len() < 64 {
+                    out.err_paths.push(abs_dir);
                 }
-                Err(_) => {
-                    out.walk_err = true;
-                    if out.err_paths.len() < 64 {
-                        out.err_paths.push(abs_dir);
-                    }
-                    continue;
-                }
+                continue;
             }
         };
         let (mut dir_has_symlink, mut dir_had_err) = (false, false);
         let (mut dir_sd, mut dir_cand) = (Vec::new(), Vec::new());
-        let iter_res = zidx_vfs::for_each_dir_entry_fd(
-            dir_file.as_raw_fd(),
-            |cname, kind| {
-                let Ok(name_str) = cname.to_str() else {
-                    out.non_utf8 = true;
-                    return std::ops::ControlFlow::Continue::<()>(());
-                };
-                if name_str == ".git" {
-                    if drel.is_empty() {
-                        return std::ops::ControlFlow::Continue(());
-                    }
-                    zidx_codec::collect_nested_git_rel_ignores(
-                        canon_root,
-                        &abs_dir,
-                        drel,
-                        &mut out.ig,
-                    );
+        let iter_res = dir_guard.for_each_entry(|name_res, kind| {
+            let Ok(name_str) = name_res else {
+                out.non_utf8 = true;
+                return std::ops::ControlFlow::Continue::<()>(());
+            };
+            if name_str == ".git" {
+                if drel.is_empty() {
+                    return std::ops::ControlFlow::Continue(());
                 }
-                child_rel.clear();
-                if !drel.is_empty() {
-                    child_rel.push_str(drel);
-                    child_rel.push('/');
-                }
-                child_rel.push_str(name_str);
-                if is_ignore_name(name_str)
-                    && matches!(
-                        kind,
-                        zidx_vfs::DirEntryKind::Regular
-                            | zidx_vfs::DirEntryKind::Symlink
-                    )
-                    && zidx_codec::is_clean_zidx_rel(&child_rel)
-                {
-                    let child_abs = abs_dir.join(name_str);
-                    if let Some(tm) =
-                        fs::metadata(&child_abs).ok().filter(|m| m.is_file())
-                    {
-                        let applied = follow_dir_meta
-                            || matches!(
-                                observed_ignores.get(&child_abs),
-                                Some(Some(_))
-                            );
-                        let st = if applied
-                            || ignore::gitignore::open_safe_ignore_file(
-                                &child_abs,
-                            )
+                zidx_codec::collect_nested_git_rel_ignores(
+                    canon_root,
+                    &abs_dir,
+                    drel,
+                    &mut out.ig,
+                );
+            }
+            child_rel.clear();
+            if !drel.is_empty() {
+                child_rel.push_str(drel);
+                child_rel.push('/');
+            }
+            child_rel.push_str(name_str);
+            if is_ignore_name(name_str)
+                && matches!(
+                    kind,
+                    zidx_vfs::DirEntryKind::Regular
+                        | zidx_vfs::DirEntryKind::Symlink
+                )
+                && zidx_codec::is_clean_zidx_rel(&child_rel)
+            {
+                let child_abs = abs_dir.join(name_str);
+                if let Some(tm_st) = StatStamp::from_regular_path(&child_abs) {
+                    let applied = follow_dir_meta
+                        || matches!(
+                            observed_ignores.get(&child_abs),
+                            Some(Some(_))
+                        );
+                    let st = if applied
+                        || ignore::gitignore::open_safe_ignore_file(&child_abs)
                             .is_err()
-                        {
-                            StatStamp::from_meta(&tm)
-                        } else {
-                            StatStamp::STALE
-                        };
-                        out.ig.push((child_rel.clone(), true, st));
+                    {
+                        tm_st
+                    } else {
+                        StatStamp::STALE
+                    };
+                    out.ig.push((child_rel.clone(), true, st));
+                }
+            }
+            match kind {
+                zidx_vfs::DirEntryKind::Symlink => {
+                    dir_has_symlink = true;
+                    dir_cand.push((child_rel.clone(), true));
+                }
+                zidx_vfs::DirEntryKind::Dir => {
+                    if !visited_dirs_set.contains(child_rel.as_str()) {
+                        dir_sd.push(child_rel.clone());
                     }
                 }
-                match kind {
-                    zidx_vfs::DirEntryKind::Symlink => {
-                        dir_has_symlink = true;
-                        dir_cand.push((child_rel.clone(), true));
+                zidx_vfs::DirEntryKind::Regular => {
+                    if !walked_files.contains(child_rel.as_str()) {
+                        dir_cand.push((child_rel.clone(), false));
                     }
-                    zidx_vfs::DirEntryKind::Dir => {
-                        if !visited_dirs_set.contains(child_rel.as_str()) {
-                            dir_sd.push(child_rel.clone());
-                        }
-                    }
-                    zidx_vfs::DirEntryKind::Regular => {
-                        if !walked_files.contains(child_rel.as_str()) {
-                            dir_cand.push((child_rel.clone(), false));
-                        }
-                    }
-                    zidx_vfs::DirEntryKind::Other => {}
                 }
-                std::ops::ControlFlow::Continue(())
-            },
-        );
+                zidx_vfs::DirEntryKind::Other => {}
+            }
+            std::ops::ControlFlow::Continue(())
+        });
         if let Err(e) = iter_res {
             if e.kind() == io::ErrorKind::NotFound {
                 out.mut_dirs.insert(drel.clone());
@@ -1093,9 +1074,7 @@ fn scan_dir_slice(
         }
         if walk_stamp.ino != 0
             && !dir_had_err
-            && dir_file
-                .metadata()
-                .is_ok_and(|pm| StatStamp::from_meta(&pm) == *walk_stamp)
+            && dir_guard.matches_dir_stamp(walk_stamp, allow_sym)
         {
             out.sd.extend(dir_sd);
             out.cand.extend(dir_cand);
@@ -1227,9 +1206,8 @@ fn walk_repo_entries(
     let (err_ref, non_utf8_ref, walk_err_ref) =
         (&err_paths_mu, &saw_non_utf8, &saw_walk_errors);
 
-    let root_git_before = fs::symlink_metadata(canon_root.join(".git"))
-        .ok()
-        .map(|m| StatStamp::from_meta(&m));
+    let root_git_before =
+        StatStamp::from_path(&canon_root.join(".git"), false).ok();
     let ig_obs_guard = ignore::gitignore::WalkIgnoreObserverGuard::start();
     wb.build_parallel().run(|| {
         let mut local = LocalWalkCollector {
@@ -1254,12 +1232,12 @@ fn walk_repo_entries(
             let Ok(rel) = path.strip_prefix(canon_root) else {
                 return WalkState::Continue;
             };
-            let Some(rel_str) = rel.to_str() else {
+            let Some(rel_str) = to_slash_rel(rel) else {
                 non_utf8_ref.store(true, Ordering::Relaxed);
                 return WalkState::Continue;
             };
-            let meta = match fs::symlink_metadata(path) {
-                Ok(m) => m,
+            let stamp = match StatStamp::from_path(path, false) {
+                Ok(s) => s,
                 Err(e) => {
                     if e.kind() != io::ErrorKind::NotFound {
                         walk_err_ref.store(true, Ordering::Relaxed);
@@ -1271,11 +1249,10 @@ fn walk_repo_entries(
                     return WalkState::Continue;
                 }
             };
-            let stamp = StatStamp::from_meta(&meta);
             if ft.is_dir() {
-                local.dirs.push((rel_str.to_owned(), stamp));
+                local.dirs.push((rel_str.into_owned(), stamp));
             } else if ft.is_file() {
-                local.files.push((rel_str.to_owned(), stamp));
+                local.files.push((rel_str.into_owned(), stamp));
             }
             WalkState::Continue
         })
@@ -1283,10 +1260,9 @@ fn walk_repo_entries(
 
     let observed_ignores = ig_obs_guard.snapshot();
     drop(ig_obs_guard);
-    let root_git_changed = fs::symlink_metadata(canon_root.join(".git"))
-        .ok()
-        .map(|m| StatStamp::from_meta(&m))
-        != root_git_before;
+    let root_git_changed =
+        StatStamp::from_path(&canon_root.join(".git"), false).ok()
+            != root_git_before;
 
     let mut dirs = dirs_mu.into_inner().unwrap();
     let raw_files = files_mu.into_inner().unwrap();
@@ -1329,6 +1305,8 @@ fn prepare_repo_scan(
     canon_root: &Path,
     worker_threads: usize,
 ) -> PreparedRepoScan {
+    let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
+    let canon_root = canon_root_cow.as_ref();
     let pre_walk_root_ext_hash =
         zidx_codec::compute_external_ignore_hash(canon_root);
     let mut ext_ignore_hash = pre_walk_root_ext_hash;
@@ -1337,13 +1315,12 @@ fn prepare_repo_scan(
     let visited_dirs_set: HashSet<String> =
         walked.dirs.iter().map(|(d, _)| d.clone()).collect();
     let mut scan = DirScan::default();
-    match fs::metadata(canon_root.join(".git/info/exclude")) {
-        Ok(m) if m.is_file() => scan.ig.push((
-            ".git/info/exclude".to_owned(),
-            true,
-            StatStamp::from_meta(&m),
-        )),
-        _ => scan.ig.push((
+    match StatStamp::from_regular_path(&join_rel(
+        canon_root,
+        ".git/info/exclude",
+    )) {
+        Some(st) => scan.ig.push((".git/info/exclude".to_owned(), true, st)),
+        None => scan.ig.push((
             ".git/info/exclude".to_owned(),
             false,
             StatStamp::ZERO,
@@ -1433,10 +1410,11 @@ fn prepare_repo_scan(
         let parent_str = srel.rsplit_once('/').map_or("", |(p, _)| p);
         if !visited_dirs_set.contains(parent_str)
             && !follow_only_dir_set.contains(parent_str)
-            && let Ok(pm) = fs::metadata(join_rel(canon_root, parent_str))
+            && let Ok(pst) =
+                StatStamp::from_path(&join_rel(canon_root, parent_str), true)
         {
             follow_only_dir_set.insert(parent_str.to_owned());
-            dirs.push((parent_str.to_owned(), StatStamp::from_meta(&pm)));
+            dirs.push((parent_str.to_owned(), pst));
         }
         sym_files.push((srel, sst));
     }
@@ -1628,6 +1606,8 @@ pub(crate) fn build_index_for_root_opts(
     threads: usize,
     wait_lock: bool,
 ) -> anyhow::Result<()> {
+    let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
+    let canon_root = canon_root_cow.as_ref();
     let dir = cache_dir();
     super::ensure_private_cache_dir(&dir)?;
 

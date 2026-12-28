@@ -125,13 +125,16 @@ pub(crate) struct HiArgs {
     cached_index_targets: std::sync::OnceLock<Option<Vec<IndexTarget>>>,
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) enum PosDirSpec<'a> {
     Single(&'a str),
     Multi(Vec<Vec<u8>>),
 }
 
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(
+    not(any(target_os = "linux", target_os = "macos")),
+    allow(dead_code)
+)]
 #[derive(Default)]
 pub(crate) struct WatcherFilterSpec<'a> {
     pub pos_dir: Option<PosDirSpec<'a>>,
@@ -1100,8 +1103,10 @@ impl HiArgs {
     /// The path terminator when paths print as raw bytes: no terminal
     /// escaping and no `--path-separator` rewrite.
     pub(crate) fn raw_path_terminator(&self) -> Option<u8> {
-        (!self.is_terminal_stdout && self.path_separator.is_none())
-            .then(|| self.path_terminator.unwrap_or(b'\n'))
+        (cfg!(unix)
+            && !self.is_terminal_stdout
+            && self.path_separator.is_none())
+        .then(|| self.path_terminator.unwrap_or(b'\n'))
     }
 
     /// Returns true if the current CLI flags permit chunk-independent
@@ -1843,7 +1848,12 @@ impl HiArgs {
                 return None;
             };
             if meta.is_dir() {
-                let Ok(canon) = std::fs::canonicalize(&resolved) else {
+                #[cfg(any(unix, windows))]
+                let canon_res =
+                    crate::trigram_index::canonicalize_clean(&resolved);
+                #[cfg(not(any(unix, windows)))]
+                let canon_res = std::fs::canonicalize(&resolved);
+                let Ok(canon) = canon_res else {
                     if n > 1 {
                         tel::record_index_miss(tel::MISS_MULTI_OR_FILE);
                     }

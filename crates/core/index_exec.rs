@@ -1,9 +1,8 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
-    ffi::OsStr,
-    fs::{self, File},
-    io,
-    os::{fd::AsRawFd, unix::fs::FileTypeExt},
+    ffi::{CStr, OsStr},
+    fs, io,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -21,14 +20,15 @@ use crate::{
 
 use super::{
     DirWorkSlice, FILE_FLAG_SYMLINK, QueryScope, StatStamp,
-    build_index_for_root_opts, cache_dir, dir_rel_cptr, index_file_path,
+    build_index_for_root_opts, cache_dir, dir_rel_cstr, index_file_path,
     inspect_zidx_header, load_index, promote_to_enclosing_git_root,
     rel_has_dot_component, should_trigger_async_refresh,
     spawn_background_index_build,
     zidx_scope::{is_rel_or_descendant, truncate_path},
     zidx_vfs::{
-        CachedIndexedDirFd, is_zrg_cache_artifact_name, openat_regular_file,
-        openat_regular_rel_nosym, run_cloned_workers, visit_ignore_err_paths,
+        CachedIndexedDirFd, RawRootDir, RootDirHandle, is_eloop_err,
+        is_zrg_cache_artifact_name, open_root_regular_rel_nosym,
+        run_cloned_workers, to_slash_rel, visit_ignore_err_paths,
     },
 };
 
@@ -62,8 +62,8 @@ fn insert_ancestors(
 }
 
 #[inline]
-fn rel_utf8<'p>(root: &Path, path: &'p Path) -> Option<&'p str> {
-    path.strip_prefix(root).ok().and_then(Path::to_str)
+fn rel_utf8<'p>(root: &Path, path: &'p Path) -> Option<Cow<'p, str>> {
+    path.strip_prefix(root).ok().and_then(to_slash_rel)
 }
 
 pub(super) fn build_repo_ignore_walk(
@@ -119,9 +119,9 @@ pub(super) fn collect_whitelisted_dot_entries<'a>(
             return false;
         };
         if dent.file_type().is_some_and(|ft| ft.is_dir()) {
-            dot_ancestors.contains(rel_s)
+            dot_ancestors.contains(rel_s.as_ref())
         } else {
-            rel_has_dot_component(rel_s)
+            rel_has_dot_component(&rel_s)
         }
     });
 
@@ -137,9 +137,9 @@ pub(super) fn collect_whitelisted_dot_entries<'a>(
         };
         let Some(ft) = dent.file_type() else { continue };
         if ft.is_dir() {
-            wl_dirs.insert(rel_s.to_owned());
+            wl_dirs.insert(rel_s.into_owned());
         } else if ft.is_file() {
-            wl_files.insert(rel_s.to_owned());
+            wl_files.insert(rel_s.into_owned());
         }
     }
     (wl_dirs, wl_files)
@@ -189,7 +189,7 @@ pub(super) fn inspect_repo_symlinks(
             && if dent.path_is_symlink() {
                 sym_parents_flt.contains(par)
             } else {
-                ancestor_dirs.contains(rel_s)
+                ancestor_dirs.contains(rel_s.as_ref())
             }
     });
 
@@ -234,10 +234,8 @@ pub(super) fn inspect_repo_symlinks(
                 });
                 if let Some(ep) = err_path
                     .and_then(|p| {
-                        p.strip_prefix(canon_root)
-                            .ok()?
-                            .to_str()
-                            .map(str::to_owned)
+                        to_slash_rel(p.strip_prefix(canon_root).ok()?)
+                            .map(Cow::into_owned)
                     })
                     .and_then(|rs| find_parent(&rs, &roots))
                 {
@@ -254,10 +252,11 @@ pub(super) fn inspect_repo_symlinks(
             continue;
         }
         let Ok(rel) = dent.path().strip_prefix(canon_root) else { continue };
-        let Some(rel_s) = rel.to_str() else {
+        let Some(rel_cow) = to_slash_rel(rel) else {
             outcome.unsafe_parent_dirs.extend(symlink_parents.iter().cloned());
             continue;
         };
+        let rel_s = rel_cow.as_ref();
         if dent.path_is_symlink()
             && sym_parents_arc
                 .contains(rel_s.rsplit_once('/').map_or("", |(p, _)| p))
@@ -277,11 +276,10 @@ pub(super) fn inspect_repo_symlinks(
             continue;
         }
         let Some(ft) = dent.file_type() else { continue };
-        let Ok(meta) = fs::metadata(dent.path()) else {
+        let Ok(stamp) = StatStamp::from_path(dent.path(), true) else {
             acc.had_err = true;
             continue;
         };
-        let stamp = StatStamp::from_meta(&meta);
         if ft.is_dir() {
             if rel_s == top_sym.as_str() {
                 acc.top_sym_dirs.push((rel_s.to_owned(), stamp));
@@ -346,19 +344,20 @@ pub(super) fn verify_genuinely_ignored_candidates(
         };
         if has_follow_dirs
             && dent.path_is_symlink()
-            && !follow_arc.contains(rel_str)
+            && !follow_arc.contains(rel_str.as_ref())
         {
             return false;
         }
-        ancestors.contains(rel_str) || targets_flt.contains(rel_str)
+        ancestors.contains(rel_str.as_ref())
+            || targets_flt.contains(rel_str.as_ref())
     });
 
     let mut non_ignored = HashSet::new();
     for dent in wb.build().flatten() {
         if let Some(rel_str) = rel_utf8(canon_root, dent.path())
-            .filter(|s| targets_arc.contains(*s))
+            .filter(|s| targets_arc.contains(s.as_ref()))
         {
-            non_ignored.insert(rel_str.to_owned());
+            non_ignored.insert(rel_str.into_owned());
         }
     }
 
@@ -409,11 +408,12 @@ pub(super) fn slice_has_unexcluded_file(
 
 #[inline]
 fn is_transient_implicit_err(err: &io::Error) -> bool {
-    err.kind() == io::ErrorKind::NotFound
-        || matches!(
-            err.raw_os_error(),
-            Some(libc::EISDIR | libc::ELOOP | libc::ENOTDIR)
-        )
+    matches!(
+        err.kind(),
+        io::ErrorKind::NotFound
+            | io::ErrorKind::IsADirectory
+            | io::ErrorKind::NotADirectory
+    ) || is_eloop_err(err)
 }
 
 fn flush_worker_buffer(
@@ -491,7 +491,6 @@ struct FusedWorkerState {
     pruned_searches: u64,
     pruned_bytes: u64,
     disp_buf: PathBuf,
-    fst: std::mem::MaybeUninit<libc::stat>,
     dir_cache: CachedIndexedDirFd,
 }
 
@@ -504,7 +503,6 @@ impl FusedWorkerState {
             pruned_searches: 0,
             pruned_bytes: 0,
             disp_buf: PathBuf::with_capacity(256),
-            fst: std::mem::MaybeUninit::uninit(),
             dir_cache: CachedIndexedDirFd::new(),
         }
     }
@@ -512,8 +510,7 @@ impl FusedWorkerState {
     #[allow(clippy::too_many_arguments)]
     fn search_one_candidate(
         &mut self,
-        dir_fd: libc::c_int,
-        name_cptr: *const libc::c_char,
+        name_cstr: &CStr,
         is_sym: bool,
         frec_size: u64,
         max_fs: Option<u64>,
@@ -524,16 +521,17 @@ impl FusedWorkerState {
         stop: &AtomicBool,
     ) -> bool {
         let (file, fmeta) =
-            match openat_regular_file(dir_fd, name_cptr, is_sym) {
+            match self.dir_cache.open_regular_file(name_cstr, is_sym) {
                 Ok(Some(pair)) => pair,
                 Ok(None) => {
                     self.muts += 1;
                     return true;
                 }
                 Err(open_err) => {
-                    if open_err.kind() != io::ErrorKind::NotFound
-                        && open_err.raw_os_error() != Some(libc::EISDIR)
-                    {
+                    if !matches!(
+                        open_err.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::IsADirectory
+                    ) {
                         err_message!(
                             "{}: {}",
                             messages::stderr_path(&self.disp_buf).display(),
@@ -569,7 +567,7 @@ impl FusedWorkerState {
                     *locked.lock().unwrap() += res.stats().unwrap();
                 }
             }
-            Err(err) if err.raw_os_error() == Some(libc::EISDIR) => {
+            Err(err) if err.kind() == io::ErrorKind::IsADirectory => {
                 self.muts += 1;
                 return true;
             }
@@ -605,7 +603,7 @@ impl FusedWorkerState {
     fn process_slice(
         &mut self,
         qsc: &QueryScope<'_>,
-        root_fd: libc::c_int,
+        root_raw: RawRootDir<'_>,
         sl: DirWorkSlice,
         candidate_bits: &[u64],
         hidden_excluded_bits: Option<&[u64]>,
@@ -636,38 +634,35 @@ impl FusedWorkerState {
                 return;
             }
         };
-        let Some(dir_cptr) = dir_rel_cptr(idx, drec) else {
+        let Some(dir_cstr) = dir_rel_cstr(idx, drec) else {
             self.dir_cache.reset();
             return;
         };
-        let dir_fd = match self.dir_cache.open_dir(
-            root_fd,
+        if let Err(first_err) = self.dir_cache.open_dir(
+            root_raw,
             sl.dir_idx,
-            dir_cptr,
+            dir_cstr,
             dir_rel,
             drec.is_follow_only(),
         ) {
-            Ok(fd) => fd,
-            Err(first_err) => {
-                if let Some(open_err) = first_err
-                    && open_err.kind() != io::ErrorKind::NotFound
-                    && !matches!(
-                        open_err.raw_os_error(),
-                        Some(libc::ENOTDIR | libc::ELOOP)
-                    )
-                    && reported_bad_dirs.lock().unwrap().insert(sl.dir_idx)
-                {
-                    let disp_dir = qsc.display_path(local_dir_rel);
-                    err_message!(
-                        "{}: {}",
-                        messages::stderr_path(&disp_dir).display(),
-                        open_err
-                    );
-                }
-                self.muts += (sl.file_end - sl.file_start) as usize;
-                return;
+            if let Some(open_err) = first_err
+                && !matches!(
+                    open_err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                )
+                && !is_eloop_err(&open_err)
+                && reported_bad_dirs.lock().unwrap().insert(sl.dir_idx)
+            {
+                let disp_dir = qsc.display_path(local_dir_rel);
+                err_message!(
+                    "{}: {}",
+                    messages::stderr_path(&disp_dir).display(),
+                    open_err
+                );
             }
-        };
+            self.muts += (sl.file_end - sl.file_start) as usize;
+            return;
+        }
 
         let mut dir_base_len: Option<usize> = None;
 
@@ -677,6 +672,7 @@ impl FusedWorkerState {
         };
         let (max_fs, can_batch) =
             (args.max_filesize(), args.can_batch_buffer_writes());
+        let batch_hint = drec.num_files as usize;
 
         for (fid, frec) in (sl.file_start as usize..).zip(recs) {
             if stop.load(Ordering::Relaxed) {
@@ -688,29 +684,21 @@ impl FusedWorkerState {
                 continue;
             }
             let is_sym = (frec.flags & FILE_FLAG_SYMLINK) != 0;
-            let Some(name_cptr) = idx.rec_basename_cstr(frec) else {
+            let Some(name_cstr) = idx.rec_basename_cstr(frec) else {
                 continue;
             };
             if (candidate_bits[fid >> 6] & (1u64 << (fid & 63))) == 0 {
-                let flags = if is_sym { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-                if unsafe {
-                    libc::fstatat(
-                        dir_fd,
-                        name_cptr,
-                        self.fst.as_mut_ptr(),
-                        flags,
-                    )
-                } != 0
-                {
+                let Ok(st) =
+                    self.dir_cache.stat_file(name_cstr, is_sym, batch_hint)
+                else {
+                    self.muts += 1;
+                    continue;
+                };
+                if !st.is_reg() {
                     self.muts += 1;
                     continue;
                 }
-                let st_ref = unsafe { self.fst.assume_init_ref() };
-                if (st_ref.st_mode & libc::S_IFMT) != libc::S_IFREG {
-                    self.muts += 1;
-                    continue;
-                }
-                if frec.matches_libc_file(st_ref) {
+                if frec.matches_vfs_file(&st) {
                     if (stats.is_some() || self.eligible == 0)
                         && max_fs.is_none_or(|lim| frec.size <= lim)
                     {
@@ -723,9 +711,7 @@ impl FusedWorkerState {
                     continue;
                 }
                 self.muts += 1;
-                if max_fs
-                    .is_some_and(|lim| (st_ref.st_size.max(0) as u64) > lim)
-                {
+                if max_fs.is_some_and(|lim| st.size() > lim) {
                     continue;
                 }
             }
@@ -738,8 +724,8 @@ impl FusedWorkerState {
             self.disp_buf.push(name_str);
 
             let keep_going = self.search_one_candidate(
-                dir_fd, name_cptr, is_sym, frec.size, max_fs, can_batch,
-                bufwtr, worker, stats, stop,
+                name_cstr, is_sym, frec.size, max_fs, can_batch, bufwtr,
+                worker, stats, stop,
             );
             truncate_path(&mut self.disp_buf, base_len);
             if !keep_going {
@@ -753,7 +739,7 @@ pub(super) fn execute_fused_dirfd_search(
     qsc: &QueryScope<'_>,
     mode: SearchMode,
     matcher: PatternMatcher,
-    root_fd: libc::c_int,
+    root_raw: RawRootDir<'_>,
     slices: &[DirWorkSlice],
     candidate_bits: &[u64],
     hidden_excluded_bits: Option<&[u64]>,
@@ -794,7 +780,7 @@ pub(super) fn execute_fused_dirfd_search(
                     }
                     st.process_slice(
                         qsc,
-                        root_fd,
+                        root_raw,
                         sl,
                         candidate_bits,
                         hidden_excluded_bits,
@@ -853,19 +839,19 @@ pub(super) fn execute_fused_dirfd_search(
 }
 
 pub(super) type CandidatePathEntry =
-    (PathBuf, Option<(Arc<File>, String)>, bool);
+    (PathBuf, Option<(Arc<RootDirHandle>, String)>, bool);
 
 fn search_candidate_entry<W: termcolor::WriteColor + Send + 'static>(
     worker: &mut crate::search::SearchWorker<W>,
     path: &Path,
-    nofollow_target: &Option<(Arc<File>, String)>,
+    nofollow_target: &Option<(Arc<RootDirHandle>, String)>,
     is_explicit: bool,
     on_stats: impl FnOnce(&grep::printer::Stats),
 ) -> Option<bool> {
     let res = if is_explicit {
         worker.search_explicit_path(path)
     } else if let Some((ref root_dir_f, ref rel)) = *nofollow_target {
-        openat_regular_rel_nosym(root_dir_f.as_raw_fd(), rel).and_then(
+        open_root_regular_rel_nosym(root_dir_f.raw(), rel).and_then(
             |(file, len)| {
                 worker.search_open_implicit_file(path, &file, Some(len))
             },
@@ -1068,6 +1054,19 @@ pub(super) fn execute_candidate_search(
     Ok(matched.load(Ordering::Relaxed))
 }
 
+#[inline]
+fn is_removable_cache_entry(ft: &fs::FileType) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileTypeExt;
+        ft.is_file() || ft.is_socket()
+    }
+    #[cfg(not(unix))]
+    {
+        ft.is_file()
+    }
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn clear_cache() -> anyhow::Result<String> {
@@ -1088,7 +1087,7 @@ pub(crate) fn clear_cache() -> anyhow::Result<String> {
             continue;
         }
         let Ok(ft) = entry.file_type() else { continue };
-        if !ft.is_file() && !ft.is_socket() {
+        if !is_removable_cache_entry(&ft) {
             continue;
         }
         let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1241,7 +1240,9 @@ fn status_report_inner(
         }
     }
 
-    if let Some(canon) = target_root.and_then(|r| fs::canonicalize(r).ok()) {
+    if let Some(canon) =
+        target_root.and_then(|r| super::canonicalize_clean(r).ok())
+    {
         let build_root = promote_to_enclosing_git_root(&canon);
         let disp_root = format_report_path(&build_root, redact_for_doctor);
         let idx_path = index_file_path(&build_root);
@@ -1286,7 +1287,7 @@ pub(crate) fn warm_roots_report(
     let mut out = String::new();
     let mut seen = HashSet::new();
     for raw_root in roots {
-        let canon = fs::canonicalize(raw_root)?;
+        let canon = super::canonicalize_clean(raw_root)?;
         if crate::safety_guard::is_umbrella_dir(&canon) {
             crate::safety_guard::check_bounded_discovery(
                 std::slice::from_ref(&canon),

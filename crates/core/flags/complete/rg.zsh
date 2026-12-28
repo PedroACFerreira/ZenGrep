@@ -385,6 +385,8 @@ _zrg() {
     '--audit-agents[alias for --zrg-audit-agents]'
     '--fix[with --audit-agents, back up unwired agent rg binaries and route to zrg]'
     '--zrg-fix[alias for --fix]'
+    '(: *)--zrg-unwire-agents[revert coding-agent and shell wiring applied by ZenGrep]'
+    '(: *)--unwire-agents[alias for --zrg-unwire-agents]'
     '(: *)--zrg-bench[benchmark zrg vs stock ripgrep on a local repo]'
     '(: *)--bench[alias for --zrg-bench]'
     '(: *)--zrg-telemetry=[toggle or inspect opt-in local timing]:mode:(on off status scrub)'

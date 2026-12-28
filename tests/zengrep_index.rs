@@ -10,7 +10,9 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Command, Output};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::SystemTime;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::util::{TestEnv, init_git_stub, write_tree};
 

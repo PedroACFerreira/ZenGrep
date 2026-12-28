@@ -409,6 +409,198 @@ fn log_passthrough(prog: &str, reason: &str) {
     );
 }
 
+#[cfg(unix)]
+static PRE_RT_FLAGS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[cfg(unix)]
+extern "C" fn capture_pre_rt_stdio() {
+    use std::sync::atomic::Ordering;
+    let mut bits = 0u8;
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut old) == 0
+            && old.sa_sigaction == libc::SIG_IGN
+        {
+            bits |= 0b001;
+        }
+        if libc::fcntl(libc::STDIN_FILENO, libc::F_GETFD) < 0 {
+            bits |= 0b010;
+        }
+        if libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFD) < 0 {
+            bits |= 0b100;
+        }
+    }
+    if bits != 0 {
+        PRE_RT_FLAGS.store(bits, Ordering::Relaxed);
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "freebsd",
+    target_os = "netbsd",
+    target_os = "openbsd",
+    target_os = "dragonfly",
+    target_os = "solaris",
+    target_os = "illumos"
+))]
+#[used]
+#[unsafe(link_section = ".init_array")]
+static PRE_RT_STDIO_INIT: extern "C" fn() = capture_pre_rt_stdio;
+
+#[cfg(target_vendor = "apple")]
+#[used]
+#[unsafe(link_section = "__DATA,__mod_init_func")]
+static PRE_RT_STDIO_INIT: extern "C" fn() = capture_pre_rt_stdio;
+
+#[cfg(unix)]
+fn has_closed_stdio_fd() -> bool {
+    let bits = PRE_RT_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    (bits & 0b110) != 0
+        || unsafe {
+            libc::fcntl(libc::STDIN_FILENO, libc::F_GETFD) < 0
+                || libc::fcntl(libc::STDOUT_FILENO, libc::F_GETFD) < 0
+        }
+}
+
+#[cfg(windows)]
+mod win_stdio {
+    use std::fs::OpenOptions;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::Path;
+
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const STD_OUTPUT_HANDLE: u32 = -11i32 as u32;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const FILE_TYPE_DISK: u32 = 0x0001;
+    const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x0010;
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct ByHandleFileInfo {
+        attrs: u32,
+        creation: [u32; 2],
+        access: [u32; 2],
+        write: [u32; 2],
+        vol: u32,
+        size_hi: u32,
+        size_lo: u32,
+        links: u32,
+        idx_hi: u32,
+        idx_lo: u32,
+    }
+
+    unsafe extern "system" {
+        fn GetStdHandle(nStdHandle: u32) -> isize;
+        fn GetFileType(hFile: isize) -> u32;
+        fn GetFileInformationByHandle(hFile: isize, lpInfo: *mut ByHandleFileInfo) -> i32;
+    }
+
+    fn disk_std_handle(which: u32) -> Option<isize> {
+        let h = unsafe { GetStdHandle(which) };
+        (h != 0 && h != INVALID_HANDLE_VALUE && unsafe { GetFileType(h) } == FILE_TYPE_DISK)
+            .then_some(h)
+    }
+
+    fn handle_info(h: isize) -> Option<(u32, u64, bool)> {
+        let mut info = ByHandleFileInfo::default();
+        (unsafe { GetFileInformationByHandle(h, &mut info) } != 0).then(|| {
+            let fid = (u64::from(info.idx_hi) << 32) | u64::from(info.idx_lo);
+            (info.vol, fid, (info.attrs & FILE_ATTRIBUTE_DIRECTORY) != 0)
+        })
+    }
+
+    pub(super) fn stdin_is_seekable_reg_file() -> bool {
+        disk_std_handle(STD_INPUT_HANDLE).is_some()
+    }
+
+    pub(super) fn check_stdout_collision(
+        paths: &[String],
+        recursive: bool,
+        follow_symlinks: bool,
+    ) -> Result<(), Option<&'static str>> {
+        let Some(out_h) = disk_std_handle(STD_OUTPUT_HANDLE) else {
+            return Ok(());
+        };
+        let out_id = handle_info(out_h).map(|(v, id, _)| (v, id));
+        for p in paths {
+            if p == "-" {
+                if let Some(in_h) = disk_std_handle(STD_INPUT_HANDLE)
+                    && let Some(oid) = out_id
+                    && handle_info(in_h).map(|(v, id, _)| (v, id)) == Some(oid)
+                {
+                    return Err(Some("stdout_same_as_input"));
+                }
+            } else if let Ok(f) = OpenOptions::new()
+                .access_mode(0)
+                .share_mode(7)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(Path::new(p))
+                && let Some((vol, fid, is_dir)) = handle_info(f.as_raw_handle() as isize)
+            {
+                if !is_dir && out_id == Some((vol, fid)) {
+                    return Err(Some("stdout_same_as_input"));
+                }
+                if recursive
+                    && is_dir
+                    && (follow_symlinks || out_id.is_none_or(|(ov, _)| ov == vol))
+                {
+                    return Err(Some("stdout_reg_during_recursive"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+fn check_stdout_collision(
+    paths: &[String],
+    recursive: bool,
+    follow_symlinks: bool,
+) -> Result<(), Option<&'static str>> {
+    let mut out_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(libc::STDOUT_FILENO, &mut out_st) } != 0
+        || (out_st.st_mode & libc::S_IFMT) != libc::S_IFREG
+    {
+        return Ok(());
+    }
+    let (out_dev, out_ino) = (out_st.st_dev as u64, out_st.st_ino as u64);
+    for p in paths {
+        if p == "-" {
+            let mut in_st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(libc::STDIN_FILENO, &mut in_st) } == 0
+                && (in_st.st_dev as u64, in_st.st_ino as u64) == (out_dev, out_ino)
+            {
+                return Err(Some("stdout_same_as_input"));
+            }
+        } else if let Ok(md) = fs::metadata(p) {
+            if (md.dev(), md.ino()) == (out_dev, out_ino) {
+                return Err(Some("stdout_same_as_input"));
+            }
+            if recursive && md.is_dir() && (follow_symlinks || md.dev() == out_dev) {
+                let proven_outside = !follow_symlinks
+                    && out_st.st_nlink == 1
+                    && fs::read_link("/proc/self/fd/1")
+                        .ok()
+                        .filter(|op| {
+                            op.is_absolute()
+                                && !op.as_os_str().as_encoded_bytes().ends_with(b" (deleted)")
+                        })
+                        .zip(fs::canonicalize(p).ok())
+                        .is_some_and(|(op, dc)| !op.starts_with(&dc));
+                if !proven_outside {
+                    return Err(Some("stdout_reg_during_recursive"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Like `eprintln!`, which would panic (losing the exit code) when stderr cannot be written.
 fn report(msg: std::fmt::Arguments<'_>) {
     let _ = writeln!(std::io::stderr(), "{msg}");
@@ -417,6 +609,22 @@ fn report(msg: std::fmt::Arguments<'_>) {
 fn run_cmd_or<R>(mut cmd: Command, bin: &Path, on_fail: impl FnOnce() -> R) -> R {
     #[cfg(unix)]
     {
+        let flags = PRE_RT_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            cmd.pre_exec(move || {
+                libc::signal(
+                    libc::SIGPIPE,
+                    if (flags & 0b001) != 0 { libc::SIG_IGN } else { libc::SIG_DFL },
+                );
+                if (flags & 0b010) != 0 {
+                    libc::close(libc::STDIN_FILENO);
+                }
+                if (flags & 0b100) != 0 {
+                    libc::close(libc::STDOUT_FILENO);
+                }
+                Ok(())
+            });
+        }
         let err = cmd.exec();
         report(format_args!("zrg-grep-shim failed to exec {}: {err}", bin.display()));
         on_fail()
@@ -1172,13 +1380,14 @@ fn translate_to_zrg(
     prog: &str,
     raw_args: &[OsString],
 ) -> Result<TranslatedZrg, Option<&'static str>> {
-    translate_to_zrg_with(prog, raw_args, || false)
+    translate_to_zrg_with(prog, raw_args, false, || false)
 }
 
 fn translate_to_zrg_with(
     prog: &str,
     raw_args: &[OsString],
-    can_bail_tiny: impl FnOnce() -> bool,
+    check_stdio: bool,
+    mut stdin_is_tty: impl FnMut() -> bool,
 ) -> Result<TranslatedZrg, Option<&'static str>> {
     macro_rules! bail_if {
         ($cond:expr, $reason:expr) => {
@@ -1291,11 +1500,19 @@ fn translate_to_zrg_with(
     }
     let implicit_cwd = opts.operands.is_empty() && opts.recursive;
     let raw_paths: Vec<String> = if opts.operands.is_empty() {
-        bail_if!(!opts.recursive, None);
-        vec![".".to_owned()]
+        if opts.recursive {
+            vec![".".to_owned()]
+        } else {
+            bail_if!(stdin_is_tty(), Some("interactive_tty_stdin"));
+            vec!["-".to_owned()]
+        }
     } else {
         opts.operands
     };
+    bail_if!(
+        raw_paths.iter().filter(|p| p.as_str() == "-").count() > 1,
+        Some("duplicate_stdin_operand")
+    );
 
     let need_sequential_walk =
         has_context || opts.line_buffered || (opts.quiet && raw_paths.len() > 1);
@@ -1312,22 +1529,41 @@ fn translate_to_zrg_with(
     );
 
     let mut paths = Vec::with_capacity(raw_paths.len());
-    let mut reg_lens = Vec::with_capacity(raw_paths.len());
     let mut first_is_dir = false;
     for (idx, p) in raw_paths.into_iter().enumerate() {
         bail_if!(p == "/dev/null", None);
         bail_if!(
-            p == "-"
-                || ["/proc", "/sys", "/dev"]
-                    .iter()
-                    .any(|sys| p == *sys || p.strip_prefix(sys).is_some_and(|r| r.starts_with('/'))),
-            Some("proc_sys_dev_or_stdin")
+            ["/proc", "/sys", "/dev"]
+                .iter()
+                .any(|sys| p == *sys || p.strip_prefix(sys).is_some_and(|r| r.starts_with('/'))),
+            Some("proc_sys_or_dev")
         );
-        let (is_dir, reg_len) = match fs::symlink_metadata(&p) {
-            Ok(m) if m.file_type().is_symlink() => (Path::new(&p).is_dir(), None),
-            Ok(m) if m.is_dir() => (true, None),
-            Ok(m) if m.is_file() => (false, Some(m.len())),
-            _ => (false, None),
+        let is_dir = if p == "-" {
+            bail_if!(stdin_is_tty(), Some("interactive_tty_stdin"));
+            if check_stdio
+                && (opts.quiet
+                    || opts.files_with_matches
+                    || opts.nums[NumSlot::MaxCount as usize].is_some())
+            {
+                #[cfg(unix)]
+                let seekable_reg = unsafe {
+                    let mut st: libc::stat = std::mem::zeroed();
+                    libc::fstat(libc::STDIN_FILENO, &mut st) == 0
+                        && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+                };
+                #[cfg(windows)]
+                let seekable_reg = win_stdio::stdin_is_seekable_reg_file();
+                #[cfg(not(any(unix, windows)))]
+                let seekable_reg = false;
+                bail_if!(seekable_reg, Some("seekable_stdin_early_stop"));
+            }
+            false
+        } else {
+            match fs::symlink_metadata(&p) {
+                Ok(m) if m.file_type().is_symlink() => Path::new(&p).is_dir(),
+                Ok(m) => m.is_dir(),
+                Err(_) => false,
+            }
         };
         bail_if!(!opts.recursive && is_dir, Some("non_recursive_dir"));
         bail_if!(
@@ -1351,7 +1587,6 @@ fn translate_to_zrg_with(
         if idx == 0 {
             first_is_dir = is_dir;
         }
-        reg_lens.push(reg_len);
         paths.push(if opts.recursive && is_dir && p.ends_with("//") {
             let t = p.trim_end_matches('/');
             if t.is_empty() { "/".to_owned() } else { format!("{t}/") }
@@ -1359,16 +1594,12 @@ fn translate_to_zrg_with(
             p
         });
     }
-
-    let prefer_real_grep_tiny = !opts.recursive
-        && !(opts.only_matching && opts.word_regexp)
-        && flavor != RegexFlavor::Pcre2
-        && (1..=2).contains(&reg_lens.len())
-        && reg_lens
-            .iter()
-            .try_fold(0u64, |acc, &len| acc.checked_add(len?).filter(|&n| n <= 256 * 1024))
-            .is_some();
-    bail_if!(prefer_real_grep_tiny && can_bail_tiny(), Some("tiny_file_fastpath"));
+    if check_stdio {
+        #[cfg(unix)]
+        check_stdout_collision(&paths, opts.recursive, opts.follow_symlinks)?;
+        #[cfg(windows)]
+        win_stdio::check_stdout_collision(&paths, opts.recursive, opts.follow_symlinks)?;
+    }
 
     let first_env =
         |vars: &[&str]| vars.iter().find_map(|k| env::var_os(k).filter(|v| !v.is_empty()));
@@ -1631,13 +1862,17 @@ fn main() {
     let mut get_real_grep = || -> Option<PathBuf> {
         cached_rg.get_or_insert_with(|| resolve_real_grep(prog, self_id.as_ref())).clone()
     };
-    let translated = translate_to_zrg_with(prog, &raw_args, || {
-        env::var_os("ZRG_FORCE_SHIM_ZRG").is_none() && get_real_grep().is_some()
-    });
     let mut delegate = |reason: Option<&str>| -> ! {
         let rg = get_real_grep();
         exec_real_grep(rg.as_deref(), prog, &argv0, &raw_args, reason)
     };
+    #[cfg(unix)]
+    if has_closed_stdio_fd() {
+        delegate(Some("closed_stdio_fd"));
+    }
+    let translated = translate_to_zrg_with(prog, &raw_args, true, || {
+        std::io::IsTerminal::is_terminal(&std::io::stdin())
+    });
 
     let tx = match translated {
         Ok(tx) => tx,
@@ -1759,9 +1994,24 @@ mod tests {
             &["-rq", "-m1", "needle", "."][..],
             &["-q", "-m2", "needle", "Cargo.toml"][..],
             &["-r", "-m2", "needle", "."][..],
+            &["needle"][..],
+            &["-n", "-E", "needle|hay", "-"][..],
+            &["needle", "Cargo.toml"][..],
         ] {
             assert!(translate_to_zrg("grep", &to_args(native)).is_ok(), "{native:?}");
         }
+        assert_eq!(
+            translate_to_zrg_with("grep", &to_args(&["needle"]), false, || true).unwrap_err(),
+            Some("interactive_tty_stdin")
+        );
+        assert_eq!(
+            translate_to_zrg_with("grep", &to_args(&["needle", "-"]), false, || true).unwrap_err(),
+            Some("interactive_tty_stdin")
+        );
+        assert_eq!(
+            translate_to_zrg("grep", &to_args(&["needle", "-", "-"])).unwrap_err(),
+            Some("duplicate_stdin_operand")
+        );
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStrExt;

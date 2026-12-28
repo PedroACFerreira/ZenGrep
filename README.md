@@ -38,7 +38,7 @@ zrg (ZenGrep) is [ripgrep](https://github.com/BurntSushi/ripgrep) 16 with a memo
 curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.sh | bash
 ```
 
-This installs `zrg` into `~/.local/bin` (along with its man page and shell completions under `~/.local/share`) without touching `rg`, `grep` or any coding-agent settings. Make sure `~/.local/bin` is on your `PATH`.
+This installs `zrg` and `zrg-grep-shim` into `~/.local/bin` (along with the man page and shell completions under `~/.local/share`), wires `rg`, `grep`, `egrep` and `fgrep` with `.stock` backups, configures your installed coding agents, and prepends `~/.local/bin` for non-interactive shells and SSH pipelines. Pass `--mode side-by-side --agents none` if you only want `zrg` installed without touching `rg`, `grep` or agent configs, and `--uninstall` to undo everything cleanly.
 
 On Windows (x86_64 or ARM64), run this in PowerShell:
 
@@ -46,7 +46,7 @@ On Windows (x86_64 or ARM64), run this in PowerShell:
 irm https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.ps1 | iex
 ```
 
-It installs `zrg.exe` into `%USERPROFILE%\.local\bin`, adds that folder to your user `PATH` and sets up tab completion. To also replace `rg`, run `scripts\install.ps1 -Mode rg-alias` from a clone (or `install.ps1` from an extracted release); `-Uninstall` undoes everything.
+It installs `zrg.exe`, `rg.exe` and the `grep.exe` / `egrep.exe` / `fgrep.exe` shims into `%USERPROFILE%\.local\bin`, adds that folder to your user `PATH`, wires detected coding agents, and sets up tab completion. Pass `-Mode side-by-side` to leave `rg` and `grep` untouched, or `-Uninstall` to undo everything.
 
 Other ways to get it:
 
@@ -68,12 +68,12 @@ zrg --audit-agents         # check Claude Code, Cursor, Codex, Antigravity, Grok
 zrg --audit-agents --fix   # route unwired agents to zrg
 ```
 
-For Claude Code, `--fix` sets `USE_BUILTIN_RIPGREP=0` in `~/.claude/settings.json` once `rg` resolves to `zrg` (linking `<zrg-dir>/rg -> zrg` and prepending that directory to `env.PATH` when needed) and keeps a backup as `settings.json.zrg-bak`. For Codex, Cursor's agent, Grok CLI and OpenCode, it swaps each bundled `rg` for a link to `zrg` and keeps the original next to it as `rg.stock` (and does the same if a user-local Antigravity install carries a bundled copy). Antigravity (`agy`) also picks up the `rg` and `grep` links in `~/.local/bin` once that folder is on your `PATH`. If an agent update brings its own binary back, run `--fix` again.
+For Claude Code, `--fix` sets `USE_BUILTIN_RIPGREP=0` in `~/.claude/settings.json` once `rg` resolves to `zrg`, links `<zrg-dir>/rg -> zrg` and `<zrg-dir>/{grep,egrep,fgrep} -> zrg-grep-shim` (preserving any prior binary as `.stock`), prepends `<zrg-dir>` to `env.PATH` (and non-interactive `~/.bashrc` on Unix when needed), and keeps a backup as `settings.json.zrg-bak`. For Codex, Cursor's agent, Grok CLI and OpenCode (across Linux, macOS and Windows), it swaps each bundled `rg` for `zrg` and keeps the original next to it as `rg.stock` (and does the same if a user-local Antigravity install carries a bundled copy). Antigravity (`agy`) also picks up the `rg` and `grep` links in `~/.local/bin`. If an agent update brings its own binary back, run `--fix` again.
 
-To do everything in one step, pass `--auto` to the installer. It installs `zrg`, links `rg` to it, adds a `grep` shim for recursive searches, and configures your agents:
+Running the installer (with or without `--auto`) does all of this in one step:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.sh | bash -s -- --auto
+curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.sh | bash
 ```
 
 Running the installer again with `--uninstall` removes the shims and puts every original back.
@@ -95,13 +95,13 @@ Ryzen 9 9950X3D on Linux, median of five interleaved runs (speedups are the medi
 - **One-off searches.** The index pays off from the second search in a repo. The first one runs at ripgrep speed.
 - **Small repos.** If ripgrep already answers in a few milliseconds, there isn't much left to win.
 - **Logs where most lines match.** Printing the results takes most of the time, so expect about 4× rather than 50×.
-- **Windows.** Native Windows builds get the SIMD multi-word prefilter, while the repo index and multi-core single-file `pread` slicer are Unix-only for now (use WSL2 on Windows for both). macOS has no file watcher yet, so zrg re-checks file timestamps in parallel on each search instead.
+- **Windows file watcher.** Native Windows builds include the SIMD multi-word prefilter, the multi-core `seek_read` file slicer, and the `ZRGIDX10` repo index (`%LOCALAPPDATA%\zrg\v2` with `FILE_SHARE_DELETE` lock-free refreshes). Linux (`inotify`) and macOS (`FSEvents`) also run an idle-exiting background watcher; on Windows, zrg re-checks directory and file timestamps in parallel on each search instead.
 - **Searching everything.** zrg refuses recursive searches of `/`, your home folder and similar top-level folders, so a runaway agent can't crawl your whole disk. Pass `--max-depth 2` or set `ZRG_ALLOW_UMBRELLA=1` if you really mean it. This guard is the main place where zrg deliberately differs from ripgrep; the [FAQ](FAQ.md#zengrep-compat) lists the small ones.
 
 ## How it works
 
-1. **An index outside your repo.** zrg keeps a trigram index in `~/.cache/zrg` (about 4 MB for 50,000 files) and checks file timestamps before trusting it.
-2. **A watcher that leaves when you do.** On Linux, a file watcher keeps the index current while you work and exits after 15 idle minutes.
+1. **An index outside your repo.** zrg keeps a trigram index in `~/.cache/zrg` (`%LOCALAPPDATA%\zrg` on Windows; about 4 MB for 50,000 files) and checks file timestamps before trusting it.
+2. **A watcher that leaves when you do.** On Linux (`inotify`) and macOS (`FSEvents`), a file watcher keeps the index current while you work and exits after 15 idle minutes.
 3. **Big files on several cores.** Large files are split across as many threads as memory bandwidth can feed, and read through small reusable buffers instead of being mapped whole into memory.
 4. **Many words in one pass.** A SIMD filter (AVX-512, AVX2 or NEON) checks up to 16 words at once, ignoring case, before the regex engine looks at a line.
 

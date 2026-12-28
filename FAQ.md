@@ -52,16 +52,20 @@ A few things behave differently, on purpose:
    through the `grep` shim, so scripts see exactly what ripgrep would print.
    Error messages keep ripgrep's `rg:` prefix, so editor integrations that
    read them keep working.
-3. **An index in your cache folder.** On Linux and macOS, `zrg` keeps a small
-   index of each repo in `~/.cache/zrg` (or `$XDG_CACHE_HOME/zrg`) and checks
-   it against file timestamps before trusting it. On Linux, a file watcher
+3. **An index in your cache folder.** On Linux, macOS and Windows, `zrg` keeps
+   a small index of each repo in `~/.cache/zrg` (`$XDG_CACHE_HOME/zrg`, or
+   `%LOCALAPPDATA%\zrg` on Windows) and checks it against file timestamps before
+   trusting it. On Linux (`inotify`) and macOS (`FSEvents`), a file watcher
    keeps it current and exits after 15 idle minutes. Use `--no-index` to skip
    the index for one search, or `--no-watch` / `ZRG_WATCH=0` to turn the
    watcher off. With the index, `--sort modified` breaks timestamp ties by
-   path, so the order is always the same. Windows doesn't have the index yet.
-4. **An optional `grep` shim.** Installing with `--mode full` adds a
-   `grep`/`egrep`/`fgrep` adapter that hands recursive directory searches to
-   `zrg` and passes everything else, including pipes, to your system `grep`.
+   path, so the order is always the same.
+4. **A loop-safe `grep` shim.** Default installs (`--mode full` or
+   `zrg --audit-agents --fix`) add a `grep`/`egrep`/`fgrep` adapter that
+   accelerates recursive directory searches, regular file searches, and
+   non-interactive `stdin` pipelines (`cmd | grep ...`) through `zrg` with GNU
+   `grep` byte parity, passing interactive TTY `stdin` and GNU-specific edge
+   cases to your system `grep`. Pass `--mode side-by-side` to skip it.
 
 
 <h3 name="config">
