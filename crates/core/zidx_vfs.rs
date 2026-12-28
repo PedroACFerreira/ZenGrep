@@ -929,8 +929,119 @@ pub(super) fn fstatat_entry(
         .then(|| unsafe { st.assume_init() })
 }
 
+#[inline]
+fn dir_entry_kind(
+    dir_fd: libc::c_int,
+    cname: &std::ffi::CStr,
+    d_type: u8,
+) -> io::Result<DirEntryKind> {
+    Ok(match d_type {
+        libc::DT_REG => DirEntryKind::Regular,
+        libc::DT_DIR => DirEntryKind::Dir,
+        libc::DT_LNK => DirEntryKind::Symlink,
+        libc::DT_UNKNOWN => {
+            let st = fstatat_entry(dir_fd, cname, false)
+                .ok_or_else(io::Error::last_os_error)?;
+            match st.st_mode & libc::S_IFMT {
+                libc::S_IFREG => DirEntryKind::Regular,
+                libc::S_IFDIR => DirEntryKind::Dir,
+                libc::S_IFLNK => DirEntryKind::Symlink,
+                _ => DirEntryKind::Other,
+            }
+        }
+        _ => DirEntryKind::Other,
+    })
+}
+
+/// Iterates an already-verified directory descriptor without re-resolving its path, which closes
+/// TOCTOU symlink windows. Rewinds `dir_fd` first, so no other thread may be reading it.
+///
+/// Calls `getdents64` directly: `fdopendir` would add a `dup`, a 32 KiB allocation, and a `close`
+/// for every directory.
+#[cfg(target_os = "linux")]
+pub(super) fn for_each_dir_entry_fd<R>(
+    dir_fd: libc::c_int,
+    mut on_entry: impl FnMut(
+        &std::ffi::CStr,
+        DirEntryKind,
+    ) -> std::ops::ControlFlow<R>,
+) -> io::Result<Option<R>> {
+    use std::{cell::Cell, mem::offset_of};
+    const BUF_WORDS: usize = (32 << 10) / 8;
+    const NAME_AT: usize = offset_of!(libc::dirent64, d_name);
+    thread_local! {
+        // On the heap because some workers run on 64 KiB stacks, which also hold their TLS block.
+        // Taken while in use, so a nested call gets its own.
+        static SPARE: Cell<Vec<u64>> = const { Cell::new(Vec::new()) };
+    }
+    if unsafe { libc::lseek(dir_fd, 0, libc::SEEK_SET) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut buf = SPARE.take();
+    buf.resize(BUF_WORDS, 0);
+    let result = 'read: loop {
+        // SAFETY: the kernel writes at most `BUF_WORDS * 8` bytes into `buf`.
+        let n = unsafe {
+            libc::syscall(
+                libc::SYS_getdents64,
+                dir_fd,
+                buf.as_mut_ptr(),
+                BUF_WORDS * 8,
+            )
+        };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            match err.raw_os_error() {
+                Some(libc::EINTR) => continue,
+                // The directory was removed while open. `readdir` calls that the end, too.
+                Some(libc::ENOENT) => break Ok(None),
+                _ => break Err(err),
+            }
+        }
+        if n == 0 {
+            break Ok(None);
+        }
+        // SAFETY: `buf` is initialized and `n` bytes of it were just filled.
+        let mut rest = unsafe {
+            std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), n as usize)
+        };
+        while !rest.is_empty() {
+            let entry = rest
+                .get(offset_of!(libc::dirent64, d_reclen)..)
+                .and_then(|r| r.first_chunk::<2>())
+                .and_then(|len| {
+                    rest.split_at_checked(u16::from_ne_bytes(*len).into())
+                })
+                .and_then(|(rec, tail)| {
+                    let name = rec.get(NAME_AT..)?;
+                    let name =
+                        std::ffi::CStr::from_bytes_until_nul(name).ok()?;
+                    let d_type = rec[offset_of!(libc::dirent64, d_type)];
+                    Some((name, d_type, tail))
+                });
+            let Some((cname, d_type, tail)) = entry else {
+                break 'read Err(io::ErrorKind::InvalidData.into());
+            };
+            rest = tail;
+            if matches!(cname.to_bytes(), b"." | b"..") {
+                continue;
+            }
+            let kind = match dir_entry_kind(dir_fd, cname, d_type) {
+                Ok(kind) => kind,
+                Err(err) => break 'read Err(err),
+            };
+            if let std::ops::ControlFlow::Break(val) = on_entry(cname, kind) {
+                break 'read Ok(Some(val));
+            }
+        }
+    };
+    SPARE.set(buf);
+    result
+}
+
 /// Iterates an already-verified directory descriptor via `fdopendir` + `readdir` without
 /// re-resolving path strings (closing TOCTOU symlink windows and per-entry `ReadDir` allocs).
+#[cfg(not(target_os = "linux"))]
 pub(super) fn for_each_dir_entry_fd<R>(
     dir_fd: libc::c_int,
     mut on_entry: impl FnMut(
@@ -972,21 +1083,7 @@ pub(super) fn for_each_dir_entry_fd<R>(
         if matches!(cname.to_bytes(), b"." | b"..") {
             continue;
         }
-        let kind = match unsafe { (*ent).d_type } {
-            libc::DT_REG => DirEntryKind::Regular,
-            libc::DT_DIR => DirEntryKind::Dir,
-            libc::DT_LNK => DirEntryKind::Symlink,
-            libc::DT_UNKNOWN => match fstatat_entry(dir_fd, cname, false) {
-                Some(st) => match st.st_mode & libc::S_IFMT {
-                    libc::S_IFREG => DirEntryKind::Regular,
-                    libc::S_IFDIR => DirEntryKind::Dir,
-                    libc::S_IFLNK => DirEntryKind::Symlink,
-                    _ => DirEntryKind::Other,
-                },
-                None => return Err(io::Error::last_os_error()),
-            },
-            _ => DirEntryKind::Other,
-        };
+        let kind = dir_entry_kind(dir_fd, cname, unsafe { (*ent).d_type })?;
         if let std::ops::ControlFlow::Break(val) = on_entry(cname, kind) {
             return Ok(Some(val));
         }
@@ -1175,6 +1272,7 @@ pub(crate) fn should_retry_walk_error_index(
 pub(super) struct SeqPostingsReader<'a> {
     file: &'a File,
     base: u64,
+    file_len: u64,
     buf_off: u64,
     buf_len: usize,
     buf: Vec<u8>,
@@ -1182,7 +1280,9 @@ pub(super) struct SeqPostingsReader<'a> {
 
 impl<'a> SeqPostingsReader<'a> {
     pub(super) fn new(file: &'a File, base: u64) -> Self {
-        Self { file, base, buf_off: 0, buf_len: 0, buf: vec![0u8; 128 << 10] }
+        let file_len = file.metadata().map_or(0, |m| m.len());
+        let buf = vec![0u8; 128 << 10];
+        Self { file, base, file_len, buf_off: 0, buf_len: 0, buf }
     }
 
     pub(super) fn read_slice(
@@ -1199,6 +1299,18 @@ impl<'a> SeqPostingsReader<'a> {
                 return Ok(&self.buf[start..start + len]);
             }
         }
+        let truncated = || {
+            io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated zidx postings",
+            )
+        };
+        // Checked before the buffer grows: a damaged length may claim up to 4 GiB.
+        self.base
+            .checked_add(rel_off)
+            .and_then(|start| start.checked_add(len as u64))
+            .filter(|&end| end <= self.file_len)
+            .ok_or_else(truncated)?;
         let cap = len.max(128 << 10);
         if self.buf.len() < cap {
             self.buf.resize(cap, 0);
@@ -1209,10 +1321,7 @@ impl<'a> SeqPostingsReader<'a> {
             self.base + rel_off,
         )?;
         if filled < len {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "truncated zidx postings",
-            ));
+            return Err(truncated());
         }
         self.buf_off = rel_off;
         self.buf_len = filled;
@@ -1991,5 +2100,75 @@ impl<'a> PostingsWriter<'a> {
             self.tri_csums,
             self.post_bytes_written,
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{collections::BTreeMap, fs, ops::ControlFlow, os::fd::AsRawFd};
+
+    use super::{DirEntryKind, for_each_dir_entry_fd};
+
+    #[test]
+    fn dir_entries_match_read_dir_and_rewind() {
+        let base = crate::proc_shared::safe_scratch_parent()
+            .join(format!("zrg_dir_entries_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub")).unwrap();
+        // Long names so that the listing takes several 32 KiB reads.
+        for i in 0..600 {
+            fs::write(base.join(format!("{i:0>200}")), b"").unwrap();
+        }
+        std::os::unix::fs::symlink("sub", base.join("link")).unwrap();
+        let want: BTreeMap<_, _> = fs::read_dir(&base)
+            .unwrap()
+            .map(|e| {
+                let e = e.unwrap();
+                let ft = e.file_type().unwrap();
+                (
+                    e.file_name().into_string().unwrap(),
+                    (ft.is_file(), ft.is_dir(), ft.is_symlink()),
+                )
+            })
+            .collect();
+        assert_eq!(want.len(), 602);
+
+        let dir = fs::File::open(&base).unwrap();
+        // The second round starts over although the first one left the descriptor at the end.
+        for _ in 0..2 {
+            let mut got = BTreeMap::new();
+            let end = for_each_dir_entry_fd(dir.as_raw_fd(), |name, kind| {
+                if got.is_empty() {
+                    let nested = fs::File::open(base.join("sub")).unwrap();
+                    let none =
+                        for_each_dir_entry_fd(nested.as_raw_fd(), |_, _| {
+                            ControlFlow::Break(())
+                        });
+                    assert_eq!(none.unwrap(), None);
+                }
+                got.insert(
+                    name.to_str().unwrap().to_owned(),
+                    (
+                        kind == DirEntryKind::Regular,
+                        kind == DirEntryKind::Dir,
+                        kind == DirEntryKind::Symlink,
+                    ),
+                );
+                ControlFlow::Continue::<()>(())
+            });
+            assert_eq!(end.unwrap(), None);
+            assert_eq!(got, want);
+        }
+        let stop = for_each_dir_entry_fd(dir.as_raw_fd(), |_, _| {
+            ControlFlow::Break(7)
+        });
+        assert_eq!(stop.unwrap(), Some(7));
+
+        let sub = fs::File::open(base.join("sub")).unwrap();
+        fs::remove_dir_all(&base).unwrap();
+        let gone = for_each_dir_entry_fd(sub.as_raw_fd(), |_, _| {
+            ControlFlow::Break(())
+        });
+        assert_eq!(gone.unwrap(), None);
     }
 }

@@ -346,7 +346,7 @@ impl HiArgs {
         } else if let Some(threads) = env_threads {
             threads
         } else {
-            default_intra_file_threads()
+            crate::hw_topo::default_intra_file_threads()
         };
         let threads = if low.sort.is_some()
             || paths.is_one_file
@@ -417,18 +417,15 @@ impl HiArgs {
             match low.mmap {
                 // ripgrep maps <= 10 explicit files. A mapping dies with SIGBUS when
                 // another process truncates the file mid-search, so tiny files are
-                // copied to the heap instead, which keeps ripgrep's whole-slice binary
-                // detection byte for byte. Larger files use bounded-RAM streaming /
-                // `pread` slicing. Real mappings are opt-in through `--mmap`.
+                // copied to the heap and larger files stream with memory-map binary
+                // semantics at bounded RAM. Real mappings are opt-in via `--mmap`.
                 MmapMode::Auto => {
                     if !crate::messages::is_gnu_grep_compat()
                         && paths.paths.len() <= 10
-                        && paths.paths.iter().all(|p| {
-                            p.metadata().is_ok_and(|m| {
-                                m.is_file()
-                                    && m.len() <= SNAPSHOT_MAX_LEN as u64
-                            })
-                        })
+                        && paths
+                            .paths
+                            .iter()
+                            .all(|p| p.metadata().is_ok_and(|m| m.is_file()))
                     {
                         MmapChoice::heap_snapshot(SNAPSHOT_MAX_LEN)
                     } else {
@@ -662,7 +659,13 @@ impl HiArgs {
             }
             if self.multiline {
                 builder.dotall(self.multiline_dotall);
-            } else {
+            } else if !self.stop_on_nonmatch
+                && (self.max_count.is_none()
+                    || (!self.invert_match
+                        && matches!(self.context, ContextMode::Limited(ref l) if l.get() == (0, 0))))
+            {
+                // The line terminator enables a buffer-at-a-time search that
+                // cannot stop between lines, which these flags rely on.
                 builder.line_terminator(Some(if self.null_data {
                     b'\x00'
                 } else {
@@ -1133,6 +1136,10 @@ impl HiArgs {
 
     pub(crate) fn mmap_is_enabled(&self) -> bool {
         self.mmap_choice.is_enabled()
+    }
+
+    pub(crate) fn has_mmap_binary_semantics(&self) -> bool {
+        self.mmap_choice.is_enabled() || self.mmap_choice.is_heap_snapshot()
     }
 
     pub(crate) fn include_zero(&self) -> bool {
@@ -2554,13 +2561,6 @@ fn types(low: &LowArgs) -> anyhow::Result<ignore::types::Types> {
         }
     }
     Ok(builder.build()?)
-}
-
-/// Default intra-file worker ceiling: up to all physical cores (capped at 16).
-/// `parallel_file.rs` dynamically probes Chunk 0's actual GB/s throughput and
-/// scales down to 3-4 threads automatically when memory-bandwidth-bound!
-fn default_intra_file_threads() -> usize {
-    (ignore::types::available_parallelism() / 2).clamp(1, 16)
 }
 
 /// Use 10 threads for VFS directory walks (cuts kernel dcache/inode spinlock CPU by ~2.7x vs 32 SMT threads).

@@ -13,7 +13,8 @@ use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::hint::black_box;
 #[cfg(unix)]
-use std::io::{Read, Write};
+use std::io::Read;
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
@@ -30,6 +31,21 @@ mod proc_shared;
 static SHIM_BINARY_MARKER: &[u8; 32] = b"ZRG_GREP_SHIM_BINARY_MARKER_V01\0";
 
 const EXE_SUFFIXES: &[&str] = if cfg!(windows) { &["", ".exe"] } else { &[""] };
+
+/// Known system `grep` locations. The first two are tried before `PATH`: Debian 9/10 and Ubuntu
+/// 18.04 (before `/usr` merge) and Alpine only have `/bin/grep`; macOS and BSD have
+/// `/usr/bin/grep`. Windows has no fixed location, so only `ZRG_REAL_GREP` and `PATH` count there.
+const SYSTEM_GREPS: &[&str] = if cfg!(windows) {
+    &[]
+} else {
+    &[
+        "/usr/bin/grep",
+        "/bin/grep",
+        "/opt/homebrew/bin/ggrep",
+        "/usr/local/bin/ggrep",
+        "/usr/local/bin/grep",
+    ]
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegexFlavor {
@@ -347,11 +363,8 @@ fn resolve_real_grep(prog: &str, self_id: Option<&FileId>) -> Option<PathBuf> {
         {
             return Some(pb);
         }
-        for sys in ["/usr/bin/grep", "/bin/grep"] {
-            let p = Path::new(sys);
-            if ok(p) {
-                return Some(p.to_path_buf());
-            }
+        if let Some(sys) = SYSTEM_GREPS.iter().take(2).map(Path::new).find(|p| ok(p)) {
+            return Some(sys.to_path_buf());
         }
         let names: &[&str] = if prog == "grep" { &["grep"] } else { &["grep", prog] };
         if let Some(found) = env::var_os("PATH").and_then(|pv| {
@@ -360,18 +373,7 @@ fn resolve_real_grep(prog: &str, self_id: Option<&FileId>) -> Option<PathBuf> {
             return Some(found);
         }
     }
-    (depth <= 2).then(|| {
-        [
-            "/usr/bin/grep",
-            "/bin/grep",
-            "/opt/homebrew/bin/ggrep",
-            "/usr/local/bin/ggrep",
-            "/usr/local/bin/grep",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|p| ok(p))
-    })?
+    (depth <= 2).then(|| SYSTEM_GREPS.iter().map(PathBuf::from).find(|p| ok(p)))?
 }
 
 fn detect_prog_and_argv0() -> (&'static str, OsString) {
@@ -407,11 +409,16 @@ fn log_passthrough(prog: &str, reason: &str) {
     );
 }
 
+/// Like `eprintln!`, which would panic (losing the exit code) when stderr cannot be written.
+fn report(msg: std::fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr(), "{msg}");
+}
+
 fn run_cmd_or<R>(mut cmd: Command, bin: &Path, on_fail: impl FnOnce() -> R) -> R {
     #[cfg(unix)]
     {
         let err = cmd.exec();
-        eprintln!("zrg-grep-shim failed to exec {}: {err}", bin.display());
+        report(format_args!("zrg-grep-shim failed to exec {}: {err}", bin.display()));
         on_fail()
     }
     #[cfg(not(unix))]
@@ -432,9 +439,9 @@ fn exec_real_grep(
     reason: Option<&str>,
 ) -> ! {
     let Some(grep_bin) = real_grep else {
-        eprintln!(
+        report(format_args!(
             "zrg-grep-shim: could not locate system `{prog}` binary (set ZRG_REAL_GREP=/path/to/grep)"
-        );
+        ));
         std::process::exit(127);
     };
     if let Some(r) = reason {
@@ -1203,6 +1210,16 @@ fn translate_to_zrg_with(
     let need_sequential_walk =
         has_context || opts.line_buffered || (opts.quiet && raw_paths.len() > 1);
     bail_if!(opts.follow_symlinks && need_sequential_walk, Some("follow_symlinks_sequential"));
+    // With `-q -m N`, GNU stops early only once a single file reaches `N` matches, so it still
+    // opens (and reports) later operands that `zrg` never gets to.
+    bail_if!(
+        opts.quiet
+            && (opts.recursive || raw_paths.len() > 1)
+            && opts.nums[NumSlot::MaxCount as usize]
+                .as_deref()
+                .is_some_and(|v| v.parse::<u64>() != Ok(1)),
+        Some("quiet_max_count")
+    );
 
     let mut paths = Vec::with_capacity(raw_paths.len());
     let mut reg_lens = Vec::with_capacity(raw_paths.len());
@@ -1617,11 +1634,30 @@ mod tests {
             &["-rn", "--exclude-dir=core*flags", "needle", "../core/flags"][..],
             &["-rn", "--exclude-dir=a?", "needle", "."][..],
             &["-rn", "--exclude-dir=crates", "needle", env!("CARGO_MANIFEST_DIR")][..],
+            &["-rqc", "-m2", "needle", "Cargo.toml", "missing"][..],
+            &["-q", "-m2", "needle", "Cargo.toml", "missing"][..],
+            &["-rq", "-m0", "needle", "."][..],
         ] {
             assert!(
                 translate_to_zrg("grep", &to_args(delegated)).is_err(),
                 "expected delegation for {delegated:?}"
             );
+        }
+        for native in [
+            &["-rq", "-m1", "needle", "."][..],
+            &["-q", "-m2", "needle", "Cargo.toml"][..],
+            &["-r", "-m2", "needle", "."][..],
+        ] {
+            assert!(translate_to_zrg("grep", &to_args(native)).is_ok(), "{native:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let raw = OsStr::from_bytes(b"\xf5\x80\x80\x80").to_owned();
+            for prefix in [&[][..], &["-e"], &["--regexp"], &["--"]] {
+                let args = [to_args(prefix), vec![raw.clone(), "Cargo.toml".into()]].concat();
+                assert!(translate_to_zrg("grep", &args).is_err(), "{prefix:?}");
+            }
         }
         let tag = proc_shared::detect_project_tag();
         let (_, hex) = tag.split_once(":ws-").expect("expected :ws-<8hex>");

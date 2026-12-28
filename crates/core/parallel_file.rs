@@ -1,22 +1,27 @@
 /*!
-Lock-free L2-cache-resident `256 KiB` intra-file SIMD `pread` slicer for `ZenGrep` (`zrg`).
+Parallel search of a single large file.
 
-Streams regular files via reusable `256 KiB` (`+ 32 KiB` overlap) worker buffers using
-`pread` (`POSIX_FADV_SEQUENTIAL`), keeping active buffers inside each core's L2 cache
-without creating kernel page-table mappings, packing matched lines into contiguous
-per-chunk arenas, bailing out early on dense chunk-0 match streams, and dynamically
-scaling worker threads from an initial single-core bandwidth probe.
+The file is split into fixed-size chunks sized to stay inside one core's L2
+cache. Workers claim chunks in file order, read each into a reusable buffer
+with positional reads (or borrow it from a shared mapping under an explicit
+`--mmap`), and collect matching lines into per-chunk arenas that are replayed
+in order through the ordinary printer. Dense match streams and inputs whose
+binary handling depends on read order are left to the sequential searcher.
 */
 
 use std::{
+    any::Any,
+    cell::Cell,
     fs::File,
     io,
+    ops::Range,
+    panic::{AssertUnwindSafe, catch_unwind, resume_unwind},
     path::Path,
     sync::{
-        Mutex,
+        Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use {
@@ -34,15 +39,25 @@ use {
 use crate::{
     flags::{HiArgs, SearchMode},
     haystack::Haystack,
-    search::{Printer, SearchResult, SearchWorker, dispatch_matcher},
+    search::{Printer, SearchResult, SearchWorker},
+};
+
+#[cfg(unix)]
+use crate::{
+    search::dispatch_matcher, trigram_index::read_at_full as pread_full,
 };
 
 const MIN_SINGLE_FILE_BYTES: u64 = 512 * 1024;
-const SMALL_CHUNK_SIZE: usize = 256 * 1024;
-const LARGE_CHUNK_SIZE: usize = 1024 * 1024;
+/// Upper bound on the per-chunk bookkeeping table for very large files.
+const MAX_CHUNKS: u64 = 64 * 1024;
 const OVERLAP: usize = 32 * 1024;
 const BINARY_HEADER_CHECK: usize = 64 * 1024;
+/// Consecutive chunks per claim. Reading runs of neighbours is measurably
+/// faster than interleaving every chunk between workers.
 const MAX_WORKER_BATCH_CHUNKS: usize = 8;
+const MAX_WORKERS: usize = 256;
+/// What one more helper costs in wakeup, buffer page faults and teardown.
+const HELPER_COST: Duration = Duration::from_micros(150);
 const MAX_BUFFERED_MATCH_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LINE_OVERFLOW_BYTES: usize = 8 * 1024 * 1024;
 
@@ -65,14 +80,260 @@ enum ScanOutcome {
     },
 }
 
-#[inline]
-fn replace_nul_with_lf(buf: &mut [u8]) {
-    let Some(first) = memchr::memchr(0, buf) else {
-        return;
-    };
-    for b in &mut buf[first..] {
-        *b = if *b == 0 { b'\n' } else { *b };
+/// Fills `buf` from `offset`, returning fewer bytes only at end of file.
+#[cfg(windows)]
+fn pread_full(file: &File, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+    use std::os::windows::fs::FileExt;
+    let mut filled = 0usize;
+    while filled < buf.len() {
+        match file.seek_read(&mut buf[filled..], offset + filled as u64) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
     }
+    Ok(filled)
+}
+
+/// Gives a helper thread its own handle where sharing one would serialize it.
+///
+/// Windows runs reads on a synchronous file object one at a time, and
+/// duplicated handles (`File::try_clone`) share that object, so only opening
+/// the path again lets reads overlap. `None` means "use the shared handle".
+fn reopen_for_helper(path: &Path, file_len: u64) -> Option<File> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let file = File::open(path).ok()?;
+    file.metadata().is_ok_and(|m| m.len() == file_len).then_some(file)
+}
+
+/// Replaces every NUL in `buf` with `\n`, writing only to blocks that hold one.
+fn replace_nul_with_lf(buf: &mut [u8]) {
+    const BLOCK: usize = 4096;
+
+    // Compiles to a compare-and-blend at the widest vector size enabled in
+    // the caller: 16 bytes by default on x86-64 and AArch64.
+    #[inline(always)]
+    fn blend(block: &mut [u8]) {
+        for b in block {
+            *b = if *b == 0 { b'\n' } else { *b };
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    #[target_feature(enable = "avx2")]
+    fn blend_avx2(block: &mut [u8]) {
+        blend(block);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    let has_avx2 = std::is_x86_feature_detected!("avx2");
+    let mut rest = buf;
+    while let Some(first) = memchr::memchr(0, rest) {
+        let end = (first + BLOCK).min(rest.len());
+        let (head, tail) = rest.split_at_mut(end);
+        let block = &mut head[first..];
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2 {
+            // SAFETY: AVX2 support was just detected.
+            unsafe { blend_avx2(block) };
+            rest = tail;
+            continue;
+        }
+        blend(block);
+        rest = tail;
+    }
+}
+
+type Job<'a> = dyn Fn() + Sync + 'a;
+
+#[derive(Default)]
+struct PoolState {
+    job: Option<&'static Job<'static>>,
+    /// Helpers still wanted for `job`.
+    wanted: usize,
+    /// Helpers currently inside `job`.
+    running: usize,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+/// Helper threads reused by every sliced file in the process.
+///
+/// Threads start on first use and park on a condition variable between files.
+/// They are detached and end with the process.
+struct WorkerPool {
+    state: Mutex<PoolState>,
+    wake: Condvar,
+    idle: Condvar,
+    /// Threads started so far. Locked for as long as a caller owns the pool.
+    started: Mutex<usize>,
+}
+
+static POOL: WorkerPool = WorkerPool {
+    state: Mutex::new(PoolState {
+        job: None,
+        wanted: 0,
+        running: 0,
+        panic: None,
+    }),
+    wake: Condvar::new(),
+    idle: Condvar::new(),
+    started: Mutex::new(0),
+};
+
+impl WorkerPool {
+    fn lock(&self) -> MutexGuard<'_, PoolState> {
+        // No code that can panic runs while the state is locked.
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Runs `main` here while up to `helpers` pool threads run `job`.
+    ///
+    /// `main` must be able to finish all of the work alone: helpers may start
+    /// late or, when the pool is busy or threads cannot be created, never.
+    /// `job` must return only once no work is left to claim. A panic in `job`
+    /// resumes on this thread after every helper has stopped.
+    fn run(&'static self, helpers: usize, job: &Job<'_>, main: impl FnOnce()) {
+        /// Withdraws the job and waits until no helper can still touch it,
+        /// even when `main` unwinds.
+        struct Retire(&'static WorkerPool);
+        impl Drop for Retire {
+            fn drop(&mut self) {
+                let mut state = self.0.lock();
+                state.wanted = 0;
+                state.job = None;
+                while state.running > 0 {
+                    state = self
+                        .0
+                        .idle
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            }
+        }
+
+        let Ok(mut started) = self.started.try_lock() else {
+            return main();
+        };
+        // SAFETY: only the lifetime changes. `Retire` keeps this call from
+        // returning or unwinding until every helper is done with `job`.
+        let job = unsafe {
+            std::mem::transmute::<&Job<'_>, &'static Job<'static>>(job)
+        };
+        {
+            let mut state = self.lock();
+            state.job = Some(job);
+            state.wanted = helpers;
+        }
+        let retire = Retire(self);
+        if *started > helpers {
+            (0..helpers).for_each(|_| self.wake.notify_one());
+        } else {
+            self.wake.notify_all();
+        }
+        while *started < helpers {
+            let spawned = std::thread::Builder::new()
+                .name("zrg-slice".to_owned())
+                .stack_size(256 * 1024)
+                .spawn(move || self.helper_loop());
+            if spawned.is_err() {
+                break;
+            }
+            *started += 1;
+        }
+        main();
+        drop(retire);
+        let panic = self.lock().panic.take();
+        drop(started);
+        if let Some(payload) = panic {
+            resume_unwind(payload);
+        }
+    }
+
+    fn helper_loop(&self) {
+        let mut state = self.lock();
+        loop {
+            let Some(job) = state.job.filter(|_| state.wanted > 0) else {
+                state = self
+                    .wake
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
+                continue;
+            };
+            state.wanted -= 1;
+            state.running += 1;
+            drop(state);
+            let result = catch_unwind(AssertUnwindSafe(job));
+            state = self.lock();
+            state.running -= 1;
+            // The work ran out, so nobody else needs to start on it.
+            state.wanted = 0;
+            if let Err(payload) = result {
+                state.panic.get_or_insert(payload);
+            }
+            if state.running == 0 {
+                self.idle.notify_one();
+            }
+        }
+    }
+}
+
+/// Read buffers each thread keeps between chunks and files.
+#[derive(Default)]
+struct ReadBufs {
+    slot: Vec<u8>,
+    overflow: Vec<u8>,
+}
+
+thread_local! {
+    static READ_BUFS: Cell<ReadBufs> = const {
+        Cell::new(ReadBufs { slot: Vec::new(), overflow: Vec::new() })
+    };
+}
+
+/// Lends this thread's buffers to `f` with `slot` at least `slot_len` long.
+fn with_read_bufs<R>(
+    slot_len: usize,
+    f: impl FnOnce(&mut ReadBufs) -> R,
+) -> R {
+    let mut bufs = READ_BUFS.take();
+    if bufs.slot.len() < slot_len {
+        bufs.slot = vec![0u8; slot_len];
+    }
+    let out = f(&mut bufs);
+    READ_BUFS.set(bufs);
+    out
+}
+
+/// Chunk size for a file: a quarter of L2, so that the search, NUL check and
+/// line count all reuse the bytes the read just brought into the cache.
+/// Doubling it halves the system calls but measured no faster on any size.
+fn chunk_size_for(file_len: u64, l2_bytes: usize) -> usize {
+    let floor = file_len.div_ceil(MAX_CHUNKS).next_power_of_two();
+    (l2_bytes / 4)
+        .clamp(128 * 1024, 256 * 1024)
+        .max(usize::try_from(floor).unwrap_or(usize::MAX / 4))
+}
+
+/// Threads (including the caller) worth using for `chunks` more chunks that
+/// take one thread `per_chunk` each.
+///
+/// `n` threads finish in about `work / n + n * HELPER_COST`, which is smallest
+/// at the square root of `work / HELPER_COST`. Fast literals on small files
+/// stay on a few threads; slow patterns and large files use every core.
+fn target_workers(
+    chunks: usize,
+    per_chunk: Duration,
+    max_threads: usize,
+) -> usize {
+    let work = per_chunk.as_nanos().saturating_mul(chunks as u128);
+    let best = (work / HELPER_COST.as_nanos()).isqrt();
+    usize::try_from(best)
+        .unwrap_or(usize::MAX)
+        .min(max_threads)
+        .min(chunks + 1)
+        .clamp(1, MAX_WORKERS)
 }
 
 struct FoundAnySink {
@@ -317,6 +578,42 @@ fn is_pseudo_fs(path: &Path) -> bool {
         || b == b"/sys"
         || b.starts_with(b"/dev/")
         || b == b"/dev"
+        // Windows device namespace: opening a pipe twice is not harmless.
+        || (cfg!(windows) && b.starts_with(b"\\\\.\\"))
+}
+
+/// Opens `haystack` when it is a regular file searched as is, that is, without
+/// a preprocessor or decompressor. Anything else is for `SearchWorker::search`.
+#[cfg(unix)]
+fn open_plain_file<W: WriteColor>(
+    _args: &HiArgs,
+    haystack: &Haystack,
+    worker: &mut SearchWorker<W>,
+) -> io::Result<Option<File>> {
+    if !worker.uses_plain_file_search(haystack.path())
+        || !haystack.is_probably_regular_file()
+    {
+        return Ok(None);
+    }
+    worker.open_path_file(haystack.path()).map(Some)
+}
+
+#[cfg(windows)]
+fn open_plain_file<W: WriteColor>(
+    args: &HiArgs,
+    haystack: &Haystack,
+    _worker: &mut SearchWorker<W>,
+) -> io::Result<Option<File>> {
+    // Small files and open errors are left to the sequential searcher, which
+    // opens the path itself.
+    if haystack.is_stdin()
+        || !args.can_parallel_slice_file()
+        || is_pseudo_fs(haystack.path())
+        || haystack.known_len().is_some_and(|n| n < MIN_SINGLE_FILE_BYTES)
+    {
+        return Ok(None);
+    }
+    Ok(File::open(haystack.path()).ok())
 }
 
 pub(crate) fn search_haystack<W: WriteColor>(
@@ -326,19 +623,18 @@ pub(crate) fn search_haystack<W: WriteColor>(
     worker: &mut SearchWorker<W>,
     mut sampled_bytes: Option<&mut u64>,
 ) -> io::Result<SearchResult> {
-    if !worker.uses_plain_file_search(haystack.path())
-        || !haystack.is_probably_regular_file()
-    {
+    let Some(file) = open_plain_file(args, haystack, worker)? else {
+        if let (Some(acc), Some(len)) = (sampled_bytes, haystack.known_len()) {
+            *acc = acc.saturating_add(len);
+        }
         return worker.search(haystack);
-    }
-    let file = worker.open_path_file(haystack.path())?;
+    };
     let reg_len = haystack.known_len().or_else(|| {
         file.metadata().ok().filter(|m| m.is_file()).map(|m| m.len())
     });
     if let (Some(acc), Some(len)) = (sampled_bytes.as_deref_mut(), reg_len) {
         *acc = acc.saturating_add(len);
     }
-    let known_len = reg_len.filter(|&n| n > 0);
     if let Some(file_len) = reg_len
         && file_len >= MIN_SINGLE_FILE_BYTES
         && args.can_parallel_slice_file()
@@ -355,7 +651,14 @@ pub(crate) fn search_haystack<W: WriteColor>(
         let threads = args.intra_file_threads();
         let scanned = dispatch_matcher!(worker.matcher(), |m| {
             scan_parallel_with_matcher(
-                args, mode, bin_mode, &file, file_len, threads, m,
+                args,
+                mode,
+                bin_mode,
+                haystack.path(),
+                &file,
+                file_len,
+                threads,
+                m,
             )?
         });
         match scanned {
@@ -382,30 +685,30 @@ pub(crate) fn search_haystack<W: WriteColor>(
             }
         }
     }
-    worker.search_open_haystack_file(haystack, &file, known_len)
+    #[cfg(unix)]
+    return worker.search_open_haystack_file(
+        haystack,
+        &file,
+        reg_len.filter(|&n| n > 0),
+    );
+    #[cfg(not(unix))]
+    worker.search(haystack)
 }
 
-struct OverflowResetGuard<'a> {
-    buf: &'a mut Vec<u8>,
-    used: bool,
-}
-
-impl Drop for OverflowResetGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        if self.used {
-            self.buf.clear();
-            self.buf.shrink_to_fit();
-        }
-    }
+/// Where the complete lines belonging to a chunk were found.
+enum Lines {
+    Slot(Range<usize>),
+    Overflow(Range<usize>),
 }
 
 struct SliceCtx<'a> {
     num_chunks: usize,
     chunk_size: usize,
+    path: &'a Path,
     file: &'a File,
     file_len: u64,
     bin_mode: BinMode,
+    mmap_binary_semantics: bool,
     need_line_numbers: bool,
     count_lines_only: bool,
     check_binary_nul: bool,
@@ -443,124 +746,112 @@ impl SliceCtx<'_> {
             || c > self.earliest_nul_chunk.load(Ordering::Relaxed)
     }
 
+    /// Finds the lines that belong to chunk `c`: those starting after its
+    /// first `\n` (or at the start of the file) up to and including the line
+    /// that crosses into the next chunk.
+    ///
+    /// The first `have` bytes of the chunk must already be in `bufs.slot`.
+    fn load_lines(
+        &self,
+        c: usize,
+        have: usize,
+        file: &File,
+        bufs: &mut ReadBufs,
+    ) -> io::Result<Option<Lines>> {
+        let start = (c as u64) * (self.chunk_size as u64);
+        let want =
+            self.file_len
+                .saturating_sub(start)
+                .min((self.chunk_size + OVERLAP) as u64) as usize;
+        let slot = &mut bufs.slot[..want];
+        let n =
+            have + pread_full(file, &mut slot[have..], start + have as u64)?;
+        let slot = &mut slot[..n];
+        if self.convert_nul_to_lf {
+            replace_nul_with_lf(slot);
+        }
+        let first = if c == 0 {
+            0
+        } else {
+            match memchr::memchr(b'\n', &slot[..n.min(self.chunk_size)]) {
+                Some(i) => i + 1,
+                None => return Ok(None),
+            }
+        };
+        if c + 1 == self.num_chunks || n <= self.chunk_size {
+            return Ok(Some(Lines::Slot(first..n)));
+        }
+        if let Some(i) = memchr::memchr(b'\n', &slot[self.chunk_size..]) {
+            return Ok(Some(Lines::Slot(first..self.chunk_size + i + 1)));
+        }
+
+        let long = &mut bufs.overflow;
+        long.clear();
+        long.extend_from_slice(slot);
+        while start + (long.len() as u64) < self.file_len {
+            let have = long.len();
+            if have >= MAX_LINE_OVERFLOW_BYTES {
+                self.fallback_to_seq.store(true, Ordering::Relaxed);
+                return Ok(None);
+            }
+            let step = (self.file_len - start - have as u64).min(256 * 1024);
+            long.resize(have + step as usize, 0);
+            let n = pread_full(file, &mut long[have..], start + have as u64)?;
+            long.truncate(have + n);
+            if n == 0 {
+                break;
+            }
+            if self.convert_nul_to_lf {
+                replace_nul_with_lf(&mut long[have..]);
+            }
+            if let Some(i) = memchr::memchr(b'\n', &long[have..]) {
+                long.truncate(have + i + 1);
+                break;
+            }
+        }
+        Ok(Some(Lines::Overflow(first..long.len())))
+    }
+
     fn process_chunk<M: Matcher>(
         &self,
         c: usize,
-        preloaded_len: Option<usize>,
-        slot_buf: &mut [u8],
-        overflow_buf: &mut Vec<u8>,
+        have: usize,
+        file: &File,
+        bufs: &mut ReadBufs,
         matcher: &M,
         local_searcher: &mut Searcher,
-    ) -> usize {
-        let nominal_start = (c as u64) * (self.chunk_size as u64);
-        if nominal_start >= self.file_len {
-            return 0;
+    ) {
+        let lines = match self.load_lines(c, have, file, bufs) {
+            Ok(Some(lines)) => lines,
+            Ok(None) => return,
+            Err(err) => return self.record_io_err(err),
+        };
+        self.search_lines(c, &lines, bufs, matcher, local_searcher);
+        if matches!(lines, Lines::Overflow(_)) {
+            bufs.overflow = Vec::new();
         }
-        let n = match preloaded_len {
-            Some(0) => return 0,
-            Some(n) => n,
-            None => {
-                let max_to_read = self
-                    .file_len
-                    .saturating_sub(nominal_start)
-                    .min((self.chunk_size + OVERLAP) as u64)
-                    .min(slot_buf.len() as u64)
-                    as usize;
-                match crate::trigram_index::read_at_full(
-                    self.file,
-                    &mut slot_buf[..max_to_read],
-                    nominal_start,
-                ) {
-                    Ok(n) if n > 0 => n,
-                    Ok(_) => return 0,
-                    Err(e) => {
-                        self.record_io_err(e);
-                        return 0;
-                    }
-                }
+    }
+
+    fn search_lines<M: Matcher>(
+        &self,
+        c: usize,
+        lines: &Lines,
+        bufs: &mut ReadBufs,
+        matcher: &M,
+        local_searcher: &mut Searcher,
+    ) {
+        let chunk_start = (c as u64) * (self.chunk_size as u64);
+        let (slice, chunk_abs_start) = match *lines {
+            Lines::Slot(ref r) => {
+                (&bufs.slot[r.clone()], chunk_start + r.start as u64)
+            }
+            Lines::Overflow(ref r) => {
+                (&bufs.overflow[r.clone()], chunk_start + r.start as u64)
             }
         };
-        if self.convert_nul_to_lf {
-            replace_nul_with_lf(&mut slot_buf[..n]);
+        if slice.is_empty() {
+            return;
         }
-
-        let rel_start = if c == 0 {
-            0usize
-        } else {
-            match memchr::memchr(b'\n', &slot_buf[..n.min(self.chunk_size)]) {
-                Some(i) => i + 1,
-                None => return 0,
-            }
-        };
-
-        let mut ov = OverflowResetGuard { buf: overflow_buf, used: false };
-        let rel_end = if c + 1 == self.num_chunks || n <= self.chunk_size {
-            n
-        } else if let Some(j) =
-            memchr::memchr(b'\n', &slot_buf[self.chunk_size..n])
-        {
-            self.chunk_size + j + 1
-        } else {
-            ov.used = true;
-            ov.buf.clear();
-            ov.buf.extend_from_slice(&slot_buf[..n]);
-            let mut cur_len = n;
-            let mut found_end = None;
-            while (nominal_start + cur_len as u64) < self.file_len {
-                if cur_len >= MAX_LINE_OVERFLOW_BYTES {
-                    self.fallback_to_seq.store(true, Ordering::Relaxed);
-                    return 0;
-                }
-                let step = self
-                    .file_len
-                    .saturating_sub(nominal_start + cur_len as u64)
-                    .min(256 * 1024) as usize;
-                ov.buf.resize(cur_len + step, 0);
-                let off = nominal_start + cur_len as u64;
-                match crate::trigram_index::read_at_full(
-                    self.file,
-                    &mut ov.buf[cur_len..cur_len + step],
-                    off,
-                ) {
-                    Ok(0) => {
-                        ov.buf.truncate(cur_len);
-                        break;
-                    }
-                    Ok(read_more) => {
-                        ov.buf.truncate(cur_len + read_more);
-                        if self.convert_nul_to_lf {
-                            replace_nul_with_lf(
-                                &mut ov.buf[cur_len..cur_len + read_more],
-                            );
-                        }
-                        if let Some(k) = memchr::memchr(
-                            b'\n',
-                            &ov.buf[cur_len..cur_len + read_more],
-                        ) {
-                            found_end = Some(cur_len + k + 1);
-                            break;
-                        }
-                        cur_len += read_more;
-                    }
-                    Err(e) => {
-                        self.record_io_err(e);
-                        return 0;
-                    }
-                }
-            }
-            found_end.unwrap_or(cur_len)
-        };
-
-        if rel_start >= rel_end {
-            return 0;
-        }
-
-        let slice = if ov.used {
-            &ov.buf[rel_start..rel_end]
-        } else {
-            &slot_buf[rel_start..rel_end]
-        };
-        let slice_len = slice.len();
         let mut local_arena = Vec::new();
         let mut local_spans = Vec::new();
         let mut local_match_count = 0u64;
@@ -580,7 +871,6 @@ impl SliceCtx<'_> {
             first_match_chunk: self.first_match_chunk,
             buffered_bytes: self.buffered_bytes,
         };
-        let chunk_abs_start = nominal_start + rel_start as u64;
         let init_line = self.need_line_numbers.then_some(0);
         if let Err(e) = local_searcher.search_slice_with_offsets(
             matcher,
@@ -590,48 +880,67 @@ impl SliceCtx<'_> {
             init_line,
         ) {
             self.record_io_err(e);
-            return slice_len;
+            return;
         }
         if self.fallback_to_seq.load(Ordering::Relaxed) {
-            return slice_len;
-        }
-        if self.check_binary_nul
-            && let Some(&(first_abs, _, _, _)) = local_spans.first()
-        {
-            let pre = (first_abs.saturating_sub(chunk_abs_start) as usize)
-                .min(slice_len);
-            if memchr::memchr(0, &slice[..pre]).is_some() {
-                self.fallback_to_seq.store(true, Ordering::Relaxed);
-                return slice_len;
-            }
+            return;
         }
 
+        // The search already counted lines up to the last match, and the sink
+        // already checked matching lines for NUL, so only scan what is left.
+        let rel = |abs: u64| (abs - chunk_abs_start) as usize;
+        let (first_match, last_match, lines_before_last) =
+            match (local_spans.first(), local_spans.last()) {
+                (Some(first), Some(last)) => {
+                    (rel(first.0), rel(last.0), last.1)
+                }
+                _ => (0, 0, 0),
+            };
+        if self.check_binary_nul
+            && memchr::memchr(0, &slice[..first_match]).is_some()
+        {
+            self.fallback_to_seq.store(true, Ordering::Relaxed);
+            return;
+        }
         let has_any_local = local_match_count > 0 || !local_spans.is_empty();
         let count_lf_now = self.need_line_numbers && (c + 1) < self.num_chunks;
-        let (has_nul, newline_count) =
-            scan_nul_and_count_lf(slice, self.check_binary_nul, count_lf_now);
+        let (mut has_nul, mut newline_count) = scan_nul_and_count_lf(
+            &slice[last_match..],
+            self.check_binary_nul,
+            count_lf_now,
+        );
+        if count_lf_now {
+            newline_count += lines_before_last;
+        }
+        if self.check_binary_nul && !has_nul {
+            has_nul =
+                memchr::memchr(0, &slice[first_match..last_match]).is_some();
+        }
         let may_grow = self.stop_after_first
             && self.bin_mode == BinMode::Quit
-            && (ov.used || slice_may_exceed_64k_line(slice));
+            && (matches!(lines, Lines::Overflow(_))
+                || slice_may_exceed_64k_line(slice));
         if has_nul && self.bin_mode == BinMode::Quit {
             self.earliest_nul_chunk.fetch_min(c, Ordering::Relaxed);
         }
         if has_nul
             && self.bin_mode == BinMode::Convert
+            && !self.mmap_binary_semantics
             && !has_any_local
             && !self.need_bin_even_on_zero
         {
-            let mut_slice = if ov.used {
-                &mut ov.buf[rel_start..rel_end]
-            } else {
-                &mut slot_buf[rel_start..rel_end]
+            // Reading converts NUL to `\n`, which can create matches. A mapped
+            // file is searched as is, so there the first search was final.
+            let converted = match *lines {
+                Lines::Slot(ref r) => &mut bufs.slot[r.clone()],
+                Lines::Overflow(ref r) => &mut bufs.overflow[r.clone()],
             };
-            replace_nul_with_lf(mut_slice);
+            replace_nul_with_lf(converted);
             let mut probe = FoundAnySink { found: false };
             if local_searcher
                 .search_slice_with_offsets(
                     matcher,
-                    mut_slice,
+                    converted,
                     &mut probe,
                     chunk_abs_start,
                     None,
@@ -640,14 +949,12 @@ impl SliceCtx<'_> {
                 || probe.found
             {
                 self.fallback_to_seq.store(true, Ordering::Relaxed);
-                return slice_len;
+                return;
             }
         }
-        drop(ov);
-
         if has_nul && (self.need_bin_even_on_zero || has_any_local) {
             self.fallback_to_seq.store(true, Ordering::Relaxed);
-            return slice_len;
+            return;
         }
         if has_nul || newline_count > 0 || has_any_local || may_grow {
             // SAFETY: `c` is uniquely owned by this thread.
@@ -661,7 +968,6 @@ impl SliceCtx<'_> {
                 slot.spans = local_spans;
             }
         }
-        slice_len
     }
 }
 
@@ -669,19 +975,18 @@ fn scan_parallel_with_matcher<M>(
     args: &HiArgs,
     mode: SearchMode,
     bin_mode: BinMode,
+    path: &Path,
     file: &File,
     file_len: u64,
-    max_workers: usize,
+    max_threads: usize,
     base_matcher: &M,
 ) -> io::Result<ScanOutcome>
 where
     M: Matcher + Clone + Send + Sync,
 {
-    let chunk_size = if file_len <= 2 * (1 << 30) {
-        SMALL_CHUNK_SIZE
-    } else {
-        LARGE_CHUNK_SIZE
-    };
+    let chunk_size =
+        chunk_size_for(file_len, crate::hw_topo::l2_cache_bytes());
+    let slot_len = chunk_size + OVERLAP;
     let Ok(num_chunks) = usize::try_from(file_len.div_ceil(chunk_size as u64))
     else {
         return Ok(ScanOutcome::FallbackSeq);
@@ -699,17 +1004,15 @@ where
                 SearchMode::FilesWithoutMatch | SearchMode::JSON
             ));
 
-    // Probe only the first 64 KiB first so implicit binary files quit before
-    // allocating chunk tables, requesting readahead, or reading chunk 0's tail.
+    // Look at the first 64 KiB alone so implicit binary files quit before
+    // allocating chunk tables, waking helpers, or requesting readahead.
+    let mut main_bufs = READ_BUFS.take();
+    if main_bufs.slot.len() < slot_len {
+        main_bufs.slot = vec![0u8; slot_len];
+    }
     let head_cap = file_len.min(BINARY_HEADER_CHECK as u64) as usize;
-    let base_cap = chunk_size + OVERLAP;
-    let c0_cap = file_len.min(base_cap as u64) as usize;
-    let mut main_buf =
-        vec![0u8; if check_binary_nul_init { head_cap } else { c0_cap }];
-    let mut main_overflow = Vec::new();
-
-    let first_n = crate::trigram_index::read_at_full(file, &mut main_buf, 0)?;
-    let head = &main_buf[..first_n.min(BINARY_HEADER_CHECK)];
+    let first_n = pread_full(file, &mut main_bufs.slot[..head_cap], 0)?;
+    let head = &main_bufs.slot[..first_n];
     if head.starts_with(b"\xEF\xBB\xBF")
         || head.starts_with(b"\xFF\xFE")
         || head.starts_with(b"\xFE\xFF")
@@ -732,9 +1035,9 @@ where
                 ScanOutcome::FallbackSeq
             });
         }
-        // Under `--mmap`, ripgrep searches explicit files as a single read-only
-        // slice without converting NUL bytes to `\n`, so `^` after NUL differs.
-        let can_parallel_bin_convert = !args.mmap_is_enabled()
+        // Under `--mmap` (or `<= 10` explicit files, which mirror `SliceByLine`
+        // binary semantics), ripgrep searches without converting NUL to `\n`.
+        let can_parallel_bin_convert = !args.has_mmap_binary_semantics()
             && !line_in_bom_probe
             && !need_bin_even_on_zero
             && !check_gnu_utf8
@@ -753,19 +1056,8 @@ where
         binary_nul_offset = Some(nul_pos as u64);
     }
 
-    let c0_n = if main_buf.len() < c0_cap && first_n == head_cap {
-        main_buf.resize(c0_cap, 0);
-        first_n
-            + crate::trigram_index::read_at_full(
-                file,
-                &mut main_buf[first_n..c0_cap],
-                first_n as u64,
-            )?
-    } else {
-        first_n
-    };
-
     #[cfg(target_os = "linux")]
+    // SAFETY: advisory only, on a descriptor that `file` keeps open.
     unsafe {
         use std::os::fd::AsRawFd;
         let _ = libc::posix_fadvise(
@@ -778,13 +1070,19 @@ where
 
     let check_binary_nul = check_binary_nul_init && !convert_nul_to_lf;
     let stop_any_chunk = convert_nul_to_lf && !count_lines_only;
+    // For `--files-without-match` ripgrep keeps reading past a match, and a NUL
+    // anywhere later in an implicit file changes its exit code.
+    let reads_past_match = bin_mode == BinMode::Quit
+        && matches!(mode, SearchMode::FilesWithoutMatch);
     let stop_after_first = stop_any_chunk
-        || args.quit_after_match()
-        || (args.stats().is_none()
-            && matches!(
-                mode,
-                SearchMode::FilesWithMatches | SearchMode::FilesWithoutMatch
-            ));
+        || (!reads_past_match
+            && (args.quit_after_match()
+                || (args.stats().is_none()
+                    && matches!(
+                        mode,
+                        SearchMode::FilesWithMatches
+                            | SearchMode::FilesWithoutMatch
+                    ))));
     let need_line_numbers = !convert_nul_to_lf
         && args.line_number_needed()
         && !args.quit_after_match()
@@ -796,14 +1094,13 @@ where
             (MAX_BUFFERED_MATCH_BYTES / num_chunks).clamp(4 * 1024, 64 * 1024)
         };
 
-    let mut base_worker_searcher = grep::searcher::SearcherBuilder::new();
-    base_worker_searcher
+    let mut searcher_builder = grep::searcher::SearcherBuilder::new();
+    searcher_builder
         .line_terminator(grep::matcher::LineTerminator::byte(b'\n'))
         .line_number(need_line_numbers)
         .multi_line(false)
         .memory_map(grep::searcher::MmapChoice::never())
         .bom_sniffing(false);
-    let template_searcher = base_worker_searcher.build();
 
     let outcomes = DisjointOutcomes(
         (0..num_chunks)
@@ -821,9 +1118,11 @@ where
     let ctx = SliceCtx {
         num_chunks,
         chunk_size,
+        path,
         file,
         file_len,
         bin_mode,
+        mmap_binary_semantics: args.has_mmap_binary_semantics(),
         need_line_numbers,
         count_lines_only,
         check_binary_nul,
@@ -843,96 +1142,59 @@ where
         first_io_err: &first_io_err,
     };
 
-    let probe_chunks = (num_chunks / 8).clamp(1, 4).min(num_chunks);
-    let mut main_searcher = template_searcher.clone();
-    let t_probe = Instant::now();
-    let mut probed_bytes = 0usize;
-    for c in 0..probe_chunks {
-        if ctx.should_skip(c) {
-            break;
-        }
-        let preloaded = (c == 0).then_some(c0_n);
-        probed_bytes += ctx.process_chunk(
-            c,
-            preloaded,
-            &mut main_buf,
-            &mut main_overflow,
-            base_matcher,
-            &mut main_searcher,
-        );
-    }
-    let probe_secs = t_probe.elapsed().as_secs_f64();
-
-    if probe_chunks < num_chunks
-        && !ctx.should_skip(probe_chunks)
-        && first_io_err.lock().unwrap().is_none()
-    {
-        const DDR5_BUDGET_BPS: f64 = 56_000_000_000.0;
-        let core_bps = (probed_bytes.max(1) as f64) / probe_secs.max(1e-9);
-        let cap_w = match (file_len >= 64 << 20, core_bps >= 4_500_000_000.0) {
-            (true, true) => max_workers.min(12),
-            (true, false) => max_workers.min(16),
-            (false, true) => max_workers.min(6),
-            (false, false) => max_workers.min(8),
+    // The first chunk runs alone: it often settles the answer or shows that the
+    // output is too dense to buffer, and it times the pattern on this machine.
+    let mut main_searcher = searcher_builder.build();
+    let chunk0_started = Instant::now();
+    ctx.process_chunk(
+        0,
+        first_n,
+        file,
+        &mut main_bufs,
+        base_matcher,
+        &mut main_searcher,
+    );
+    let rest = num_chunks - 1;
+    let workers = target_workers(rest, chunk0_started.elapsed(), max_threads);
+    let batch = (rest / (workers * 4)).clamp(1, MAX_WORKER_BATCH_CHUNKS);
+    let next_chunk = AtomicUsize::new(1);
+    let claim_chunks =
+        |file: &File, bufs: &mut ReadBufs, m: &M, searcher: &mut Searcher| {
+            loop {
+                let first = next_chunk.fetch_add(batch, Ordering::Relaxed);
+                if first >= num_chunks {
+                    return;
+                }
+                for c in first..(first + batch).min(num_chunks) {
+                    if ctx.should_skip(c) {
+                        return;
+                    }
+                    ctx.process_chunk(c, 0, file, bufs, m, searcher);
+                }
+            }
         };
-        let min_w = cap_w.min(if file_len >= 32 << 20 { 4 } else { 3 });
-        let rem_chunks = num_chunks - probe_chunks;
-        let batch_chunks = (rem_chunks / (cap_w.max(1) * 2))
-            .clamp(1, MAX_WORKER_BATCH_CHUNKS);
-        let rem_batches = rem_chunks.div_ceil(batch_chunks);
-        let dyn_workers = ((DDR5_BUDGET_BPS / core_bps).ceil() as usize)
-            .clamp(min_w, cap_w.max(min_w))
-            .min(rem_batches.max(1));
-
-        let next_chunk = AtomicUsize::new(probe_chunks);
-        let run_worker =
-            |slot: &mut [u8], mut ov: Vec<u8>, mut srch: Searcher, m: &M| {
-                loop {
-                    let base_c =
-                        next_chunk.fetch_add(batch_chunks, Ordering::Relaxed);
-                    if base_c >= num_chunks || ctx.should_skip(base_c) {
-                        break;
-                    }
-                    for c in base_c..(base_c + batch_chunks).min(num_chunks) {
-                        if ctx.should_skip(c) {
-                            break;
-                        }
-                        let _ = ctx.process_chunk(
-                            c, None, slot, &mut ov, m, &mut srch,
-                        );
-                    }
-                }
-            };
-
-        if dyn_workers <= 1 {
-            run_worker(
-                &mut main_buf,
-                main_overflow,
-                main_searcher,
+    let help = || {
+        let own_file = reopen_for_helper(ctx.path, file_len);
+        let file = own_file.as_ref().unwrap_or(ctx.file);
+        // Each clone brings its own regex scratch space, which avoids
+        // contention between workers.
+        let m = base_matcher.clone();
+        let mut searcher = searcher_builder.build();
+        with_read_bufs(slot_len, |bufs| {
+            claim_chunks(file, bufs, &m, &mut searcher)
+        });
+    };
+    if !ctx.should_skip(1) {
+        POOL.run(workers - 1, &help, || {
+            claim_chunks(
+                file,
+                &mut main_bufs,
                 base_matcher,
+                &mut main_searcher,
             );
-        } else {
-            std::thread::scope(|scope| {
-                for _ in 1..dyn_workers {
-                    let (srch, m) =
-                        (template_searcher.clone(), base_matcher.clone());
-                    let _ = std::thread::Builder::new()
-                        .stack_size(128 * 1024)
-                        .spawn_scoped(scope, move || {
-                            let mut slot = vec![0u8; base_cap];
-                            run_worker(&mut slot, Vec::new(), srch, &m);
-                        });
-                }
-                run_worker(
-                    &mut main_buf,
-                    main_overflow,
-                    main_searcher,
-                    base_matcher,
-                );
-            });
-        }
+        });
     }
-    drop(main_buf);
+    READ_BUFS.set(main_bufs);
 
     if fallback_to_seq.load(Ordering::Relaxed) {
         return Ok(ScanOutcome::FallbackSeq);
@@ -992,9 +1254,7 @@ where
                         return Ok(ScanOutcome::FallbackSeq);
                     }
                     let mut tail = vec![0u8; seq_read_cap];
-                    let n = crate::trigram_index::read_at_full(
-                        file, &mut tail, span_abs,
-                    )?;
+                    let n = pread_full(file, &mut tail, span_abs)?;
                     if memchr::memchr(0, &tail[..n]).is_some() {
                         return Ok(ScanOutcome::FallbackSeq);
                     }
@@ -1124,5 +1384,101 @@ fn replay_with_concrete_matcher<M: Matcher, W: WriteColor>(
             replay_lines(searcher, iter(), total_bytes, None, &mut sink)?;
             Ok(SearchResult::new(sink.has_match(), Some(sink.stats().clone())))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replaces_sparse_and_dense_nuls() {
+        for len in [0, 1, 31, 33, 4095, 4097, 20_000] {
+            for step in [1, 2, 7, 4096, 9001] {
+                let mut buf: Vec<u8> = (0..len)
+                    .map(|i| if i % step == 0 { 0 } else { b'a' })
+                    .collect();
+                let want: Vec<u8> = buf
+                    .iter()
+                    .map(|&b| if b == 0 { b'\n' } else { b })
+                    .collect();
+                replace_nul_with_lf(&mut buf);
+                assert!(buf == want, "len {len}, step {step}");
+            }
+        }
+    }
+
+    #[test]
+    fn chunk_size_follows_l2_and_bounds_the_table() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(chunk_size_for(MIB, 1 << 20), 256 * 1024);
+        assert_eq!(chunk_size_for(MIB, 256 * 1024), 128 * 1024);
+        assert_eq!(chunk_size_for(MIB, 16 << 20), 256 * 1024);
+        let tib = MIB * MIB;
+        assert!(
+            tib.div_ceil(chunk_size_for(tib, 1 << 20) as u64) <= MAX_CHUNKS
+        );
+    }
+
+    #[test]
+    fn worker_count_scales_with_work() {
+        let us = Duration::from_micros;
+        // A 512 KiB literal search is over before a helper would start.
+        assert_eq!(target_workers(1, us(60), 16), 1);
+        assert_eq!(target_workers(1600, us(60), 16), 16);
+        // Slow patterns fan out even on small files, one chunk each at most.
+        assert_eq!(target_workers(3, us(100_000), 16), 4);
+        assert_eq!(target_workers(1600, us(60), 1), 1);
+        assert_eq!(target_workers(1600, Duration::ZERO, 16), 1);
+    }
+
+    fn test_pool() -> &'static WorkerPool {
+        Box::leak(Box::new(WorkerPool {
+            state: Mutex::default(),
+            wake: Condvar::new(),
+            idle: Condvar::new(),
+            started: Mutex::new(0),
+        }))
+    }
+
+    #[test]
+    fn pool_runs_every_item_once_and_reuses_threads() {
+        let pool = test_pool();
+        for helpers in [3, 0, 1, 3, 2].repeat(200) {
+            let next = AtomicUsize::new(0);
+            let hits: Vec<AtomicUsize> =
+                (0..64).map(|_| AtomicUsize::new(0)).collect();
+            let work = || {
+                while let Some(hit) =
+                    hits.get(next.fetch_add(1, Ordering::Relaxed))
+                {
+                    hit.fetch_add(1, Ordering::Relaxed);
+                }
+            };
+            pool.run(helpers, &work, work);
+            assert!(hits.iter().all(|h| h.load(Ordering::Relaxed) == 1));
+        }
+        assert_eq!(*pool.started.lock().unwrap(), 3);
+    }
+
+    #[test]
+    fn pool_propagates_helper_panics_and_survives_them() {
+        let pool = test_pool();
+        let entered = AtomicBool::new(false);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            let job = || {
+                entered.store(true, Ordering::Release);
+                panic!("helper failed");
+            };
+            pool.run(1, &job, || {
+                while !entered.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+            });
+        }));
+        assert!(result.is_err());
+        let ran = AtomicBool::new(false);
+        pool.run(1, &|| {}, || ran.store(true, Ordering::Relaxed));
+        assert!(ran.into_inner());
     }
 }

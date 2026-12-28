@@ -29,6 +29,7 @@ const MAX_SMALL: usize = 65_536;
 
 pub use self::core::is_glibc_utf8;
 pub use self::mmap::MmapChoice;
+use self::mmap::SnapshotPlan;
 
 mod core;
 mod glue;
@@ -845,22 +846,31 @@ impl Searcher {
             log::trace!("{:?}: searching via memory map", path);
             return self.search_slice(matcher, slice, write_to);
         }
-        if let Some(limit) = self.config.mmap.snapshot_limit(file, path) {
+        let snapshot_plan = self.config.mmap.snapshot_plan(file, path);
+        if let Some(plan) = snapshot_plan
+            && (matches!(plan, SnapshotPlan::Whole { .. })
+                || !self.multi_line_with_matcher(&matcher))
+        {
             let mut rdr = file;
-            let mut buf = Vec::with_capacity(limit.min(8 * 1024));
             let max_bytes = self.config.max_bytes.unwrap_or(u64::MAX);
+            let (whole_limit, want) = match plan {
+                SnapshotPlan::Whole { max_len } => {
+                    (Some(max_len), max_len as u64 + 1)
+                }
+                SnapshotPlan::Stream => (None, DEFAULT_BUFFER_CAPACITY as u64),
+            };
+            let mut buf = Vec::with_capacity(want.min(64 * 1024) as usize);
             (&mut rdr)
-                .take(max_bytes.min(limit as u64 + 1))
+                .take(max_bytes.min(want))
                 .read_to_end(&mut buf)
                 .map_err(S::Error::error_io)?;
-            if buf.len() <= limit {
+            if whole_limit.is_some_and(|limit| buf.len() <= limit) {
                 log::trace!("{:?}: searching via heap snapshot", path);
                 return self.search_slice(matcher, &buf, write_to);
             }
-            // The file grew past the limit since it was stat'ed: carry on
-            // from the bytes already read.
-            let rest = io::Cursor::new(buf).chain(rdr);
-            return self.search_reader(matcher, rest, write_to);
+            // The file is too big to hold in memory (or grew past the limit
+            // since it was stat'ed): carry on from the bytes already read.
+            return self.search_head_then_file(matcher, &buf, rdr, write_to);
         }
         // Fast path for multi-line searches of files when memory maps are not
         // enabled. This pre-allocates a buffer roughly the size of the file,
@@ -949,27 +959,75 @@ impl Searcher {
     /// of binary bytes so `SliceByLine` skips re-scanning it.
     #[cfg(unix)]
     fn small_file_plan(&self, data: &[u8]) -> SmallFilePlan {
+        // The incremental reader searches an unterminated last line, and any
+        // lines that end within its 3-byte first read, as buffers of their
+        // own, which look-around and GNU context separators can observe.
+        let term = self.config.line_term.as_byte();
+        if (data.last().is_some_and(|&b| b != term)
+            && memchr::memrchr(term, data).is_some())
+            || memchr::memchr(term, &data[..data.len().min(3)]).is_some()
+        {
+            return SmallFilePlan::Reader;
+        }
         if let Some(cb) = self.config.binary.convert_byte() {
             if memchr::memchr(cb, data).is_some() {
                 SmallFilePlan::Reader
             } else {
                 SmallFilePlan::Slice { check_binary: false }
             }
-        } else if let Some(qb) = self.config.binary.quit_byte() {
-            if data.len() <= 3
-                || memchr::memchr(qb, &data[..3]).is_some()
-                || memchr::memchr(self.config.line_term.as_byte(), &data[..3])
-                    .is_none()
-            {
-                SmallFilePlan::Slice { check_binary: true }
-            } else if memchr::memchr(qb, &data[3..]).is_some() {
-                SmallFilePlan::Reader
-            } else {
-                SmallFilePlan::Slice { check_binary: false }
-            }
         } else {
-            SmallFilePlan::Slice { check_binary: false }
+            // No line ends within the first read, so a quit byte anywhere
+            // stops both strategies before any line is searched.
+            SmallFilePlan::Slice {
+                check_binary: self.config.binary.quit_byte().is_some(),
+            }
         }
+    }
+
+    /// Incrementally search `head`, the first bytes of a file, followed by the
+    /// `rest` of it, detecting binary data exactly as `search_slice` would on
+    /// the whole file.
+    fn search_head_then_file<M, S>(
+        &mut self,
+        matcher: M,
+        head: &[u8],
+        rest: &File,
+        write_to: S,
+    ) -> Result<(), S::Error>
+    where
+        M: Matcher,
+        S: Sink,
+    {
+        let mut rdr = head.chain(rest);
+        // `search_slice` hands these off to `search_reader` as well, or
+        // searches the whole input at once.
+        if self.slice_needs_transcoding(head)
+            || self.config.gnu_block_read_size.is_some()
+            || self.multi_line_with_matcher(&matcher)
+        {
+            return self.search_reader(matcher, rdr, write_to);
+        }
+        self.check_config(&matcher).map_err(S::Error::error_config)?;
+        log::trace!("searching via roll buffer with slice binary detection");
+
+        let max_bytes = self.config.max_bytes.unwrap_or(u64::MAX);
+        let mut rdr = (&mut rdr as &mut dyn io::Read).take(max_bytes);
+        let rdr: &mut dyn io::Read = &mut rdr;
+        let mut line_buffer = self.line_buffer.borrow_mut();
+        line_buffer.set_binary_detection(line_buffer::BinaryDetection::None);
+        let res = ReadByLine::with_slice_binary(
+            self,
+            matcher,
+            LineBufferReader::new(rdr, &mut *line_buffer),
+            head,
+            write_to,
+        )
+        .run();
+        line_buffer.set_binary_detection(self.config.binary.0);
+        line_buffer.shrink_if_oversized(
+            self.config.line_buffer_capacity.max(MAX_RETAINED_BUFFER_CAPACITY),
+        );
+        res
     }
 
     /// Execute a search over any implementation of `std::io::Read` and write
@@ -1275,6 +1333,17 @@ impl Searcher {
     #[inline]
     pub fn binary_detection(&self) -> &BinaryDetection {
         &self.config.binary
+    }
+
+    /// Returns true when explicit regular files are searched with the binary
+    /// detection of a memory map: only the first 64 KiB and the lines given to
+    /// the sink are checked for binary data. This holds for `MmapChoice::auto`
+    /// and `MmapChoice::heap_snapshot`, except on macOS, where neither applies.
+    #[inline]
+    pub fn has_mmap_binary_semantics(&self) -> bool {
+        !cfg!(target_os = "macos")
+            && (self.config.mmap.is_enabled()
+                || self.config.mmap.is_heap_snapshot())
     }
 
     /// Returns true if and only if this searcher is configured to invert its
@@ -1593,6 +1662,8 @@ fn slice_has_bom(slice: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use bstr::ByteSlice;
+
     use crate::testutil::{KitchenSink, RegexMatcher};
 
     use super::*;
@@ -1751,14 +1822,7 @@ mod tests {
             for at in [30, 65_520, data.len() - 40] {
                 data[at..at + 6].copy_from_slice(b"needle");
             }
-            let scratch_base = std::env::var_os("TMPDIR")
-                .map(std::path::PathBuf::from)
-                .filter(|p| !p.starts_with("/tmp") && p.is_dir())
-                .unwrap_or_else(|| std::path::PathBuf::from("/var/tmp"));
-            let path = scratch_base.join(format!(
-                "grep-searcher-once-{}.txt",
-                std::process::id()
-            ));
+            let path = scratch_file("once");
             std::fs::write(&path, &data).unwrap();
 
             let mut expected = KitchenSink::new();
@@ -1786,5 +1850,184 @@ mod tests {
                 assert!(after - before < data.len() as u64 + 4096);
             }
         }
+    }
+
+    /// A heap snapshot streams files over its limit, but must report exactly
+    /// what searching the whole file as one slice does.
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn heap_snapshot_stream_matches_slice() {
+        const LINE: usize = 256;
+        const CUT: u64 = 150_001;
+        let base: Vec<u8> = (0..800)
+            .flat_map(|i| {
+                let word = if i % 7 == 0 { "foo" } else { "bar" };
+                let pad = LINE - 10;
+                format!("{i:05} {word}{:pad$}\n", "").into_bytes()
+            })
+            .collect();
+        assert_eq!(base.len(), 800 * LINE);
+        // Lines 14, 35 and 560 match. The first 256 lines are the header.
+        let nul_sets: [&[usize]; 8] = [
+            &[],
+            &[40 * LINE + 20],
+            &[35 * LINE + 20],
+            &[500 * LINE + 20],
+            &[560 * LINE + 20],
+            &[561 * LINE + 20],
+            &[65_535],
+            &[65_536, 14 * LINE + 20, 560 * LINE],
+        ];
+        let path = scratch_file("snapshot-stream");
+        for nuls in nul_sets {
+            let mut data = base.clone();
+            nuls.iter().for_each(|&i| data[i] = 0);
+            data.extend_from_slice(b"last foo");
+            std::fs::write(&path, &data).unwrap();
+            for cfg in 0..3 * 5 * 16 {
+                let bit = |n: u32| (cfg / 15) >> n & 1 == 1;
+                let (invert, limit, cut, single_line) =
+                    (bit(0), bit(1), bit(2), bit(3));
+                let context = cfg / 3 % 5;
+                let after = context & 1 == 1;
+                let mut searcher = SearcherBuilder::new()
+                    .binary_detection(match cfg % 3 {
+                        0 => BinaryDetection::convert(0),
+                        1 => BinaryDetection::quit(0),
+                        _ => BinaryDetection::none(),
+                    })
+                    .invert_match(invert)
+                    .after_context(2 * usize::from(after))
+                    .max_matches(limit.then_some(300))
+                    .max_bytes(cut.then_some(CUT))
+                    .before_context(usize::from(context & 2 == 2))
+                    .passthru(context == 4)
+                    .memory_map(MmapChoice::heap_snapshot(4096))
+                    .build();
+                assert!(searcher.has_mmap_binary_semantics());
+                let mut matcher = RegexMatcher::new("foo");
+                if single_line {
+                    matcher.set_line_term(Some(LineTerminator::byte(b'\n')));
+                }
+
+                let end = if cut { CUT as usize } else { data.len() };
+                let mut want = KitchenSink::new();
+                searcher
+                    .search_slice(&matcher, &data[..end], &mut want)
+                    .unwrap();
+                let mut got = KitchenSink::new();
+                searcher.search_path(&matcher, &path, &mut got).unwrap();
+                let (mut got, mut want) = (got.as_bytes(), want.as_bytes());
+                if invert && after && limit && single_line {
+                    // Once an inverted search hits its limit, a slice counts
+                    // everything it was given as searched.
+                    let lines = |out| memchr::memmem::rfind(out, b"\nbyte");
+                    got = &got[..lines(got).unwrap()];
+                    want = &want[..lines(want).unwrap()];
+                }
+                assert!(got == want, "nuls: {nuls:?}, cfg: {cfg}");
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+
+        // Later searches of streams detect binary data everywhere again.
+        let mut data = base.clone();
+        data[500 * LINE + 20] = 0;
+        std::fs::write(&path, &data).unwrap();
+        let matcher = RegexMatcher::new("foo");
+        let mut searcher = SearcherBuilder::new()
+            .binary_detection(BinaryDetection::quit(0))
+            .memory_map(MmapChoice::heap_snapshot(4096))
+            .build();
+        searcher.search_path(&matcher, &path, KitchenSink::new()).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let mut sink = KitchenSink::new();
+        searcher.search_reader(&matcher, &data[..], &mut sink).unwrap();
+        let tail = format!("binary offset:{}\n", 500 * LINE + 20);
+        assert!(sink.as_bytes().ends_with(tail.as_bytes()));
+        assert!(!Searcher::new().has_mmap_binary_semantics());
+    }
+
+    /// Matching lines within the context that follows the last permitted match
+    /// are still reported as matches when searching multiple lines.
+    #[test]
+    fn multi_line_limit_then_context() {
+        let haystack = b"foo a\nfoo b\nzz\n";
+        let search = |pattern, invert| {
+            let mut sink = KitchenSink::new();
+            SearcherBuilder::new()
+                .multi_line(true)
+                .invert_match(invert)
+                .max_matches(Some(1))
+                .after_context(3)
+                .build()
+                .search_slice(RegexMatcher::new(pattern), haystack, &mut sink)
+                .unwrap();
+            String::from_utf8(sink.as_bytes().to_vec()).unwrap()
+        };
+        assert_eq!(
+            search(r"foo\s", false),
+            "1:0:foo a\n2:6:foo b\n3-12-zz\n\nbyte count:12\n"
+        );
+        assert_eq!(
+            search(r"zz\s", true),
+            "1:0:foo a\n2-6-foo b\n3-12-zz\n\nbyte count:15\n"
+        );
+    }
+
+    /// Searching a small file in one read reports what the incremental reader
+    /// does, including where the reader's buffers begin and end.
+    #[test]
+    #[cfg(unix)]
+    fn small_file_plan_matches_reader() {
+        let path = scratch_file("small-plan");
+        for data in [
+            &b"\0foo"[..],
+            b"x\0foo",
+            b"abcd\0foo",
+            b"abcd\0foo\0",
+            b"a\0bcd\0foo\0",
+            b"abcd\nfoo",
+            b"foo",
+            b"",
+            b"a\nbcd\0foo\n",
+            b"abcd\0\nfoo\n",
+        ] {
+            std::fs::write(&path, data).unwrap();
+            for term in [b'\n', 0] {
+                for detection in [
+                    BinaryDetection::none(),
+                    BinaryDetection::quit(0),
+                    BinaryDetection::convert(0),
+                ] {
+                    let mut matcher = RegexMatcher::new("^foo|zz");
+                    matcher.set_line_term(Some(LineTerminator::byte(term)));
+                    let mut searcher = SearcherBuilder::new()
+                        .line_terminator(LineTerminator::byte(term))
+                        .binary_detection(detection.clone())
+                        .after_context(1)
+                        .build();
+                    let mut want = KitchenSink::new();
+                    searcher.search_reader(&matcher, data, &mut want).unwrap();
+                    let mut got = KitchenSink::new();
+                    searcher.search_path(&matcher, &path, &mut got).unwrap();
+                    assert_eq!(
+                        got.as_bytes().as_bstr(),
+                        want.as_bytes().as_bstr(),
+                        "data: {:?}, term: {term}, {detection:?}",
+                        data.as_bstr(),
+                    );
+                }
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    fn scratch_file(name: &str) -> std::path::PathBuf {
+        let base = std::env::var_os("TMPDIR")
+            .map(std::path::PathBuf::from)
+            .filter(|p| !p.starts_with("/tmp") && p.is_dir())
+            .unwrap_or_else(|| std::path::PathBuf::from("/var/tmp"));
+        base.join(format!("grep-searcher-{name}-{}", std::process::id()))
     }
 }

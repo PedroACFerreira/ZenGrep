@@ -1103,9 +1103,7 @@ mod tests {
                 .line_terminator(Some(b'\n'))
                 .build(pat)
                 .unwrap();
-            if crate::simd_accel::detect_simd_tier()
-                != crate::simd_accel::SimdTier::Scalar
-            {
+            if crate::simd_accel::detect_simd_tier().has_teddy() {
                 assert!(
                     m_suf.case_fold_prefilter.is_some()
                         && m_suf.fast_line_regex.is_none(),
@@ -1142,6 +1140,82 @@ mod tests {
             .unwrap();
         let m = matcher.find_candidate_line(b"afoo ").unwrap().unwrap();
         assert!(matches!(m, LineMatchKind::Candidate(_)));
+    }
+
+    /// `(?i)` words with an `s` or `k` still find the lines that spell it with
+    /// U+017F or U+212A, wherever those fall in the prefilter's vectors.
+    #[test]
+    fn case_insensitive_long_s_and_kelvin_lines() {
+        let words = [
+            "ru\u{017f}t",
+            "\u{017f}tatus",
+            "to\u{212a}en",
+            "\u{212a}ey",
+            "s\u{017f}k\u{212a}",
+            "RUST",
+        ];
+        for pat in [
+            "(?i)status|token|rust|key",
+            "(?i)status",
+            "(?i)token",
+            "(?i)rust",
+            "(?i)key",
+            "(?i)sskk",
+        ] {
+            for (pat, bounded) in
+                [(pat.to_string(), false), (format!(r"\b(?:{pat})\b"), true)]
+            {
+                let m = RegexMatcherBuilder::new()
+                    .line_terminator(Some(b'\n'))
+                    .build(&pat)
+                    .unwrap();
+                if crate::simd_accel::detect_simd_tier().has_teddy() {
+                    assert!(m.case_fold_prefilter.is_some(), "{pat}");
+                }
+                for word in words {
+                    let folded = word.to_lowercase().replace('\u{017f}', "s");
+                    let matches = pat
+                        .trim_start_matches(r"\b(?:")
+                        .trim_start_matches("(?i)")
+                        .trim_end_matches(r")\b")
+                        .split('|')
+                        .any(|p| p == folded);
+                    for pad in (0..=70).chain(120..=132) {
+                        for (sep, tail) in
+                            [(" ", ""), (" ", " x\n"), ("x", "x\nnone\n")]
+                        {
+                            let mut hay = vec![b'.'; pad];
+                            if pad > 8 {
+                                hay[pad / 2] = b'\n';
+                            }
+                            hay.extend_from_slice(sep.as_bytes());
+                            let at = hay.len();
+                            hay.extend_from_slice(word.as_bytes());
+                            hay.extend_from_slice(tail.as_bytes());
+
+                            let want = matches && !(bounded && sep == "x");
+                            assert_eq!(m.is_match(&hay).unwrap(), want);
+                            let got = m.find_candidate_line(&hay).unwrap();
+                            if want {
+                                let line =
+                                    if pad > 8 { pad / 2 + 1 } else { 0 };
+                                let Some(
+                                    LineMatchKind::Candidate(off)
+                                    | LineMatchKind::Confirmed(off),
+                                ) = got
+                                else {
+                                    panic!("{pat} missed {word} at {at}");
+                                };
+                                assert!(
+                                    (line..=at + word.len()).contains(&off),
+                                    "{pat} {word} at {at}: {off}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Windowed search for Unicode word boundaries reports exactly what one whole-buffer search does.

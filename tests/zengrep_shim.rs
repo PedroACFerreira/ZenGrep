@@ -747,3 +747,45 @@ fn shim_skipped_links_binary_notice_and_delegated_patterns() {
         assert_eq!((ex.status.code(), ex.stderr.len()), (Some(0), 0));
     }
 }
+
+/// `-q -m N` still reports missing operands, `-P -w` wraps patterns with unbalanced parentheses, and
+/// context separators around invalid UTF-8 lines all match GNU grep.
+#[test]
+fn shim_quiet_max_count_pcre2_word_and_invalid_utf8_context() {
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_wave_gaps");
+    let Some(lay) = layout(&dir) else { return };
+    write_tree(dir.path(), &[("a", "foo\n"), ("p", "a b\n)\n) (\nx) y\n")]);
+    let check = |args: &[&str]| {
+        let run = |prog: &Path, force: bool| {
+            let cwd = Some(dir.path());
+            run_prog_lc(prog, cwd, &lay.path, "C.UTF-8", force, args)
+        };
+        let (got, exp) = (run(&lay.grep, true), run(&lay.sys, false));
+        let ctx = format!("{args:?}");
+        assert_same(&got, &exp, false, &ctx);
+        assert_eq!(got.stderr.is_empty(), exp.stderr.is_empty(), "{ctx}");
+        got.status.code()
+    };
+
+    assert_eq!(check(&["-rqc", "-m2", "foo", "a", "missing"]), Some(2));
+    assert_eq!(check(&["-q", "-m2", "foo", "a", "missing"]), Some(2));
+    assert_eq!(check(&["-rq", "-m1", "foo", "a", "missing"]), Some(0));
+
+    #[cfg(feature = "pcre2")]
+    assert_eq!(check(&["-n", "-P", "-w", ")([[:space:]]", "p"]), Some(0));
+
+    fs::create_dir(dir.path().join("u")).unwrap();
+    for body in [
+        &b"foo\n\xff\nx"[..],
+        b"\xff\nx",
+        b"q\nfoo\n\xff\nx",
+        b"q\n\xff\nfoo\nx",
+        b"foo\n\xff\nx\n",
+    ] {
+        fs::write(dir.path().join("u/f"), body).unwrap();
+        check(&["-r", "-v", "-A2", "foo", "u"]);
+    }
+}

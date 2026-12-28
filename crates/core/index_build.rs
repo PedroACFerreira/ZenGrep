@@ -18,7 +18,7 @@ use super::{
     BUILD_BATCH_FILES, CHUNK_OVERLAP, CHUNK_WINDOW, DIR_LEN_FLAG_FOLLOW_ONLY,
     DIR_LEN_FLAG_FOLLOW_UNSAFE, DIR_LEN_FLAG_HIDDEN_DEFAULT, DiskDirRec,
     DiskFileRec, DiskTriEntry, FILE_FLAG_ALWAYS_SCAN, FILE_FLAG_BINARY_NUL,
-    FILE_FLAG_HIDDEN_DEFAULT, FILE_FLAG_IN_HIDDEN_DIR,
+    FILE_FLAG_BUNDLE, FILE_FLAG_HIDDEN_DEFAULT, FILE_FLAG_IN_HIDDEN_DIR,
     FILE_FLAG_MULTI_HARDLINK, FILE_FLAG_SYMLINK, FxBuildHasher, FxHashMap,
     LoadedIndex, MAX_INDEXED_FILE_SIZE, StatStamp, ascii_lowercase_in_place,
     cache_dir, collect_whitelisted_dot_entries, compute_posting_csum32,
@@ -87,6 +87,13 @@ impl PerFileExtracted {
         self.clear();
         self.include_file = true;
         self.flags = FILE_FLAG_ALWAYS_SCAN;
+    }
+
+    /// For a file read in full whose content rules out filtering it: true until it changes.
+    #[inline]
+    fn set_always_scan_for_content(&mut self) {
+        self.set_always_scan();
+        self.flags |= FILE_FLAG_BUNDLE;
     }
 
     #[inline]
@@ -343,7 +350,7 @@ impl ExtractWorkerState {
             || self.file_buf.starts_with(&[0xFE, 0xFF])
             || self.file_buf.starts_with(&[0xEF, 0xBB, 0xBF])
         {
-            out.set_always_scan();
+            out.set_always_scan_for_content();
             return;
         }
         // A NUL inside the searcher's first full read rejects the file unseen. Its BOM probe reads
@@ -355,7 +362,7 @@ impl ExtractWorkerState {
             if nul_pos < 64 * 1024 && !line_in_bom_probe {
                 out.set_empty_single_chunk(FILE_FLAG_BINARY_NUL);
             } else {
-                out.set_always_scan();
+                out.set_always_scan_for_content();
             }
             return;
         }
@@ -373,7 +380,7 @@ impl ExtractWorkerState {
                     &mut self.seen_slots,
                     &mut self.seen_gen,
                 ) {
-                    out.set_always_scan();
+                    out.set_always_scan_for_content();
                     return;
                 }
                 chunk_count += 1;
@@ -874,7 +881,6 @@ fn try_match_incremental(
         }
     }
 
-    const BUNDLE_MIN_BYTES: u64 = (MAX_CHUNK_TRIGRAMS as u64) + 3;
     for (ni_idx, &ofid) in reused_old_fid.iter().enumerate() {
         if ofid == u32::MAX
             || !matches!(raw_plans[ni_idx], ReusedRawPlan::ExtractFresh)
@@ -888,7 +894,8 @@ fn try_match_incremental(
                 && (of.size < 3
                     || ((of.flags & FILE_FLAG_SYMLINK) != 0
                         && !old_had_chunk[ofid as usize])))
-            || (is_always_scan && of.size >= BUNDLE_MIN_BYTES);
+            || (of.flags & FILE_FLAG_BUNDLE) != 0
+            || of.size > MAX_INDEXED_FILE_SIZE;
         if reuse_empty {
             raw_plans[ni_idx] =
                 ReusedRawPlan::ReusedNoChunks { old_fid: ofid };
@@ -2092,7 +2099,9 @@ fn execute_incremental_write(
                 sc_packer.flush();
             }
             let reused_flags = old_files[old_fid as usize].flags
-                & (FILE_FLAG_ALWAYS_SCAN | FILE_FLAG_BINARY_NUL);
+                & (FILE_FLAG_ALWAYS_SCAN
+                    | FILE_FLAG_BINARY_NUL
+                    | FILE_FLAG_BUNDLE);
             let file_id = append_disk_file(
                 &mut disk_files,
                 ctx.disk_dirs,
@@ -2423,5 +2432,197 @@ impl IncrementalMerger<'_> {
         }
         self.stream_enc.finish(&mut self.enc_buf);
         pw.emit_stream(tri, merged_df, &self.enc_buf)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        collections::HashMap,
+        fs::{self, File},
+        path::PathBuf,
+        process::Command,
+        time::{Duration, SystemTime},
+    };
+
+    use grep::regex::TrigramPlan;
+
+    use super::{
+        super::{
+            FILE_FLAG_ALWAYS_SCAN, FILE_FLAG_BUNDLE, HDR_FLAG_IDENTITY_CHUNKS,
+            LoadedIndex, index_file_path, load_index,
+        },
+        ReusedRawPlan, build_index_for_root, prepare_repo_scan,
+        try_match_incremental,
+    };
+
+    const CHILD_ROOT: &str = "ZRG_TEST_REBUILD_ROOT";
+    const CHILD_TEST: &str = "trigram_index::index_build::tests::rebuilds_retake_racy_verdicts_only";
+
+    fn flags_by_name(idx: &LoadedIndex) -> HashMap<&str, u32> {
+        idx.try_files()
+            .unwrap()
+            .iter()
+            .map(|f| (idx.rec_name(f).unwrap(), f.flags))
+            .collect()
+    }
+
+    /// Whether the index proposes `name` for the trigram `qzx`; `None` when it cannot tell.
+    fn finds(idx: &LoadedIndex, name: &str) -> Option<bool> {
+        let n = idx.num_files();
+        let (bits, _) = idx.eval_plan_file_bits(
+            &TrigramPlan::Tri(*b"qzx"),
+            n,
+            n.div_ceil(64),
+            (idx.hdr.flags & HDR_FLAG_IDENTITY_CHUNKS) != 0,
+            false,
+        )?;
+        let fid = idx
+            .try_files()?
+            .iter()
+            .position(|f| idx.rec_name(f) == Some(name))?;
+        Some((bits[fid >> 6] >> (fid & 63)) & 1 == 1)
+    }
+
+    /// The cache folder comes from the environment, which threads of a test binary share, so the
+    /// actual test runs in a child process with its own.
+    #[test]
+    fn rebuilds_retake_racy_verdicts_only() {
+        let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from)
+        else {
+            let base = crate::proc_shared::safe_scratch_parent()
+                .join(format!("zrg_rebuild_test_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(base.join("repo")).unwrap();
+            let base = fs::canonicalize(base).unwrap();
+            let out = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", CHILD_TEST, "--nocapture"])
+                .env(CHILD_ROOT, base.join("repo"))
+                .env("ZRG_CACHE_DIR", base.join("cache"))
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&base);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && text.contains("1 passed"),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            return;
+        };
+
+        // Incremental builds need at least 64 old files.
+        for i in 0..80 {
+            fs::write(root.join(format!("f{i}.txt")), format!("file {i}\n"))
+                .unwrap();
+        }
+        let mut code: Vec<u8> = (0..)
+            .flat_map(|i| format!("let row_{i} = {i};\n").into_bytes())
+            .take(50_000)
+            .collect();
+        code.extend_from_slice(b"\nqzx\n");
+        let mut state = 1u32;
+        let minified: Vec<u8> = (0..50_000)
+            .map(|_| {
+                state =
+                    state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let b = (state >> 16) as u8 % 68;
+                if b < 32 { b'!' + b } else { b'[' + (b - 32) }
+            })
+            .collect();
+        let mut late_nul = b"text line\n".repeat(7_000);
+        late_nul.push(0);
+        fs::write(root.join("code.rs"), &code).unwrap();
+        fs::write(root.join("min.js"), &minified).unwrap();
+        fs::write(root.join("bom.txt"), b"\xEF\xBB\xBFshort\n").unwrap();
+        fs::write(root.join("late_nul.dat"), &late_nul).unwrap();
+        let by_content = ["min.js", "bom.txt", "late_nul.dat"];
+        let bundle = FILE_FLAG_ALWAYS_SCAN | FILE_FLAG_BUNDLE;
+
+        // Until this moment passes, the file could change again without its timestamp showing it.
+        let settles = SystemTime::now() + Duration::from_secs(2);
+        File::options()
+            .write(true)
+            .open(root.join("code.rs"))
+            .unwrap()
+            .set_modified(settles)
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+
+        let plans = |old: &LoadedIndex| -> HashMap<String, ReusedRawPlan> {
+            let prep = prepare_repo_scan(&root, 2);
+            let inc = try_match_incremental(
+                old,
+                &prep.dirs,
+                &prep.grouped_raw,
+                &prep.raw_names,
+                None,
+            )
+            .expect("incremental build");
+            prep.grouped_raw
+                .iter()
+                .map(|it| it.basename(&prep.raw_names).to_owned())
+                .zip(inc.raw_plans)
+                .collect()
+        };
+        let check_by_content = |idx: &LoadedIndex| {
+            let (flags, plans) = (flags_by_name(idx), plans(idx));
+            for name in by_content {
+                assert_eq!(flags[name], bundle, "{name}");
+                assert!(
+                    matches!(
+                        plans[name],
+                        ReusedRawPlan::ReusedNoChunks { .. }
+                    ),
+                    "{name} would be read again"
+                );
+            }
+        };
+
+        build_index_for_root(&root, 2).unwrap();
+        let racy = load_index(&root).unwrap();
+        assert_eq!(flags_by_name(&racy)["code.rs"], FILE_FLAG_ALWAYS_SCAN);
+        assert_eq!(finds(&racy, "code.rs"), Some(false));
+        check_by_content(&racy);
+
+        while SystemTime::now() < settles + Duration::from_millis(50) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(matches!(
+            plans(&racy)["code.rs"],
+            ReusedRawPlan::ExtractFresh
+        ));
+        drop(racy);
+        for _ in 0..2 {
+            build_index_for_root(&root, 2).unwrap();
+            let settled = load_index(&root).unwrap();
+            assert_eq!(flags_by_name(&settled)["code.rs"], 0);
+            assert_eq!(finds(&settled, "code.rs"), Some(true));
+            assert!(!matches!(
+                plans(&settled)["code.rs"],
+                ReusedRawPlan::ExtractFresh
+            ));
+            check_by_content(&settled);
+        }
+
+        // A damaged index is refused or still right, never a panic or a wrong "not in there".
+        let path = index_file_path(&root);
+        let good = fs::read(&path).unwrap();
+        let step = (good.len() / 600).max(1);
+        for (round, at) in
+            (0..136).chain((136..good.len()).step_by(step)).enumerate()
+        {
+            let mut bad = good.clone();
+            bad[at] ^= 1 << (round % 8);
+            fs::write(&path, &bad).unwrap();
+            if let Some(idx) = load_index(&root) {
+                assert_ne!(finds(&idx, "code.rs"), Some(false), "byte {at}");
+            }
+            if round % 32 == 0 {
+                build_index_for_root(&root, 2).unwrap();
+                let rebuilt = load_index(&root).unwrap();
+                assert_eq!(finds(&rebuilt, "code.rs"), Some(true));
+            }
+        }
     }
 }

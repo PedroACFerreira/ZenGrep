@@ -10,7 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Command, Output};
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::util::{TestEnv, init_git_stub, write_tree};
 
@@ -1928,6 +1928,44 @@ fn high_entropy_bundle_is_scanned_instead_of_indexed() {
     fs::write(&bundle, "var small = 'BUNDLE_NEEDLE_552';\n").unwrap();
     set_mtime(&bundle, 1_700_000_002);
     check(&warm(&env, &repo), 0, "BUNDLE_NEEDLE_552");
+}
+
+/// A file too fresh to trust when it was indexed is scanned on every search. Once its timestamp has
+/// passed, the next build indexes it, even at a size where a scanned file could be a dense bundle.
+#[cfg(unix)]
+#[test]
+fn racy_big_file_is_indexed_once_its_timestamp_has_passed() {
+    let env = TestEnv::new("zidx_racy_big");
+    let repo = env.path("repo");
+    init_git_stub(&repo);
+    for i in 0..80 {
+        let rel = format!("src/f{i:02}.rs");
+        write_tree(&repo, &[(&rel, "fn plain() {}\n")]);
+        set_mtime(&repo.join(&rel), 1_700_000_000);
+    }
+    let body = "fn ordinary_source_line() {}\n".repeat(1_800);
+    assert!(body.len() > 50_000);
+    let big = repo.join("src/big.rs");
+    fs::write(&big, format!("{body}fn RACY_BIG_NEEDLE() {{}}\n")).unwrap();
+    // A timestamp slightly in the future is racy no matter how fast the first build runs.
+    let fresh_until = UNIX_EPOCH.elapsed().unwrap().as_secs() + 4;
+    set_mtime(&big, fresh_until);
+
+    let check = |zidx: &RawZidx, scanned: usize| {
+        assert_eq!(zidx.files_flagged(RawZidx::FILE_ALWAYS_SCAN), scanned);
+        assert_eq!(zidx.has_flag(RawZidx::NO_ALWAYS_SCAN), scanned == 0);
+        let hits = env.index_parity_in(&repo, &["-l", "RACY_BIG_NEEDLE"]);
+        assert_eq!(hits, "src/big.rs\n");
+    };
+    check(&warm(&env, &repo), 1);
+
+    let trusted_at = UNIX_EPOCH + Duration::from_secs(fresh_until + 1);
+    while let Ok(left) = trusted_at.duration_since(SystemTime::now()) {
+        std::thread::sleep(left + Duration::from_millis(20));
+    }
+    fs::write(repo.join("src/f00.rs"), "fn edited() {}\n").unwrap();
+    set_mtime(&repo.join("src/f00.rs"), 1_700_000_001);
+    check(&warm(&env, &repo), 0);
 }
 
 /// A few hard-linked files leave the watcher in use, and an edit through a link outside the

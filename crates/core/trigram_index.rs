@@ -73,6 +73,9 @@ const FILE_FLAG_IN_HIDDEN_DIR: u32 = 1 << 3;
 const FILE_FLAG_SYMLINK: u32 = 1 << 4;
 /// `st_nlink > 1`: an edit through another name of this inode never reaches our directory watches.
 const FILE_FLAG_MULTI_HARDLINK: u32 = 1 << 5;
+/// Goes with [`FILE_FLAG_ALWAYS_SCAN`] when the file's content is the reason (minified, BOM, late
+/// NUL). That verdict holds until the file changes; one without this flag has to be taken again.
+pub(super) const FILE_FLAG_BUNDLE: u32 = 1 << 6;
 const DIR_SLICE_MAX_FILES: u32 = 512;
 
 #[derive(Default, Clone, Copy)]
@@ -355,7 +358,7 @@ struct LoadedIndex {
     meta_map: memmap2::Mmap,
     block_csums: Box<[u32]>,
     verified_blocks: Box<[AtomicU64]>,
-    /// First-byte trigram buckets already checked for strictly ascending order.
+    /// First-byte trigram buckets already checked: strictly ascending, all with that first byte.
     ordered_buckets: [AtomicU64; 4],
     multi_hardlink_fids: OnceLock<Option<Box<[u32]>>>,
 }
@@ -363,134 +366,6 @@ struct LoadedIndex {
 #[inline]
 fn pack_tri(t: [u8; 3]) -> u32 {
     (t[0] as u32) << 16 | (t[1] as u32) << 8 | (t[2] as u32)
-}
-
-#[cfg(target_arch = "x86_64")]
-#[repr(u8)]
-#[derive(Clone, Copy)]
-enum LowerSimdTier {
-    Scalar = 1,
-    Avx2 = 2,
-    Avx512 = 3,
-}
-
-#[cfg(target_arch = "x86_64")]
-#[inline]
-fn cached_lower_simd_tier() -> LowerSimdTier {
-    static TIER: std::sync::atomic::AtomicU8 =
-        std::sync::atomic::AtomicU8::new(0);
-    let cached = TIER.load(Ordering::Relaxed);
-    let code = if cached != 0 {
-        cached
-    } else {
-        let tier = grep::regex::active_simd_tier_label().as_bytes();
-        let detected = if tier.starts_with(b"AVX-512") {
-            LowerSimdTier::Avx512 as u8
-        } else if tier.starts_with(b"AVX2") {
-            LowerSimdTier::Avx2 as u8
-        } else {
-            LowerSimdTier::Scalar as u8
-        };
-        TIER.store(detected, Ordering::Relaxed);
-        detected
-    };
-    match code {
-        3 => LowerSimdTier::Avx512,
-        2 => LowerSimdTier::Avx2,
-        _ => LowerSimdTier::Scalar,
-    }
-}
-
-#[inline]
-fn ascii_lowercase_in_place(buf: &mut [u8]) {
-    #[cfg(target_arch = "x86_64")]
-    match cached_lower_simd_tier() {
-        LowerSimdTier::Avx512 => {
-            unsafe { ascii_lower_avx512(buf) };
-            return;
-        }
-        LowerSimdTier::Avx2 => {
-            unsafe { ascii_lower_avx2(buf) };
-            return;
-        }
-        LowerSimdTier::Scalar => {}
-    }
-    buf.make_ascii_lowercase();
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f", enable = "avx512bw")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn ascii_lower_avx512(buf: &mut [u8]) {
-    use core::arch::x86_64::{
-        _mm512_add_epi8, _mm512_cmplt_epu8_mask, _mm512_loadu_si512,
-        _mm512_mask_add_epi8, _mm512_mask_storeu_epi8,
-        _mm512_maskz_loadu_epi8, _mm512_set1_epi8, _mm512_storeu_si512,
-    };
-    let sub_a = _mm512_set1_epi8((0u8.wrapping_sub(b'A')) as i8);
-    let span_26 = _mm512_set1_epi8(26);
-    let bit_20 = _mm512_set1_epi8(0x20);
-    macro_rules! lower_vec {
-        ($v:expr) => {{
-            let v = $v;
-            let is_upper =
-                _mm512_cmplt_epu8_mask(_mm512_add_epi8(v, sub_a), span_26);
-            _mm512_mask_add_epi8(v, is_upper, v, bit_20)
-        }};
-    }
-    let (ptr, len, mut off) = (buf.as_mut_ptr(), buf.len(), 0usize);
-    while off + 256 <= len {
-        let p = ptr.add(off);
-        let v0 = _mm512_loadu_si512(p.cast());
-        let v1 = _mm512_loadu_si512(p.add(64).cast());
-        let v2 = _mm512_loadu_si512(p.add(128).cast());
-        let v3 = _mm512_loadu_si512(p.add(192).cast());
-        _mm512_storeu_si512(p.cast(), lower_vec!(v0));
-        _mm512_storeu_si512(p.add(64).cast(), lower_vec!(v1));
-        _mm512_storeu_si512(p.add(128).cast(), lower_vec!(v2));
-        _mm512_storeu_si512(p.add(192).cast(), lower_vec!(v3));
-        off += 256;
-    }
-    while off + 64 <= len {
-        let p = ptr.add(off);
-        let v = _mm512_loadu_si512(p.cast());
-        _mm512_storeu_si512(p.cast(), lower_vec!(v));
-        off += 64;
-    }
-    let rem = len - off;
-    if rem != 0 {
-        let k: u64 = (1u64 << rem) - 1;
-        let p = ptr.add(off).cast();
-        let v = _mm512_maskz_loadu_epi8(k, p);
-        _mm512_mask_storeu_epi8(p, k, lower_vec!(v));
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn ascii_lower_avx2(buf: &mut [u8]) {
-    use core::arch::x86_64::{
-        _mm256_add_epi8, _mm256_and_si256, _mm256_cmpgt_epi8,
-        _mm256_loadu_si256, _mm256_or_si256, _mm256_set1_epi8,
-        _mm256_storeu_si256,
-    };
-    // Shift `'A'..='Z'` (`65..=90`) into `-128..=-103` so signed `< -102` selects uppercase ASCII.
-    let shift_a = _mm256_set1_epi8((128u8.wrapping_sub(b'A')) as i8);
-    let upper_lim = _mm256_set1_epi8(-128i8 + 26);
-    let bit_20 = _mm256_set1_epi8(0x20);
-    let (ptr, len, mut off) = (buf.as_mut_ptr(), buf.len(), 0usize);
-    while off + 32 <= len {
-        let v = _mm256_loadu_si256(ptr.add(off).cast());
-        let is_upper =
-            _mm256_cmpgt_epi8(upper_lim, _mm256_add_epi8(v, shift_a));
-        _mm256_storeu_si256(
-            ptr.add(off).cast(),
-            _mm256_or_si256(v, _mm256_and_si256(is_upper, bit_20)),
-        );
-        off += 32;
-    }
-    buf[off..].make_ascii_lowercase();
 }
 
 #[inline]
@@ -514,6 +389,10 @@ fn encode_varint(mut val: u32, out: &mut Vec<u8>) {
     }
     out.push(val as u8);
 }
+
+#[path = "simd_lower.rs"]
+mod simd_lower;
+use self::simd_lower::ascii_lowercase_in_place;
 
 #[path = "zidx_vfs.rs"]
 mod zidx_vfs;
@@ -1014,7 +893,13 @@ impl LoadedIndex {
             self.meta_slice::<DiskTriEntry>(self.hdr.tris_off, lo, hi - lo)?;
         let (seen, bit) = (&self.ordered_buckets[b0 >> 6], 1u64 << (b0 & 63));
         if (seen.load(Ordering::Relaxed) & bit) == 0 {
-            if bucket.windows(2).any(|w| w[0].tri >= w[1].tri) {
+            let strays = |e: Option<&DiskTriEntry>| {
+                e.is_some_and(|e| (e.tri >> 16) as usize != b0)
+            };
+            if strays(bucket.first())
+                || strays(bucket.last())
+                || bucket.windows(2).any(|w| w[0].tri >= w[1].tri)
+            {
                 return None;
             }
             seen.fetch_or(bit, Ordering::Relaxed);
@@ -2345,44 +2230,14 @@ fn prepare_indexed_root_search(
 }
 
 #[cfg(test)]
-mod simd_lower_tests {
+mod tests {
     #[test]
-    fn simd_lowercase_and_nibrle_posting_codec() {
+    fn nibrle_posting_codec() {
         use super::zidx_codec::{
-            PostingStreamEncoder, decode_nibrle_to_bits,
+            PostingStreamEncoder, decode_nibrle_core, decode_nibrle_to_bits,
             decode_posting_nibrle_checked, mark_chunk_span_bits,
             pack_chunk_span,
         };
-
-        let mut pat = Vec::with_capacity(513);
-        for round in 0..3u8 {
-            for b in 0..=255u8 {
-                if pat.len() == 513 {
-                    break;
-                }
-                pat.push(b.wrapping_add(round.wrapping_mul(17)));
-            }
-        }
-        for len in 0..=513usize {
-            let expected = pat[..len].to_ascii_lowercase();
-            let mut got = pat[..len].to_vec();
-            super::ascii_lowercase_in_place(&mut got);
-            assert_eq!(got, expected, "len={len}");
-            #[cfg(target_arch = "x86_64")]
-            if std::is_x86_feature_detected!("avx2") {
-                let mut got_avx2 = pat[..len].to_vec();
-                unsafe { super::ascii_lower_avx2(&mut got_avx2) };
-                assert_eq!(got_avx2, expected, "avx2 len={len}");
-            }
-            #[cfg(target_arch = "x86_64")]
-            if std::is_x86_feature_detected!("avx512f")
-                && std::is_x86_feature_detected!("avx512bw")
-            {
-                let mut got_avx512 = pat[..len].to_vec();
-                unsafe { super::ascii_lower_avx512(&mut got_avx512) };
-                assert_eq!(got_avx512, expected, "avx512 len={len}");
-            }
-        }
 
         let mut expected_cids: Vec<u32> = vec![0, 63, 64, 65, 67, 75, 92];
         expected_cids.extend(190..=520);
@@ -2405,6 +2260,7 @@ mod simd_lower_tests {
         assert_eq!(sparse, expected_cids);
 
         let mut bits = vec![0u64; total_chunks.div_ceil(64)];
+        let mut bits_all = bits.clone();
         assert!(decode_nibrle_to_bits(
             &bytes,
             expected_cids.len(),
@@ -2435,6 +2291,61 @@ mod simd_lower_tests {
             total_chunks,
             &mut bits
         ));
+
+        // A delta of `15 + (hi << 3)` with `hi = 1 << 29` must not wrap around to 15.
+        let wrapping = [0u8, 0xF8, 0x80, 0x80, 0x80, 0x80, 0x02];
+        assert!(!decode_posting_nibrle_checked(
+            &wrapping,
+            &mut sparse,
+            2,
+            128
+        ));
+        assert!(!decode_nibrle_to_bits(&wrapping, 2, 128, &mut bits));
+
+        // Arbitrary bytes never panic, and both decoders agree on what they mean.
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut valid = 0usize;
+        for round in 0..50_000usize {
+            let raw: Vec<u8> = (0..1 + round % 12)
+                .map(|_| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state >> 24) as u8 & [0xFF, 0x7F, 0x1F][round % 3]
+                })
+                .collect();
+            let ids = decode_nibrle_core(&raw, total_chunks, |_, _| true);
+            let df = ids.unwrap_or(total_chunks);
+            assert_eq!(
+                decode_posting_nibrle_checked(
+                    &raw,
+                    &mut sparse,
+                    df,
+                    total_chunks
+                ),
+                ids.is_some()
+            );
+            assert_eq!(
+                decode_nibrle_to_bits(&raw, df, total_chunks, &mut bits_all),
+                ids.is_some()
+            );
+            if ids.is_some() {
+                valid += 1;
+                assert_eq!(sparse.len(), df);
+                assert!(sparse.is_sorted_by(|a, b| a < b));
+                assert!(sparse.iter().all(|&c| {
+                    (bits_all[c as usize >> 6] >> (c & 63)) & 1 == 1
+                }));
+                assert!(!decode_posting_nibrle_checked(
+                    &raw,
+                    &mut sparse,
+                    df - 1,
+                    total_chunks
+                ));
+            }
+            bits_all.fill(0);
+        }
+        assert!(valid > 1_000, "weak draws: {valid} valid");
 
         let mut fbits = vec![0u64; 2];
         assert!(mark_chunk_span_bits(

@@ -19,6 +19,14 @@ enum MmapChoiceImpl {
     Never,
 }
 
+/// How `MmapChoice::heap_snapshot` searches a regular file.
+pub(crate) enum SnapshotPlan {
+    /// Copy the file, expected to hold at most `max_len` bytes, to the heap.
+    Whole { max_len: usize },
+    /// Search incrementally with the binary detection of a memory map.
+    Stream,
+}
+
 #[inline]
 pub(super) fn is_pseudo_fs(path: &Path) -> bool {
     path.starts_with("/proc")
@@ -63,8 +71,9 @@ impl MmapChoice {
     ///
     /// Results (including binary detection) are identical to a memory map of
     /// the same bytes, but a file that is truncated by another process while
-    /// it is being searched cannot raise `SIGBUS`. Larger files and streams
-    /// are searched incrementally, as with `never`.
+    /// it is being searched cannot raise `SIGBUS`. Larger regular files are
+    /// searched incrementally, but still detect binary data like a memory map
+    /// does. Streams are searched as with `never`.
     pub fn heap_snapshot(max_len: usize) -> MmapChoice {
         MmapChoice(MmapChoiceImpl::HeapSnapshot { max_len })
     }
@@ -143,13 +152,13 @@ impl MmapChoice {
         }
     }
 
-    /// Returns the size limit for `file` if it should be searched as a heap
-    /// snapshot. The same inputs that are never mapped are never snapshotted.
-    pub(crate) fn snapshot_limit(
+    /// Decides how to search `file` in place of a memory map. Returns `None`
+    /// for the same inputs that are never mapped.
+    pub(crate) fn snapshot_plan(
         &self,
         file: &File,
         path: Option<&Path>,
-    ) -> Option<usize> {
+    ) -> Option<SnapshotPlan> {
         let MmapChoiceImpl::HeapSnapshot { max_len } = self.0 else {
             return None;
         };
@@ -158,15 +167,24 @@ impl MmapChoice {
         if cfg!(target_os = "macos") || path.is_some_and(is_pseudo_fs) {
             return None;
         }
-        file.metadata()
-            .is_ok_and(|md| {
-                md.is_file() && md.len() > 0 && md.len() <= max_len as u64
-            })
-            .then_some(max_len)
+        let md = file.metadata().ok()?;
+        if !md.is_file() || md.len() == 0 {
+            return None;
+        }
+        Some(if md.len() <= max_len as u64 {
+            SnapshotPlan::Whole { max_len }
+        } else {
+            SnapshotPlan::Stream
+        })
     }
 
     /// Whether this strategy may employ memory maps or not.
     pub fn is_enabled(&self) -> bool {
         matches!(self.0, MmapChoiceImpl::Auto)
+    }
+
+    /// Whether this strategy was built by `heap_snapshot`.
+    pub fn is_heap_snapshot(&self) -> bool {
+        matches!(self.0, MmapChoiceImpl::HeapSnapshot { .. })
     }
 }

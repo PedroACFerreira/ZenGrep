@@ -32,7 +32,9 @@ pub(crate) struct Core<'s, M: 's, S> {
     binary: bool,
     pos: usize,
     absolute_byte_offset: u64,
-    binary_byte_offset: Option<usize>,
+    /// Absolute offset of the first binary byte, so that it stays valid when
+    /// the buffer is rolled.
+    binary_byte_offset: Option<u64>,
     line_number: Option<u64>,
     last_line_counted: usize,
     last_line_visited: usize,
@@ -152,7 +154,6 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
 
     pub(crate) fn binary_byte_offset(&self) -> Option<u64> {
         self.binary_byte_offset
-            .map(|offset| self.absolute_byte_offset + offset as u64)
     }
 
     pub(crate) fn matched(
@@ -218,10 +219,10 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
     }
 
     pub(crate) fn finish_slice(&mut self) -> Result<(), S::Error> {
-        let byte_count = match self.binary_byte_offset {
-            Some(offset) if offset < self.pos => offset as u64,
-            _ => self.pos as u64,
-        };
+        let searched = self.pos as u64;
+        let byte_count = self
+            .binary_byte_offset
+            .map_or(searched, |i| searched.min(i - self.absolute_byte_offset));
         self.finish(byte_count, self.binary_byte_offset())
     }
 
@@ -317,9 +318,10 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             _ => return Ok(false),
         };
         if let Some(i) = buf[*range].find_byte(binary_byte) {
-            let offset = range.start() + i;
+            let offset =
+                self.absolute_byte_offset + (range.start() + i) as u64;
             self.binary_byte_offset = Some(offset);
-            if !self.binary_data(self.absolute_byte_offset + offset as u64)? {
+            if !self.binary_data(offset)? {
                 return Ok(true);
             }
             Ok(self.config.binary.quit_byte().is_some())
@@ -404,7 +406,8 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         while let Some(line) = stepper.next_match(buf) {
             if !self.config.strict_after_context_on_limit
                 && exceeded_match_limit
-                && !self.searcher.multi_line_with_matcher(&self.matcher)
+                && !(self.config.invert_match
+                    && self.searcher.multi_line_with_matcher(&self.matcher))
                 && self.is_match(&buf[line])? != self.config.invert_match
             {
                 let after_context_left = self.after_context_left;

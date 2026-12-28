@@ -33,7 +33,8 @@ pub fn is_available() -> bool {
         #[cfg(all(
             target_feature = "avx2",
             target_feature = "avx512f",
-            target_feature = "avx512bw"
+            target_feature = "avx512bw",
+            target_feature = "popcnt"
         ))]
         {
             true
@@ -41,7 +42,8 @@ pub fn is_available() -> bool {
         #[cfg(not(all(
             target_feature = "avx2",
             target_feature = "avx512f",
-            target_feature = "avx512bw"
+            target_feature = "avx512bw",
+            target_feature = "popcnt"
         )))]
         {
             #[cfg(feature = "std")]
@@ -49,6 +51,7 @@ pub fn is_available() -> bool {
                 std::is_x86_feature_detected!("avx2")
                     && std::is_x86_feature_detected!("avx512f")
                     && std::is_x86_feature_detected!("avx512bw")
+                    && std::is_x86_feature_detected!("popcnt")
             }
             #[cfg(not(feature = "std"))]
             {
@@ -342,7 +345,13 @@ impl One {
         self.count_raw_avx512(start, end)
     }
 
-    #[target_feature(enable = "avx512f", enable = "avx512bw")]
+    // `avx512bw` does not imply `popcnt`, without which `count_ones` compiles
+    // to a long bit-twiddling sequence.
+    #[target_feature(
+        enable = "avx512f",
+        enable = "avx512bw",
+        enable = "popcnt"
+    )]
     #[inline]
     unsafe fn count_raw_avx512(
         &self,

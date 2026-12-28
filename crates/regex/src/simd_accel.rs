@@ -3,10 +3,14 @@ Zen 5 512-bit AVX-512 case-folded rare-pair line prefilter and sound `Hir`
 trigram algebra for `ZenGrep` (`zrg`).
 
 Both inspect `regex_syntax::hir::Hir` after `regex-syntax` expands Unicode/byte
-case-folding tables: any class containing a non-ASCII scalar (`> '\x7f'`, e.g.
-`'\u{017f}'` for `[sS]` or `'\u{212a}'` for `[kK]`) terminates the 1-byte ASCII
-run, guaranteeing exact agreement with `regex-automata`.
+case-folding tables. The prefilter looks for a run of ASCII bytes, so a class
+containing a non-ASCII scalar ends the run. The exceptions are the only two
+ASCII letters with a non-ASCII case fold: `[sS\u{017f}]` and `[kK\u{212a}]`
+stay in the run, and every occurrence of the non-ASCII character itself is
+reported as a candidate of its own (see `ExoticFolds`).
 */
+
+use std::ops::Range;
 
 use regex_syntax::hir::{self, Hir, HirKind};
 
@@ -30,11 +34,100 @@ fn byte_rarity_rank(lower_or_exact: u8, is_case_folded: bool) -> u16 {
     if is_case_folded { base * 2 } else { base }
 }
 
-/// Matches byte `b` iff `(b | mask) == target`.
+/// Matches byte `b` iff `(b | mask) == target`. When `exotic`, the character
+/// may also be the non-ASCII case fold of `target` (`s` or `k`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct FoldAtom {
     mask: u8,
     target: u8,
+    exotic: bool,
+}
+
+/// UTF-8 of U+017F LATIN SMALL LETTER LONG S, which case-folds to `s`.
+const LONG_S: &[u8] = "\u{017f}".as_bytes();
+/// UTF-8 of U+212A KELVIN SIGN, which case-folds to `k`.
+const KELVIN: &[u8] = "\u{212a}".as_bytes();
+
+/// The non-ASCII characters that a run of `FoldAtom`s can match.
+///
+/// A prefilter hit only has to land in a line at or before the first matching
+/// one. A match spells the run either entirely in the bytes the kernels look
+/// for, or with one of these characters somewhere on the same line. So an
+/// occurrence of one is itself a sound candidate, whatever surrounds it, and
+/// neither its position within the run nor its longer encoding matters.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExoticFolds {
+    long_s: bool,
+    kelvin: bool,
+}
+
+impl ExoticFolds {
+    fn of_run(run: &[FoldAtom]) -> Self {
+        let has = |b: u8| run.iter().any(|a| a.exotic && a.target == b);
+        Self { long_s: has(b's'), kelvin: has(b'k') }
+    }
+
+    fn union(self, other: Self) -> Self {
+        Self {
+            long_s: self.long_s || other.long_s,
+            kelvin: self.kelvin || other.kelvin,
+        }
+    }
+
+    #[inline(always)]
+    fn any(self) -> bool {
+        self.long_s || self.kelvin
+    }
+
+    #[inline(always)]
+    fn starts_at(self, haystack: &[u8], at: usize) -> bool {
+        let rest = &haystack[at..];
+        (self.long_s && rest.starts_with(LONG_S))
+            || (self.kelvin && rest.starts_with(KELVIN))
+    }
+
+    /// The first occurrence that starts within `range`.
+    #[inline]
+    fn first_in(
+        self,
+        haystack: &[u8],
+        mut range: Range<usize>,
+    ) -> Option<usize> {
+        if !self.any() || haystack[range.clone()].is_ascii() {
+            return None;
+        }
+        range.find(|&at| self.starts_at(haystack, at))
+    }
+
+    /// How many of the characters are wanted.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline(always)]
+    fn count(self) -> usize {
+        usize::from(self.long_s) + usize::from(self.kelvin)
+    }
+
+    /// The first two bytes of each character, the wanted ones first.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[inline(always)]
+    fn lead_pairs(self) -> [[u8; 2]; 2] {
+        let (s, k) = ([LONG_S[0], LONG_S[1]], [KELVIN[0], KELVIN[1]]);
+        [if self.long_s { s } else { k }, if self.kelvin { k } else { s }]
+    }
+
+    /// The first occurrence among the lead pairs at `base + i` for every bit
+    /// `i` of `leads`, or `usize::MAX`.
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+    #[cold]
+    fn first_of(self, haystack: &[u8], base: usize, mut leads: u64) -> usize {
+        while leads != 0 {
+            let at = base + leads.trailing_zeros() as usize;
+            if self.starts_at(haystack, at) {
+                return at;
+            }
+            leads &= leads - 1;
+        }
+        usize::MAX
+    }
 }
 
 #[inline(always)]
@@ -73,14 +166,27 @@ fn for_each_class_elem(
 impl FoldAtom {
     #[inline(always)]
     fn exact(b: u8) -> Option<Self> {
-        (!matches!(b, b'\n' | b'\r' | 0))
-            .then_some(Self { mask: 0, target: b })
+        (!matches!(b, b'\n' | b'\r' | 0)).then_some(Self {
+            mask: 0,
+            target: b,
+            exotic: false,
+        })
     }
 
     #[inline(always)]
     fn from_class(cls: &hir::Class) -> Option<Self> {
         let (mut count, mut first, mut second) = (0u32, 0u8, 0u8);
+        let mut exotic = None;
         let ok = for_each_class_elem(cls, |bytes, _| {
+            let folds_to = match bytes {
+                LONG_S => Some(b's'),
+                KELVIN => Some(b'k'),
+                _ => None,
+            };
+            if folds_to.is_some() && exotic.is_none() {
+                exotic = folds_to;
+                return true;
+            }
             if bytes.len() != 1
                 || bytes[0] > 0x7f
                 || Self::exact(bytes[0]).is_none()
@@ -99,14 +205,19 @@ impl FoldAtom {
             return None;
         }
         match count {
-            1 => Self::exact(first),
+            1 if exotic.is_none() => Self::exact(first),
             2 => {
                 let (lo, hi) =
                     (first.to_ascii_lowercase(), first.to_ascii_uppercase());
                 (lo.is_ascii_lowercase()
                     && ((first == hi && second == lo)
-                        || (first == lo && second == hi)))
-                    .then_some(Self { mask: 0x20, target: lo })
+                        || (first == lo && second == hi))
+                    && exotic.is_none_or(|b| b == lo))
+                .then_some(Self {
+                    mask: 0x20,
+                    target: lo,
+                    exotic: exotic.is_some(),
+                })
             }
             _ => None,
         }
@@ -199,9 +310,26 @@ pub(crate) enum SimdTier {
     Avx512,
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    /// 16-byte vectors with a byte shuffle, so Teddy still works.
+    #[cfg(target_arch = "x86_64")]
+    Ssse3,
+    /// 16-byte vectors, but only for a single literal: no byte shuffle.
+    #[cfg(target_arch = "x86_64")]
+    Sse2,
     #[cfg(target_arch = "aarch64")]
     Neon,
     Scalar,
+}
+
+impl SimdTier {
+    /// Whether the tier has a kernel for alternations.
+    pub(crate) fn has_teddy(self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        if self == Self::Sse2 {
+            return false;
+        }
+        self != Self::Scalar
+    }
 }
 
 /// Hardware tier, capped by `ZRG_SIMD_TIER` (read once per process; the
@@ -216,10 +344,18 @@ fn detect_simd_tier_uncached() -> SimdTier {
         let s = ov.to_string_lossy();
         let t = s.trim();
         if !t.is_empty() && !t.eq_ignore_ascii_case("auto") {
-            if t.eq_ignore_ascii_case("scalar")
-                || t.eq_ignore_ascii_case("sse2")
-            {
+            if t.eq_ignore_ascii_case("scalar") {
                 return SimdTier::Scalar;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if t.eq_ignore_ascii_case("sse2") {
+                return SimdTier::Sse2;
+            }
+            #[cfg(target_arch = "x86_64")]
+            if t.eq_ignore_ascii_case("ssse3")
+                && std::is_x86_feature_detected!("ssse3")
+            {
+                return SimdTier::Ssse3;
             }
             #[cfg(target_arch = "x86_64")]
             if (t.eq_ignore_ascii_case("avx512")
@@ -242,7 +378,7 @@ fn detect_simd_tier_uncached() -> SimdTier {
             static WARNED_BAD_TIER: std::sync::Once = std::sync::Once::new();
             WARNED_BAD_TIER.call_once(|| {
                 eprintln!(
-                    "zrg: ignoring unsupported ZRG_SIMD_TIER={t:?} on this CPU (valid: auto, avx512, avx2, neon, sse2, scalar)"
+                    "zrg: ignoring unsupported ZRG_SIMD_TIER={t:?} on this CPU (valid: auto, avx512, avx2, ssse3, sse2, neon, scalar)"
                 );
             });
         }
@@ -257,12 +393,16 @@ fn detect_simd_tier_uncached() -> SimdTier {
         if std::is_x86_feature_detected!("avx2") {
             return SimdTier::Avx2;
         }
+        if std::is_x86_feature_detected!("ssse3") {
+            return SimdTier::Ssse3;
+        }
+        SimdTier::Sse2
     }
     #[cfg(target_arch = "aarch64")]
     {
-        return SimdTier::Neon;
+        SimdTier::Neon
     }
-    #[cfg(not(target_arch = "aarch64"))]
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     SimdTier::Scalar
 }
 
@@ -275,6 +415,10 @@ pub fn active_simd_tier_label() -> &'static str {
         }
         #[cfg(target_arch = "x86_64")]
         SimdTier::Avx2 => "AVX2 (256-bit Teddy-256 nibble LUT, 32 B/iter)",
+        #[cfg(target_arch = "x86_64")]
+        SimdTier::Ssse3 => "SSSE3 (128-bit Teddy-128 nibble LUT, 16 B/iter)",
+        #[cfg(target_arch = "x86_64")]
+        SimdTier::Sse2 => "SSE2 (128-bit single-literal rare pair, 16 B/iter)",
         #[cfg(target_arch = "aarch64")]
         SimdTier::Neon => {
             "ARM64 NEON (128-bit vqtbl1q_u8 nibble LUT, 16 B/iter)"
@@ -300,6 +444,7 @@ pub(crate) struct SingleCaseFoldPrefilter {
     max_idx: usize,
     selectivity_score: u32,
     simd_tier: SimdTier,
+    exotics: ExoticFolds,
 }
 
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
@@ -360,6 +505,7 @@ pub(crate) struct MultiAltCaseFoldPrefilter {
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     teddy: TeddyLut,
     min_branch_len: usize,
+    exotics: ExoticFolds,
 }
 
 #[derive(Clone, Debug)]
@@ -388,12 +534,14 @@ impl Avx512CaseFoldPrefilter {
             tier,
         );
         let mut best_alt: Option<(u32, MultiAltCaseFoldPrefilter)> = None;
-        collect_best_mandatory_alt(
-            hir,
-            force_even_if_exact,
-            tier,
-            &mut best_alt,
-        );
+        if tier.has_teddy() {
+            collect_best_mandatory_alt(
+                hir,
+                force_even_if_exact,
+                tier,
+                &mut best_alt,
+            );
+        }
 
         match (opt_single, best_alt) {
             (Some(s), Some((alt_sc, m)))
@@ -407,6 +555,7 @@ impl Avx512CaseFoldPrefilter {
         }
     }
 
+    /// Returns a position in a line at or before the first one that matches.
     #[inline]
     pub(crate) fn find_candidate(&self, haystack: &[u8]) -> Option<usize> {
         match *self {
@@ -492,6 +641,19 @@ macro_rules! step_windows {
     }};
 }
 
+/// Calls the instance of a kernel that looks for as many `ExoticFolds` as the
+/// prefilter has, so that most patterns do not pay for any.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! by_folds {
+    ($self:ident.$kernel:ident($haystack:expr)) => {
+        match $self.exotics.count() {
+            0 => $self.$kernel::<0>($haystack),
+            1 => $self.$kernel::<1>($haystack),
+            _ => $self.$kernel::<2>($haystack),
+        }
+    };
+}
+
 /// NEON stand-ins for the x86 intrinsics the shared kernels expect.
 #[cfg(target_arch = "aarch64")]
 mod neon {
@@ -530,15 +692,20 @@ macro_rules! impl_teddy_kernel {
     (
         $fn_name:ident, $arch:ident, [$($feat:literal),+], $lanes:expr, $vec_ty:ty, $mask_ty:ty,
         |$lp:ident| $lut_load:expr, $setzero:path, $set1:path, $loadu:path, $storeu:path,
-        $and:ident, $srli:ident, $shuf:ident, |$hits:ident, $zero:ident| $nonzero_mask:expr
+        $and:ident, $srli:ident, $shuf:ident, |$hits:ident, $zero:ident| $nonzero_mask:expr,
+        |$c1:ident, $l1:ident, $c2:ident, $l2:ident| $pair_mask:expr
     ) => {
         #[target_feature($(enable = $feat),+)]
         #[allow(unsafe_op_in_unsafe_fn)]
-        unsafe fn $fn_name(&self, haystack: &[u8]) -> Option<usize> {
+        unsafe fn $fn_name<const FOLDS: usize>(&self, haystack: &[u8]) -> Option<usize> {
             use core::arch::$arch::*;
 
             let ($zero, mask_0f): ($vec_ty, _) = ($setzero(), $set1(0x0f));
             let (luts, has_b) = (&self.teddy.luts, self.teddy.has_bank_b);
+            let exotics = self.exotics;
+            let [[s0, s1], [k0, k1]] = exotics.lead_pairs();
+            let (s0, s1) = ($set1(s0 as i8), $set1(s1 as i8));
+            let (k0, k1) = ($set1(k0 as i8), $set1(k1 as i8));
             macro_rules! lut {
                 ($b:expr, $p:expr, $hl:expr) => {{
                     let $lp = luts[$b][$p][$hl].as_ptr();
@@ -572,6 +739,15 @@ macro_rules! impl_teddy_kernel {
                 |base, mask_filter| {
                     let p = haystack.as_ptr().add(base);
                     let (v0, v1, v2) = ($loadu(p.cast()), $loadu(p.add(1).cast()), $loadu(p.add(2).cast()));
+                    let mut leads: $mask_ty = 0;
+                    if FOLDS > 0 {
+                        let ($c1, $l1, $c2, $l2) = (v0, s0, v1, s1);
+                        leads = $pair_mask;
+                        if FOLDS > 1 {
+                            let ($c1, $l1, $c2, $l2) = (v0, k0, v1, k1);
+                            leads |= $pair_mask;
+                        }
+                    }
                     let (v0l, v0h) = ($and(v0, mask_0f), $and($srli(v0, 4), mask_0f));
                     let (v1l, v1h) = ($and(v1, mask_0f), $and($srli(v1, 4), mask_0f));
                     let (v2l, v2h) = ($and(v2, mask_0f), $and($srli(v2, 4), mask_0f));
@@ -587,6 +763,11 @@ macro_rules! impl_teddy_kernel {
                         $zero
                     };
                     m &= mask_filter;
+                    let exotic_at = if leads != 0 {
+                        exotics.first_of(haystack, base, leads as u64)
+                    } else {
+                        usize::MAX
+                    };
                     if m != 0 {
                         let mut lanes_a = [0u8; $lanes];
                         $storeu(lanes_a.as_mut_ptr().cast(), hits_a);
@@ -598,8 +779,13 @@ macro_rules! impl_teddy_kernel {
                             self.verify_teddy_hits(haystack, base, &lanes_a, None, m as u64)
                         };
                         if let Some(hit) = cand {
-                            return Some(hit);
+                            return Some(hit.min(exotic_at));
                         }
+                    }
+                    // A branch that starts before `exotic_at` but was not seen
+                    // yet ends past this window, so it is on the same line.
+                    if exotic_at != usize::MAX {
+                        return Some(exotic_at);
                     }
                 }
             )
@@ -619,11 +805,13 @@ impl MultiAltCaseFoldPrefilter {
         let mut branches = Vec::with_capacity(subs.len());
         let (mut any_fold, mut min_branch_len, mut min_sc) =
             (false, usize::MAX, u32::MAX);
+        let mut exotics = ExoticFolds::default();
         for sub in subs {
             let b = SingleCaseFoldPrefilter::from_hir(sub, true, 3, tier)?;
             any_fold |= b.masks.iter().any(|&m| m != 0);
             min_branch_len = min_branch_len.min(b.targets.len());
             min_sc = min_sc.min(b.selectivity_score);
+            exotics = exotics.union(b.exotics);
             branches.push(b);
         }
         if !any_fold && !force_even_if_exact {
@@ -638,6 +826,7 @@ impl MultiAltCaseFoldPrefilter {
                 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                 teddy,
                 min_branch_len,
+                exotics,
             },
         ))
     }
@@ -647,21 +836,37 @@ impl MultiAltCaseFoldPrefilter {
         if haystack.len() < self.min_branch_len {
             return None;
         }
-        match self.branches[0].simd_tier {
+        // SAFETY: the tier was detected on this CPU, and every tier implies
+        // the features of the narrower kernels it falls back to.
+        let hit = match self.branches[0].simd_tier {
             #[cfg(target_arch = "x86_64")]
             SimdTier::Avx512 if haystack.len() >= 66 => unsafe {
-                self.find_avx512_teddy(haystack)
+                by_folds!(self.find_avx512_teddy(haystack))
             },
             #[cfg(target_arch = "x86_64")]
             SimdTier::Avx512 | SimdTier::Avx2 if haystack.len() >= 34 => unsafe {
-                self.find_avx2_teddy(haystack)
+                by_folds!(self.find_avx2_teddy(haystack))
             },
+            #[cfg(target_arch = "x86_64")]
+            SimdTier::Avx512 | SimdTier::Avx2 | SimdTier::Ssse3
+                if haystack.len() >= 18 =>
+            unsafe { by_folds!(self.find_ssse3_teddy(haystack)) },
             #[cfg(target_arch = "aarch64")]
             SimdTier::Neon if haystack.len() >= 18 => unsafe {
-                self.find_neon_teddy(haystack)
+                by_folds!(self.find_neon_teddy(haystack))
             },
-            _ => self.find_scalar(haystack),
-        }
+            _ => {
+                let hit = self.find_scalar(haystack);
+                let end = hit.unwrap_or(haystack.len());
+                return self.exotics.first_in(haystack, 0..end).or(hit);
+            }
+        };
+        // The kernels check every byte that a branch's first probe can be at,
+        // which leaves out the last two.
+        hit.or_else(|| {
+            let len = haystack.len();
+            self.exotics.first_in(haystack, len - 2..len)
+        })
     }
 
     #[inline]
@@ -737,7 +942,9 @@ impl MultiAltCaseFoldPrefilter {
         _mm512_and_si512,
         _mm512_srli_epi16,
         _mm512_shuffle_epi8,
-        |h, _z| _mm512_test_epi8_mask(h, h)
+        |h, _z| _mm512_test_epi8_mask(h, h),
+        |a, x, b, y| _mm512_cmpeq_epi8_mask(a, x)
+            & _mm512_cmpeq_epi8_mask(b, y)
     );
 
     #[cfg(target_arch = "x86_64")]
@@ -756,7 +963,34 @@ impl MultiAltCaseFoldPrefilter {
         _mm256_and_si256,
         _mm256_srli_epi16,
         _mm256_shuffle_epi8,
-        |h, z| (!_mm256_movemask_epi8(_mm256_cmpeq_epi8(h, z))) as u32
+        |h, z| (!_mm256_movemask_epi8(_mm256_cmpeq_epi8(h, z))) as u32,
+        |a, x, b, y| _mm256_movemask_epi8(_mm256_and_si256(
+            _mm256_cmpeq_epi8(a, x),
+            _mm256_cmpeq_epi8(b, y)
+        )) as u32
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    impl_teddy_kernel!(
+        find_ssse3_teddy,
+        x86_64,
+        ["ssse3"],
+        16,
+        __m128i,
+        u16,
+        |p| _mm_loadu_si128(p.cast()),
+        _mm_setzero_si128,
+        _mm_set1_epi8,
+        _mm_loadu_si128,
+        _mm_storeu_si128,
+        _mm_and_si128,
+        _mm_srli_epi16,
+        _mm_shuffle_epi8,
+        |h, z| (!_mm_movemask_epi8(_mm_cmpeq_epi8(h, z))) as u16,
+        |a, x, b, y| _mm_movemask_epi8(_mm_and_si128(
+            _mm_cmpeq_epi8(a, x),
+            _mm_cmpeq_epi8(b, y)
+        )) as u16
     );
 
     #[cfg(target_arch = "aarch64")]
@@ -775,7 +1009,8 @@ impl MultiAltCaseFoldPrefilter {
         vandq_u8,
         vshrq_n_u8,
         vqtbl1q_u8,
-        |h, _z| neon::movemask(h)
+        |h, _z| neon::movemask(h),
+        |a, x, b, y| neon::movemask(vandq_u8(vceqq_u8(a, x), vceqq_u8(b, y)))
     );
 }
 
@@ -789,7 +1024,7 @@ macro_rules! impl_single_kernel {
     ) => {
         #[target_feature($(enable = $feat),+)]
         #[allow(unsafe_op_in_unsafe_fn)]
-        unsafe fn $fn_name(&self, haystack: &[u8]) -> Option<usize> {
+        unsafe fn $fn_name<const FOLDS: usize>(&self, haystack: &[u8]) -> Option<usize> {
             use core::arch::$arch::*;
 
             let (start, hlen) = (haystack.as_ptr(), haystack.len());
@@ -798,14 +1033,41 @@ macro_rules! impl_single_kernel {
             let (or3, v3) = ($set1(self.mask3 as i8), $set1(self.target3 as i8));
             let (idx1, idx2, idx3) = (self.idx1, self.idx2, self.idx3);
             let (has_third, need_verify) = (idx3 != idx2, self.targets.len() > 3);
+            let exotics = self.exotics;
+            let [[s0, s1], [k0, k1]] = exotics.lead_pairs();
+            let (s0, s1) = ($set1(s0 as i8), $set1(s1 as i8));
+            let (k0, k1) = ($set1(k0 as i8), $set1(k1 as i8));
 
+            // Lead pairs are looked for this far into each window, so that both
+            // bytes are within what the window's probes read. That skips the
+            // first few; no run fits before one of those.
+            let lead_idx = idx1.min(self.max_idx - 1);
+            if let Some(at) = exotics.first_in(haystack, 0..lead_idx) {
+                return Some(at);
+            }
             step_windows!(
                 $lanes, $mask_ty, hlen - self.min_simd_len($lanes),
                 |off| hlen - off >= self.targets.len(),
                 |base, mask_filter| {
+                    let mut leads: $mask_ty = 0;
+                    if FOLDS > 0 {
+                        let p = start.add(base + lead_idx);
+                        let (b0, b1) = ($loadu(p.cast()), $loadu(p.add(1).cast()));
+                        let ($c1, $v1, $c2, $v2) = (b0, s0, b1, s1);
+                        leads = $pair_mask;
+                        if FOLDS > 1 {
+                            let ($c1, $v1, $c2, $v2) = (b0, k0, b1, k1);
+                            leads |= $pair_mask;
+                        }
+                    }
                     let ($c1, $v1) = ($or($loadu(start.add(base + idx1).cast()), or1), v1);
                     let ($c2, $v2) = ($or($loadu(start.add(base + idx2).cast()), or2), v2);
                     let mut m: $mask_ty = ($pair_mask) & mask_filter;
+                    let exotic_at = if leads != 0 {
+                        exotics.first_of(haystack, base + lead_idx, leads as u64)
+                    } else {
+                        usize::MAX
+                    };
                     if m != 0 {
                         if has_third {
                             let ($c3, $v3) = ($or($loadu(start.add(base + idx3).cast()), or3), v3);
@@ -813,17 +1075,23 @@ macro_rules! impl_single_kernel {
                         }
                         if !need_verify {
                             if m != 0 {
-                                return Some(base + m.trailing_zeros() as usize);
+                                let cand = base + m.trailing_zeros() as usize;
+                                return Some(cand.min(exotic_at));
                             }
                         } else {
                             while m != 0 {
                                 let cand = base + m.trailing_zeros() as usize;
                                 if self.verify_at(haystack, cand) {
-                                    return Some(cand);
+                                    return Some(cand.min(exotic_at));
                                 }
                                 m &= m - 1;
                             }
                         }
+                    }
+                    // A run that starts before `exotic_at` but past this window
+                    // spans it, so it is on the same line.
+                    if exotic_at != usize::MAX {
+                        return Some(exotic_at);
                     }
                 }
             )
@@ -892,6 +1160,7 @@ impl SingleCaseFoldPrefilter {
             max_idx: idx1.max(idx2).max(idx3),
             selectivity_score,
             simd_tier,
+            exotics: ExoticFolds::of_run(&best),
         })
     }
 
@@ -906,21 +1175,40 @@ impl SingleCaseFoldPrefilter {
         if haystack.len() < self.targets.len() {
             return None;
         }
-        match self.simd_tier {
+        // SAFETY: the tier was detected on this CPU, and every tier implies
+        // the features of the narrower kernels it falls back to.
+        let hit = match self.simd_tier {
             #[cfg(target_arch = "x86_64")]
             SimdTier::Avx512 if haystack.len() >= self.min_simd_len(64) => unsafe {
-                self.find_avx512(haystack)
+                by_folds!(self.find_avx512(haystack))
             },
             #[cfg(target_arch = "x86_64")]
             SimdTier::Avx512 | SimdTier::Avx2
                 if haystack.len() >= self.min_simd_len(32) =>
-            unsafe { self.find_avx2(haystack) },
+            unsafe { by_folds!(self.find_avx2(haystack)) },
+            #[cfg(target_arch = "x86_64")]
+            SimdTier::Avx512
+            | SimdTier::Avx2
+            | SimdTier::Ssse3
+            | SimdTier::Sse2
+                if haystack.len() >= self.min_simd_len(16) =>
+            unsafe { by_folds!(self.find_sse2(haystack)) },
             #[cfg(target_arch = "aarch64")]
             SimdTier::Neon if haystack.len() >= self.min_simd_len(16) => unsafe {
-                self.find_neon(haystack)
+                by_folds!(self.find_neon(haystack))
             },
-            _ => self.find_scalar(haystack),
-        }
+            _ => {
+                let hit = self.find_scalar(haystack);
+                let end = hit.unwrap_or(haystack.len());
+                return self.exotics.first_in(haystack, 0..end).or(hit);
+            }
+        };
+        // The kernels stop once no run fits in what is left, or once the
+        // vector at the run's last probe does.
+        hit.or_else(|| {
+            let len = haystack.len();
+            self.exotics.first_in(haystack, len - self.targets.len()..len)
+        })
     }
 
     #[inline]
@@ -977,6 +1265,23 @@ impl SingleCaseFoldPrefilter {
             _mm256_cmpeq_epi8(c2, v2)
         )) as u32,
         |c3, v3| _mm256_movemask_epi8(_mm256_cmpeq_epi8(c3, v3)) as u32
+    );
+
+    #[cfg(target_arch = "x86_64")]
+    impl_single_kernel!(
+        find_sse2,
+        x86_64,
+        ["sse2"],
+        16,
+        u16,
+        _mm_set1_epi8,
+        _mm_loadu_si128,
+        _mm_or_si128,
+        |c1, v1, c2, v2| _mm_movemask_epi8(_mm_and_si128(
+            _mm_cmpeq_epi8(c1, v1),
+            _mm_cmpeq_epi8(c2, v2)
+        )) as u16,
+        |c3, v3| _mm_movemask_epi8(_mm_cmpeq_epi8(c3, v3)) as u16
     );
 
     #[cfg(target_arch = "aarch64")]
@@ -1612,6 +1917,230 @@ mod tests {
         assert!(!plan_satisfied_by(m_ext.trigram_plan(), b".cpp"));
     }
 
+    /// `pat`'s prefilter on every tier this CPU has, including the scalar loop.
+    fn prefilter_tiers(pat: &str) -> Vec<(SimdTier, Avx512CaseFoldPrefilter)> {
+        #[allow(unused_mut)]
+        let mut tiers = vec![SimdTier::Scalar];
+        #[cfg(target_arch = "x86_64")]
+        {
+            tiers.push(SimdTier::Sse2);
+            if std::is_x86_feature_detected!("ssse3") {
+                tiers.push(SimdTier::Ssse3);
+            }
+            if std::is_x86_feature_detected!("avx2") {
+                tiers.push(SimdTier::Avx2);
+            }
+            if std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512bw")
+            {
+                tiers.push(SimdTier::Avx512);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        tiers.push(SimdTier::Neon);
+        tiers
+            .into_iter()
+            .map(|tier| {
+                let mut pf = parse_ci_prefilter(pat);
+                match pf {
+                    Avx512CaseFoldPrefilter::Single(ref mut p) => {
+                        p.simd_tier = tier
+                    }
+                    Avx512CaseFoldPrefilter::MultiAlt(ref mut p) => {
+                        p.branches.iter_mut().for_each(|b| b.simd_tier = tier)
+                    }
+                }
+                (tier, pf)
+            })
+            .collect()
+    }
+
+    /// Numbers of the lines that `is_match` accepts, visiting only those that
+    /// `next` points into, the way the searcher does.
+    fn matching_lines(
+        hay: &[u8],
+        mut next: impl FnMut(&[u8]) -> Option<usize>,
+        is_match: impl Fn(&[u8]) -> bool,
+    ) -> Vec<usize> {
+        let (mut found, mut line, mut pos) = (vec![], 0, 0);
+        while pos < hay.len() {
+            let Some(hit) = next(&hay[pos..]).map(|at| pos + at) else {
+                break;
+            };
+            while pos < hay.len() {
+                let end = hay[pos..]
+                    .iter()
+                    .position(|&b| b == b'\n')
+                    .map_or(hay.len(), |i| pos + i + 1);
+                let (start, this) = (pos, line);
+                (pos, line) = (end, line + 1);
+                if hit < end {
+                    if is_match(hay[start..end].trim_ascii_end()) {
+                        found.push(this);
+                    }
+                    break;
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn exotic_fold_atoms() {
+        if detect_simd_tier() == SimdTier::Scalar {
+            return;
+        }
+        let run = |pat: &str| match parse_ci_prefilter(pat) {
+            Avx512CaseFoldPrefilter::Single(p) => {
+                (String::from_utf8(p.targets.to_vec()).unwrap(), p.exotics)
+            }
+            _ => panic!("expected Single"),
+        };
+        let folds = |long_s, kelvin| ExoticFolds { long_s, kelvin };
+        assert_eq!(run("status"), ("status".into(), folds(true, false)));
+        assert_eq!(run("token"), ("token".into(), folds(false, true)));
+        assert_eq!(run("s\u{212a}y"), ("sky".into(), folds(true, true)));
+        assert_eq!(run("number"), ("number".into(), folds(false, false)));
+
+        let atom = |pat: &str| {
+            let hir = regex_syntax::parse(pat).unwrap();
+            let HirKind::Class(ref cls) = *hir.kind() else {
+                panic!("expected a class")
+            };
+            FoldAtom::from_class(cls)
+        };
+        assert!(atom("[sS]").is_some_and(|a| !a.exotic));
+        assert!(atom("[sS\u{017f}]").is_some_and(|a| a.exotic));
+        assert!(atom("[kK\u{212a}]").is_some_and(|a| a.exotic));
+        for other in [
+            "[sS\u{212a}]",
+            "[kK\u{017f}]",
+            "[tT\u{017f}]",
+            "[s\u{017f}]",
+            "[sS\u{017f}\u{212a}]",
+            "[sSt\u{017f}]",
+            "[sS\u{00e9}]",
+        ] {
+            assert_eq!(atom(other), None, "{other}");
+        }
+    }
+
+    /// The non-ASCII folds are found at every offset of every window size.
+    #[test]
+    fn exotic_folds_at_every_offset() {
+        if detect_simd_tier() == SimdTier::Scalar {
+            return;
+        }
+        let words = [
+            "ru\u{017f}t",
+            "\u{017f}tatus",
+            "statu\u{017f}",
+            "to\u{212a}en",
+            "\u{212a}ey",
+            "s\u{017f}k\u{212a}",
+            "\u{017f}\u{017f}\u{212a}\u{212a}",
+            // The rarest letter comes first and the fold last.
+            "zebra\u{017f}",
+            "zigzagging_through_the_long_corridor\u{017f}",
+        ];
+        let mut pats = vec![
+            "status",
+            "token",
+            "rust",
+            "key",
+            "sskk",
+            "zebras",
+            "zigzagging_through_the_long_corridors",
+        ];
+        if detect_simd_tier().has_teddy() {
+            pats.push("status|token|rust|key|sskk");
+        }
+        for pat in pats {
+            for (tier, pf) in prefilter_tiers(pat) {
+                for word in words {
+                    let folded =
+                        word.replace('\u{017f}', "s").replace('\u{212a}', "k");
+                    if !pat.split('|').any(|p| p == folded) {
+                        continue;
+                    }
+                    let n = word.len();
+                    for len in (n..=140).chain([191, 192, 193, 257]) {
+                        for at in 0..=len - n {
+                            let mut hay = vec![b'.'; len];
+                            hay[at..at + n].copy_from_slice(word.as_bytes());
+                            let got = pf.find_candidate(&hay);
+                            assert!(
+                                got.is_some_and(|c| (at..at + n).contains(&c)),
+                                "{tier:?} {pat} {word} len={len} at={at}: {got:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Following the candidates finds exactly the lines that match.
+    #[test]
+    fn exotic_folds_fuzz() {
+        const ATOMS: [&str; 24] = [
+            "s", "S", "\u{017f}", "k", "K", "\u{212a}", "\u{00e9}",
+            "\u{201c}", "\u{2122}", "\u{0160}", "ru", "t", "to", "en", "ey",
+            "tatu", "status", "TOKEN", "rust", "Key", " ", "........", "\n",
+            "\n",
+        ];
+        if detect_simd_tier() == SimdTier::Scalar {
+            return;
+        }
+        let rounds: usize = std::env::var("ZRG_FUZZ_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(400);
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rng = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut pats =
+            vec!["status", "token", "key", "sk", "ssk", "rust.*token"];
+        if detect_simd_tier().has_teddy() {
+            pats.push("status|token|rust|key");
+            pats.push("tatu.*(?:rust|sky|tok)");
+        }
+        let mut hits = 0;
+        for pat in pats {
+            let tiers = prefilter_tiers(pat);
+            let re = regex_automata::meta::Regex::new(&format!("(?i){pat}"))
+                .unwrap();
+            for _ in 0..rounds {
+                let len = rng(400);
+                let mut hay = Vec::new();
+                while hay.len() < len {
+                    hay.extend_from_slice(ATOMS[rng(ATOMS.len())].as_bytes());
+                }
+                let is_match = |line: &[u8]| re.is_match(line);
+                let want = matching_lines(&hay, |_| Some(0), is_match);
+                hits += want.len();
+                for (tier, pf) in &tiers {
+                    let got = matching_lines(
+                        &hay,
+                        |h| pf.find_candidate(h),
+                        is_match,
+                    );
+                    assert_eq!(
+                        got,
+                        want,
+                        "{tier:?} {pat} {:?}",
+                        String::from_utf8_lossy(&hay)
+                    );
+                }
+            }
+        }
+        assert!(hits > rounds);
+    }
+
     #[test]
     fn simd_casefold_and_teddy_multi_alt_parity() {
         let m_uni = RegexMatcherBuilder::new()
@@ -1638,6 +2167,9 @@ mod tests {
             assert!(
                 Avx512CaseFoldPrefilter::from_hir(&hir, true, false).is_none()
             );
+            return;
+        }
+        if !detect_simd_tier().has_teddy() {
             return;
         }
 

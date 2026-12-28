@@ -41,7 +41,7 @@ mod imp {
         },
         path::{Component, Path, PathBuf},
         sync::{
-            Mutex,
+            Mutex, OnceLock,
             atomic::{AtomicUsize, Ordering},
         },
         time::{Duration, Instant},
@@ -814,7 +814,7 @@ mod imp {
                     out.binary_fids.push(fid);
                 } else {
                     out.files += 1;
-                    out.bytes += frec.size;
+                    out.bytes = out.bytes.saturating_add(frec.size);
                 }
                 (out.binary_fids.len() <= 512).then_some(true)
             })?;
@@ -1067,6 +1067,23 @@ mod imp {
         if wd < 0 { Err(io::Error::last_os_error()) } else { Ok(wd) }
     }
 
+    /// How many indexed folders one watcher may watch. Older distributions allow 8,192 watches per
+    /// user, editors included, so it takes at most half of the quota.
+    fn watch_budget() -> usize {
+        static BUDGET: OnceLock<usize> = OnceLock::new();
+        *BUDGET.get_or_init(|| {
+            let quota =
+                fs::read_to_string("/proc/sys/fs/inotify/max_user_watches");
+            budget_for_quota(quota.ok().and_then(|s| s.trim().parse().ok()))
+        })
+    }
+
+    fn budget_for_quota(quota: Option<usize>) -> usize {
+        quota.map_or(MAX_WATCHED_DIRS, |max| {
+            (max / 2).clamp(1_024, MAX_WATCHED_DIRS)
+        })
+    }
+
     fn is_missing(err: &io::Error) -> bool {
         matches!(
             err.kind(),
@@ -1265,7 +1282,7 @@ mod imp {
             HDR_FLAG_NO_MULTI_HARDLINK | HDR_FLAG_BOUNDED_HARDLINKS;
         if (idx.hdr.flags & hardlink_flags) == 0
             || !idx.verify_all_meta_blocks()
-            || idx.dirs().len() > MAX_WATCHED_DIRS
+            || idx.dirs().len() > watch_budget()
         {
             return None;
         }
@@ -1331,7 +1348,8 @@ mod imp {
     impl ActiveRepoWatch {
         /// Watches every indexed folder and compares it with the index; folders with changed or new
         /// entries start out dirty. `Err(true)` means the tree needs a new index first, `Err(false)`
-        /// that the system refused a watch.
+        /// that the system refused a watch (`ENOSPC` once the user's quota is used up). There is no
+        /// partial watch: clients then check every folder themselves.
         fn arm_and_compare(&mut self) -> Result<(), bool> {
             #[derive(Default)]
             struct Found {
@@ -2368,13 +2386,15 @@ mod imp {
             // Some systems insist on a non-executable file, which kernels before 6.3 do not know.
             let fd =
                 [libc::MFD_NOEXEC_SEAL, 0].into_iter().find_map(|noexec| {
+                    // glibc before 2.27 has no `memfd_create` to link against.
                     let fd = unsafe {
-                        libc::memfd_create(
+                        libc::syscall(
+                            libc::SYS_memfd_create,
                             c"zrg-files".as_ptr(),
                             libc::MFD_CLOEXEC | noexec,
                         )
                     };
-                    (fd >= 0).then_some(fd)
+                    (fd >= 0).then_some(fd as libc::c_int)
                 })?;
             stage.clear();
             Some(Self {
@@ -2600,7 +2620,8 @@ mod imp {
             matched_count += 1;
             if !is_binary {
                 emitted_nonbin_files += 1;
-                emitted_nonbin_bytes += frec.size;
+                emitted_nonbin_bytes =
+                    emitted_nonbin_bytes.saturating_add(frec.size);
             }
             Some(())
         };
@@ -2708,5 +2729,20 @@ mod imp {
         resp[1] = u8::from(any_eligible);
         resp[2..4].copy_from_slice(&(matched_count as u16).to_le_bytes());
         Some(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn watch_budget_leaves_half_the_quota() {
+            for (quota, budget) in [
+                (None, 65_536),
+                (Some(0), 1_024),
+                (Some(8_192), 4_096),
+                (Some(4_194_304), 65_536),
+            ] {
+                assert_eq!(super::budget_for_quota(quota), budget);
+            }
+        }
     }
 }

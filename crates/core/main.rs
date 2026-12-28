@@ -11,20 +11,26 @@ use crate::flags::{HiArgs, SearchMode, SpecialMode};
 #[macro_use]
 mod messages;
 
+// `search` re-exports `dispatch_matcher!` by path only on Unix.
+#[cfg_attr(windows, macro_use)]
+mod search;
+
 mod agent_tools;
 mod doctor;
 mod flags;
 mod haystack;
+mod hw_topo;
 mod logger;
 #[cfg(not(unix))]
 mod non_unix_stubs;
+#[cfg(not(any(unix, windows)))]
+use non_unix_stubs::parallel_file;
 #[cfg(not(unix))]
-use non_unix_stubs::{parallel_file, trigram_index};
-#[cfg(unix)]
+use non_unix_stubs::trigram_index;
+#[cfg(any(unix, windows))]
 mod parallel_file;
 mod proc_shared;
 mod safety_guard;
-mod search;
 mod telemetry;
 #[cfg(unix)]
 mod trigram_index;

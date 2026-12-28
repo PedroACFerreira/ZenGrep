@@ -130,6 +130,14 @@ impl RegexMatcherBuilder {
         &self,
         patterns: &[P],
     ) -> Result<RegexMatcher, Error> {
+        self.build_many_with(patterns, is_gnu_grep_compat())
+    }
+
+    fn build_many_with<P: AsRef<str>>(
+        &self,
+        patterns: &[P],
+        gnu_compat: bool,
+    ) -> Result<RegexMatcher, Error> {
         let mut builder = self.builder.clone();
         if self.case_smart
             && !patterns.iter().any(|p| {
@@ -142,8 +150,10 @@ impl RegexMatcherBuilder {
         {
             builder.caseless(true);
         }
-        let gnu_compat = is_gnu_grep_compat();
-        if gnu_compat && !self.fixed_strings {
+        // GNU `grep -P -w` only ever compiles the wrapped pattern, so one that
+        // is invalid on its own, like `)(`, is accepted. `-x` rejects it.
+        let gnu_word = gnu_compat && self.word && !self.whole_line;
+        if gnu_compat && !self.fixed_strings && !gnu_word {
             for p in patterns {
                 builder.build(p.as_ref()).map_err(Error::regex)?;
             }
@@ -158,6 +168,9 @@ impl RegexMatcherBuilder {
                 let (verbs, body) = split_leading_pcre2_option_verbs(s);
                 hoisted_verbs.push_str(verbs);
                 pats.push(format!("(?:{body})"));
+            } else if gnu_word && patterns.len() == 1 {
+                // `assemble_alt` supplies the only group GNU puts around it.
+                pats.push(s.to_string());
             } else {
                 pats.push(format!("(?:{s})"));
             }
@@ -923,6 +936,44 @@ mod tests {
         let matcher =
             RegexMatcherBuilder::new().word(false).build(r"\b-2\b").unwrap();
         assert!(!matcher.is_match(b"abc -2 foo").unwrap());
+    }
+
+    #[test]
+    fn gnu_word_wraps_before_compiling() {
+        let build = |patterns: &[&str], word, gnu_compat| {
+            RegexMatcherBuilder::new()
+                .word(word)
+                .build_many_with(patterns, gnu_compat)
+        };
+        let find = |m: &RegexMatcher, hay: &[u8]| {
+            m.find(hay).unwrap().map(|m| (m.start(), m.end()))
+        };
+
+        // `(?<!\w)(?:)([[:space:]])(?!\w)`
+        let m = build(&[")([[:space:]]"], true, true).unwrap();
+        assert_eq!(find(&m, b"ab   cd"), Some((3, 4)));
+        assert_eq!(find(&m, b"ab  cd"), None);
+
+        // `(?<!\w)(?:a)|(b)(?!\w)`
+        let m = build(&["a)|(b"], true, true).unwrap();
+        assert_eq!(find(&m, b"xa ax"), Some((3, 4)));
+        assert_eq!(find(&m, b"xb"), Some((1, 2)));
+        assert_eq!(find(&m, b"bx xa"), None);
+
+        // Each of several patterns keeps a group of its own.
+        let m = build(&["a)|(b", "c"], true, true).unwrap();
+        assert_eq!(find(&m, b"xc c"), Some((3, 4)));
+
+        // Unwrapped patterns must still be valid by themselves.
+        assert!(build(&[")([[:space:]]"], false, true).is_err());
+        assert!(build(&["a)|(b"], false, true).is_err());
+        assert!(
+            RegexMatcherBuilder::new()
+                .word(true)
+                .whole_line(true)
+                .build_many_with(&["a)|(b"], true)
+                .is_err()
+        );
     }
 
     #[test]

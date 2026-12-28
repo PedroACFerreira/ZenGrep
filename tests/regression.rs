@@ -2142,3 +2142,100 @@ rgtest!(r_zrg_slicer_grown_linebuf_nul_parity, |dir: Dir, _| {
         }
     }
 });
+
+// After `-m` is reached, PCRE2 prints later matching lines as context, while
+// a multi-line search still marks them as matches.
+rgtest!(r_zrg_max_count_after_context_separator, |dir: Dir, _| {
+    dir.create("nums", "x\nfoo1\nfoo2\ny\n");
+    dir.create("words", "foo a\nfoo b\n");
+    let run = |args: &[&str]| dir.command().args(args).stdout();
+    if dir.is_pcre2() {
+        eqnice!(
+            "2:foo1\n3-foo2\n4-y\n",
+            run(&["-P", "-n", "-m1", "-A3", "foo", "nums"])
+        );
+    }
+    eqnice!(
+        "1:foo a\n2:foo b\n",
+        run(&["-U", "-n", "-m1", "-A3", r"foo\s", "words"])
+    );
+});
+
+// PCRE2 used to search whole buffers here and miss the line to stop at.
+rgtest!(r_zrg_pcre2_invert_stop_on_nonmatch, |dir: Dir, _| {
+    if !dir.is_pcre2() {
+        return;
+    }
+    dir.create("abac", "a\nb\na\nc\n");
+    for (pat, want) in [("a", "2:b\n"), ("b", "1:a\n")] {
+        let args = ["-P", "-n", "-v", "--stop-on-nonmatch", pat, "abac"];
+        eqnice!(want, dir.command().args(&args).stdout());
+    }
+});
+
+// Look-around at the edge of a read: small walked files must give the same
+// answer as the incremental reader, which searches lines ending in its first
+// 3 bytes, and an unterminated last line, on their own.
+rgtest!(r_zrg_small_walked_file_line_edges, |dir: Dir, _| {
+    for sub in ["zero", "cont", "plain"] {
+        dir.create_dir(sub);
+    }
+    dir.create_bytes("zero/f", b"\0foo");
+    dir.create_bytes("cont/f", b"\n\x80a");
+    dir.create_bytes("plain/f", b"ab\nc d");
+    let run =
+        |args: &[&str]| dir.command().arg("-I").args(args).raw_output().stdout;
+
+    let pcre2 = dir.is_pcre2();
+    // `-U` with PCRE2 only lets `^` match after a `\n`.
+    let modes: &[&[&str]] = if pcre2 {
+        &[&["-P", "-o"], &["-P"]]
+    } else {
+        &[&["-U"], &["-U", "-o"], &["-o"]]
+    };
+    for mode in modes {
+        let args = [mode, &["--null-data", "^foo", "zero"][..]].concat();
+        assert_eq!(run(&args).as_bstr(), "foo\0", "{args:?}");
+    }
+    // Only PCRE2 finds a `-w` match right after a stray continuation byte.
+    let want = if pcre2 { "a\n" } else { "" };
+    assert_eq!(run(&["-w", "-o", ".", "cont"]).as_bstr(), want);
+    let want = "c\nd\n";
+    assert_eq!(run(&["-w", "-o", ".", "plain"]).as_bstr(), want);
+});
+
+// `s` and `k` also fold to U+017F and U+212A, which are longer in UTF-8, so
+// check every alignment of each spelling against 64-byte SIMD blocks.
+rgtest!(r_zrg_icase_alternation_long_s_and_kelvin, |dir: Dir, _| {
+    let words = [
+        "status",
+        "token",
+        "rust",
+        "key",
+        "STATUS",
+        "ToKeN",
+        "ru\u{017F}t",
+        "\u{017F}tatus",
+        "statu\u{017F}",
+        "to\u{212A}en",
+        "\u{212A}ey",
+    ];
+    let (mut hay, mut want) = (String::new(), String::new());
+    for pad in 0..=130 {
+        for word in words {
+            hay.push_str(&".".repeat(pad));
+            want.push_str(&format!("{}:{word}\n", hay.len()));
+            hay.push_str(word);
+            // Near misses: U+017F and U+212A in the wrong place.
+            hay.push_str("..\u{212A}tatus.to\u{017F}en.ru\u{212A}t\n");
+        }
+    }
+    dir.create("hay", &hay);
+    let pat = "status|token|rust|key";
+    let run = |args: &[&str]| {
+        dir.command().args(args).args(&["-i", pat, "hay"]).stdout()
+    };
+    eqnice!(want, run(&["-o", "-b"]));
+    eqnice!(format!("{}\n", 131 * words.len()), run(&["-c"]));
+    eqnice!(hay, run(&["-N"]));
+});

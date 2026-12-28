@@ -573,6 +573,9 @@ impl LineBuffer {
         // is permitted to start at `0`, so we make sure it's at least `1`.
         let len = std::cmp::max(1, self.buf.len());
         let additional = match self.config.buffer_alloc {
+            // A single line this long is rare, so trade a few more
+            // reallocations for not overshooting it by hundreds of megabytes.
+            BufferAllocation::Eager if len >= 64 * (1 << 20) => len / 8,
             BufferAllocation::Eager => self.buf.len().max(64 * 1024),
             BufferAllocation::Error(limit) => {
                 let used = self.buf.len() - self.config.capacity;
@@ -585,6 +588,9 @@ impl LineBuffer {
         };
         assert!(additional > 0);
         let newlen = self.buf.len() + additional;
+        // `resize` alone may double the capacity no matter how small
+        // `additional` is.
+        self.buf.reserve_exact(additional);
         self.buf.resize(newlen, 0);
         assert!(!self.free_buffer().is_empty());
         Ok(())
@@ -769,6 +775,17 @@ and exhibited clearly, with a label attached.\
         assert_eq!(bytes, got.as_bstr());
         assert_eq!(rdr.absolute_byte_offset(), bytes.len() as u64);
         assert_eq!(rdr.binary_byte_offset(), None);
+    }
+
+    #[test]
+    fn buffer_huge_line_grows_gradually() {
+        const MIB: usize = 1 << 20;
+        let mut linebuf = LineBufferBuilder::new().capacity(32 * MIB).build();
+        for want in [32, 64, 72, 81] {
+            linebuf.grow_buffer().unwrap();
+            assert_eq!(linebuf.buf.len(), want * MIB);
+            assert_eq!(linebuf.capacity(), want * MIB);
+        }
     }
 
     #[test]

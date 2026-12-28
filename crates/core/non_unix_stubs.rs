@@ -1,7 +1,9 @@
 /*!
-Non-Unix (`Windows`, `WASI`) fallback stubs for `parallel_file` and `trigram_index`.
+Fallback stubs for targets without `trigram_index` (`Windows`, `WASI`) or
+`parallel_file` (`WASI`).
 */
 
+#[cfg(not(any(unix, windows)))]
 pub(crate) mod parallel_file {
     use std::io;
     use termcolor::WriteColor;

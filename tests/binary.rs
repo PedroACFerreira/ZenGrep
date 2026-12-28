@@ -111,6 +111,33 @@ rgtest!(small_explicit_file_matches_mmap, |dir: Dir, _: TestCommand| {
     }
 });
 
+// Named files too big for a heap copy are read incrementally, yet must detect
+// binary data like a memory map: a NUL past the first 64 KiB only counts when
+// it is on a line that gets printed.
+#[cfg(not(target_os = "macos"))]
+rgtest!(big_explicit_file_matches_mmap, |dir: Dir, _: TestCommand| {
+    let line = "some filler text without the word\n";
+    let mut data = line.repeat(600 * 1024 / line.len()).into_bytes();
+    for at in (0..data.len() - 10).step_by(40_000) {
+        data[at..at + 8].copy_from_slice(b"\nneedle\n");
+    }
+    data[288 * 1024] = 0;
+    dir.create_bytes("hay", &data);
+    for args in [&["-n"][..], &["-c"], &["-o", "-b"], &["-C1"]] {
+        let run = |extra: &[&str]| {
+            let mut cmd = dir.command();
+            cmd.args(extra).args(args).args(&["needle", "hay"]);
+            cmd.stdout()
+        };
+        let got = run(&[]);
+        eqnice!(run(&["--mmap"]), got);
+        assert!(!got.contains("binary file matches"), "{args:?}: {got}");
+        if args != ["-c"] {
+            assert_eq!(got.matches("needle").count(), 16, "{args:?}");
+        }
+    }
+});
+
 // A file just over the small-file limit is read in the same steps as any other
 // reader, so a line completed by the byte after the first full buffer is not
 // searched when that same read also brings in a NUL.

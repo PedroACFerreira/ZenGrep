@@ -16,6 +16,9 @@ use crate::{
 pub(crate) struct ReadByLine<'s, M, R, S> {
     core: Core<'s, M, S>,
     rdr: LineBufferReader<'s, R>,
+    /// The first bytes of the input, when binary data is to be detected like
+    /// `SliceByLine` does instead of by the line buffer.
+    slice_binary_header: Option<&'s [u8]>,
 }
 
 impl<'s, M, R, S> ReadByLine<'s, M, R, S>
@@ -34,11 +37,36 @@ where
         ReadByLine {
             core: Core::new(searcher, matcher, write_to, false),
             rdr: read_from,
+            slice_binary_header: None,
+        }
+    }
+
+    /// Search incrementally, but report exactly what `SliceByLine` would for
+    /// the same bytes: only `header` and the lines given to the sink are
+    /// checked for binary data. `read_from` must yield the bytes of `header`
+    /// too, and its line buffer must not do binary detection of its own.
+    pub(crate) fn with_slice_binary(
+        searcher: &'s Searcher,
+        matcher: M,
+        read_from: LineBufferReader<'s, R>,
+        header: &'s [u8],
+        write_to: S,
+    ) -> ReadByLine<'s, M, R, S> {
+        debug_assert!(!searcher.multi_line_with_matcher(&matcher));
+        ReadByLine {
+            core: Core::new(searcher, matcher, write_to, true),
+            rdr: read_from,
+            slice_binary_header: Some(header),
         }
     }
 
     pub(crate) fn run(mut self) -> Result<(), S::Error> {
-        if self.core.begin()? {
+        if self.core.begin()?
+            && !match self.slice_binary_header {
+                Some(header) => self.core.detect_initial_binary(header)?,
+                None => false,
+            }
+        {
             while self.fill()? {
                 if !self.core.match_by_line(self.rdr.buffer())? {
                     let consumed = self.core.pos();
@@ -47,10 +75,13 @@ where
                 }
             }
         }
-        self.core.finish(
-            self.rdr.absolute_byte_offset(),
-            self.rdr.binary_byte_offset(),
-        )
+        let searched = self.rdr.absolute_byte_offset();
+        if self.slice_binary_header.is_some() {
+            let binary = self.core.binary_byte_offset();
+            let byte_count = binary.map_or(searched, |i| searched.min(i));
+            return self.core.finish(byte_count, binary);
+        }
+        self.core.finish(searched, self.rdr.binary_byte_offset())
     }
 
     fn fill(&mut self) -> Result<bool, S::Error> {

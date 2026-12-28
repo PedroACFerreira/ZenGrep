@@ -267,7 +267,7 @@ pub(super) fn decode_nibrle_core(
             let rem = if (b & 0x08) == 0 {
                 low3
             } else {
-                low3 | read_varint_at(slice, &mut pos)?.checked_shl(3)?
+                low3 | read_varint_at(slice, &mut pos)?.checked_mul(8)?
             };
             step_delta!(15u32.checked_add(rem)?);
         }
@@ -275,21 +275,25 @@ pub(super) fn decode_nibrle_core(
     Some(count)
 }
 
+/// Decodes into `out`, giving up as soon as there are more than `doc_freq` ids.
 pub(super) fn decode_posting_nibrle_checked(
     slice: &[u8],
     out: &mut Vec<u32>,
-    cap_hint: usize,
+    doc_freq: usize,
     max_chunks: usize,
 ) -> bool {
     out.clear();
     if !slice.is_empty() && max_chunks > 0 {
         out.reserve(
-            cap_hint
+            doc_freq
                 .min(max_chunks)
                 .min(slice.len().saturating_mul(2).saturating_add(32)),
         );
     }
     let ok = decode_nibrle_core(slice, max_chunks, |start, run| {
+        if run > doc_freq.saturating_sub(out.len()) {
+            return false;
+        }
         if run == 1 {
             out.push(start);
         } else {
@@ -954,7 +958,7 @@ pub(super) fn visit_git_dirc_entries(
                 p += 1;
                 let Some(next_strip) = strip
                     .checked_add(1)
-                    .and_then(|v| v.checked_shl(7))
+                    .and_then(|v| v.checked_mul(128))
                     .and_then(|v| v.checked_add(usize::from(b & 0x7f)))
                 else {
                     return false;

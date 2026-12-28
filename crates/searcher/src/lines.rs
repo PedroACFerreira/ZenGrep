@@ -115,7 +115,8 @@ impl LineStep {
 }
 
 /// Count the number of occurrences of `line_term` in `bytes` using branchless
-/// SIMD byte-equality accumulation (AVX-512, AVX2, or NEON, honoring `ZRG_SIMD_TIER`).
+/// SIMD byte-equality accumulation (AVX-512, AVX2, SSE2, or NEON, honoring
+/// `ZRG_SIMD_TIER`).
 #[inline]
 pub(crate) fn count(bytes: &[u8], line_term: u8) -> u64 {
     match scan_tier() {
@@ -123,6 +124,8 @@ pub(crate) fn count(bytes: &[u8], line_term: u8) -> u64 {
         ScanTier::Avx512 => unsafe { count_byte_avx512(bytes, line_term) },
         #[cfg(target_arch = "x86_64")]
         ScanTier::Avx2 => unsafe { count_byte_avx2(bytes, line_term) },
+        #[cfg(target_arch = "x86_64")]
+        ScanTier::Sse2 => unsafe { count_byte_sse2(bytes, line_term) },
         #[cfg(target_arch = "aarch64")]
         ScanTier::Neon => unsafe { count_byte_neon(bytes, line_term) },
         ScanTier::Scalar => count_byte_scalar(bytes, line_term),
@@ -134,107 +137,8 @@ fn count_byte_scalar(bytes: &[u8], needle: u8) -> u64 {
     bytes.iter().fold(0u64, |acc, &b| acc + u64::from(b == needle))
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512bw")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn count_byte_avx512(slice: &[u8], needle: u8) -> u64 {
-    use core::arch::x86_64::{
-        _mm512_cmpeq_epi8_mask, _mm512_loadu_si512, _mm512_maskz_loadu_epi8,
-        _mm512_set1_epi8,
-    };
-    let nl = _mm512_set1_epi8(needle as i8);
-    let (ptr, len) = (slice.as_ptr(), slice.len());
-    let (mut off, mut count) = (0usize, 0u64);
-    while off + 256 <= len {
-        let v0 = _mm512_loadu_si512(ptr.add(off).cast());
-        let v1 = _mm512_loadu_si512(ptr.add(off + 64).cast());
-        let v2 = _mm512_loadu_si512(ptr.add(off + 128).cast());
-        let v3 = _mm512_loadu_si512(ptr.add(off + 192).cast());
-        count += (_mm512_cmpeq_epi8_mask(v0, nl).count_ones()
-            + _mm512_cmpeq_epi8_mask(v1, nl).count_ones()
-            + _mm512_cmpeq_epi8_mask(v2, nl).count_ones()
-            + _mm512_cmpeq_epi8_mask(v3, nl).count_ones())
-            as u64;
-        off += 256;
-    }
-    while off + 64 <= len {
-        let v = _mm512_loadu_si512(ptr.add(off).cast());
-        count += _mm512_cmpeq_epi8_mask(v, nl).count_ones() as u64;
-        off += 64;
-    }
-    let rem = len - off;
-    if rem > 0 {
-        let tail_mask = u64::MAX >> (64 - rem);
-        let v = _mm512_maskz_loadu_epi8(tail_mask, ptr.add(off).cast());
-        count +=
-            (_mm512_cmpeq_epi8_mask(v, nl) & tail_mask).count_ones() as u64;
-    }
-    count
-}
-
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn count_byte_avx2(slice: &[u8], needle: u8) -> u64 {
-    use core::arch::x86_64::{
-        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
-        _mm256_set1_epi8,
-    };
-    let nl = _mm256_set1_epi8(needle as i8);
-    let (ptr, len) = (slice.as_ptr(), slice.len());
-    let (mut off, mut count) = (0usize, 0u64);
-    while off + 128 <= len {
-        let v0 = _mm256_loadu_si256(ptr.add(off).cast());
-        let v1 = _mm256_loadu_si256(ptr.add(off + 32).cast());
-        let v2 = _mm256_loadu_si256(ptr.add(off + 64).cast());
-        let v3 = _mm256_loadu_si256(ptr.add(off + 96).cast());
-        count += ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, nl)) as u32)
-            .count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, nl)) as u32)
-                .count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v2, nl)) as u32)
-                .count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v3, nl)) as u32)
-                .count_ones()) as u64;
-        off += 128;
-    }
-    while off + 32 <= len {
-        let v = _mm256_loadu_si256(ptr.add(off).cast());
-        count += (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, nl)) as u32)
-            .count_ones() as u64;
-        off += 32;
-    }
-    count + count_byte_scalar(&slice[off..], needle)
-}
-
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn count_byte_neon(slice: &[u8], needle: u8) -> u64 {
-    use core::arch::aarch64::{
-        vaddvq_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8,
-    };
-    let (nl, one) = (vdupq_n_u8(needle), vdupq_n_u8(1));
-    let (ptr, len) = (slice.as_ptr(), slice.len());
-    let (mut off, mut count) = (0usize, 0u64);
-    while off + 64 <= len {
-        let (v0, v1, v2, v3) = (
-            vld1q_u8(ptr.add(off)),
-            vld1q_u8(ptr.add(off + 16)),
-            vld1q_u8(ptr.add(off + 32)),
-            vld1q_u8(ptr.add(off + 48)),
-        );
-        count += vaddvq_u8(vandq_u8(vceqq_u8(v0, nl), one)) as u64
-            + vaddvq_u8(vandq_u8(vceqq_u8(v1, nl), one)) as u64
-            + vaddvq_u8(vandq_u8(vceqq_u8(v2, nl), one)) as u64
-            + vaddvq_u8(vandq_u8(vceqq_u8(v3, nl), one)) as u64;
-        off += 64;
-    }
-    count + count_byte_scalar(&slice[off..], needle)
-}
-
 /// Scans `slice` for NUL bytes (`0x00`) and/or counts `b'\n'` line feeds in a
-/// single SIMD pass (AVX-512, AVX2, or NEON, capped by `ZRG_SIMD_TIER`).
+/// single SIMD pass (AVX-512, AVX2, SSE2, or NEON, capped by `ZRG_SIMD_TIER`).
 ///
 /// When `check_nul` is true and a NUL byte is encountered, returns `(true, 0)`
 /// immediately without scanning the remainder of `slice`.
@@ -253,6 +157,8 @@ pub fn scan_nul_and_count_lf(
             ScanTier::Avx512 => unsafe { scan_lf_and_nul_avx512(slice) },
             #[cfg(target_arch = "x86_64")]
             ScanTier::Avx2 => unsafe { scan_lf_and_nul_avx2(slice) },
+            #[cfg(target_arch = "x86_64")]
+            ScanTier::Sse2 => unsafe { scan_lf_and_nul_sse2(slice) },
             #[cfg(target_arch = "aarch64")]
             ScanTier::Neon => unsafe { scan_lf_and_nul_neon(slice) },
             ScanTier::Scalar => scan_lf_and_nul_scalar(slice),
@@ -266,9 +172,20 @@ enum ScanTier {
     Avx512,
     #[cfg(target_arch = "x86_64")]
     Avx2,
+    #[cfg(target_arch = "x86_64")]
+    Sse2,
     #[cfg(target_arch = "aarch64")]
     Neon,
     Scalar,
+}
+
+/// Whether the AVX-512 kernels may run. `avx512bw` does not imply `popcnt`,
+/// without which `count_ones` compiles to a long bit-twiddling sequence.
+#[cfg(target_arch = "x86_64")]
+fn has_avx512() -> bool {
+    std::is_x86_feature_detected!("avx512f")
+        && std::is_x86_feature_detected!("avx512bw")
+        && std::is_x86_feature_detected!("popcnt")
 }
 
 #[inline]
@@ -277,45 +194,38 @@ fn scan_tier() -> ScanTier {
     *TIER.get_or_init(|| {
         if let Some(ov) = std::env::var_os("ZRG_SIMD_TIER") {
             let s = ov.to_string_lossy();
-            let t = s.trim();
-            if t.eq_ignore_ascii_case("scalar")
-                || t.eq_ignore_ascii_case("sse2")
-            {
+            let is = |name: &str| s.trim().eq_ignore_ascii_case(name);
+            if is("scalar") {
                 return ScanTier::Scalar;
             }
             #[cfg(target_arch = "x86_64")]
-            if t.eq_ignore_ascii_case("avx2")
-                && std::is_x86_feature_detected!("avx2")
             {
-                return ScanTier::Avx2;
-            }
-            #[cfg(target_arch = "x86_64")]
-            if (t.eq_ignore_ascii_case("avx512")
-                || t.eq_ignore_ascii_case("avx-512"))
-                && std::is_x86_feature_detected!("avx512bw")
-            {
-                return ScanTier::Avx512;
-            }
-            #[cfg(target_arch = "aarch64")]
-            if t.eq_ignore_ascii_case("neon") {
-                return ScanTier::Neon;
+                if is("sse2") || is("ssse3") {
+                    return ScanTier::Sse2;
+                }
+                if is("avx2") && std::is_x86_feature_detected!("avx2") {
+                    return ScanTier::Avx2;
+                }
             }
         }
         #[cfg(target_arch = "x86_64")]
         {
-            if std::is_x86_feature_detected!("avx512bw") {
-                return ScanTier::Avx512;
-            }
-            if std::is_x86_feature_detected!("avx2") {
-                return ScanTier::Avx2;
+            if has_avx512() {
+                ScanTier::Avx512
+            } else if std::is_x86_feature_detected!("avx2") {
+                ScanTier::Avx2
+            } else {
+                ScanTier::Sse2
             }
         }
         #[cfg(target_arch = "aarch64")]
         {
-            return ScanTier::Neon;
+            ScanTier::Neon
         }
-        #[cfg(not(target_arch = "aarch64"))]
-        ScanTier::Scalar
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            ScanTier::Scalar
+        }
     })
 }
 
@@ -331,16 +241,45 @@ fn scan_lf_and_nul_scalar(slice: &[u8]) -> (bool, u64) {
     (false, lf)
 }
 
+/// Defines `$count` and `$scan` on top of `$kernel`, which counts `needle` but
+/// gives up with `(true, 0)` at the first NUL if `CHECK_NUL`.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! impl_scan_entry_points {
+    ($count:ident, $scan:ident, $kernel:ident, [$($feat:literal),+]) => {
+        #[target_feature($(enable = $feat),+)]
+        unsafe fn $count(slice: &[u8], needle: u8) -> u64 {
+            unsafe { $kernel::<false>(slice, needle).1 }
+        }
+
+        #[target_feature($(enable = $feat),+)]
+        unsafe fn $scan(slice: &[u8]) -> (bool, u64) {
+            unsafe { $kernel::<true>(slice, b'\n') }
+        }
+    };
+}
+
 #[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512bw")]
+impl_scan_entry_points!(
+    count_byte_avx512,
+    scan_lf_and_nul_avx512,
+    scan_avx512,
+    ["avx512f", "avx512bw", "popcnt"]
+);
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512f", enable = "avx512bw", enable = "popcnt")]
+#[inline]
 #[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn scan_lf_and_nul_avx512(slice: &[u8]) -> (bool, u64) {
+unsafe fn scan_avx512<const CHECK_NUL: bool>(
+    slice: &[u8],
+    needle: u8,
+) -> (bool, u64) {
     use core::arch::x86_64::{
         _mm512_cmpeq_epi8_mask, _mm512_loadu_si512, _mm512_maskz_loadu_epi8,
         _mm512_set1_epi8, _mm512_setzero_si512,
     };
     let zero = _mm512_setzero_si512();
-    let nl = _mm512_set1_epi8(b'\n' as i8);
+    let nl = _mm512_set1_epi8(needle as i8);
     let (ptr, len) = (slice.as_ptr(), slice.len());
     let (mut off, mut count) = (0usize, 0u64);
 
@@ -349,11 +288,12 @@ unsafe fn scan_lf_and_nul_avx512(slice: &[u8]) -> (bool, u64) {
         let v1 = _mm512_loadu_si512(ptr.add(off + 64).cast());
         let v2 = _mm512_loadu_si512(ptr.add(off + 128).cast());
         let v3 = _mm512_loadu_si512(ptr.add(off + 192).cast());
-        if (_mm512_cmpeq_epi8_mask(v0, zero)
-            | _mm512_cmpeq_epi8_mask(v1, zero)
-            | _mm512_cmpeq_epi8_mask(v2, zero)
-            | _mm512_cmpeq_epi8_mask(v3, zero))
-            != 0
+        if CHECK_NUL
+            && (_mm512_cmpeq_epi8_mask(v0, zero)
+                | _mm512_cmpeq_epi8_mask(v1, zero)
+                | _mm512_cmpeq_epi8_mask(v2, zero)
+                | _mm512_cmpeq_epi8_mask(v3, zero))
+                != 0
         {
             return (true, 0);
         }
@@ -364,113 +304,188 @@ unsafe fn scan_lf_and_nul_avx512(slice: &[u8]) -> (bool, u64) {
             as u64;
         off += 256;
     }
-    while off + 64 <= len {
-        let v = _mm512_loadu_si512(ptr.add(off).cast());
-        if _mm512_cmpeq_epi8_mask(v, zero) != 0 {
+    while off < len {
+        let live = u64::MAX >> (64 - (len - off).min(64));
+        let v = _mm512_maskz_loadu_epi8(live, ptr.add(off).cast());
+        if CHECK_NUL && (_mm512_cmpeq_epi8_mask(v, zero) & live) != 0 {
             return (true, 0);
         }
-        count += _mm512_cmpeq_epi8_mask(v, nl).count_ones() as u64;
+        count += (_mm512_cmpeq_epi8_mask(v, nl) & live).count_ones() as u64;
         off += 64;
-    }
-    let rem = len - off;
-    if rem > 0 {
-        let tail_mask = u64::MAX >> (64 - rem);
-        let v = _mm512_maskz_loadu_epi8(tail_mask, ptr.add(off).cast());
-        if (_mm512_cmpeq_epi8_mask(v, zero) & tail_mask) != 0 {
-            return (true, 0);
-        }
-        count += _mm512_cmpeq_epi8_mask(v, nl).count_ones() as u64;
     }
     (false, count)
 }
 
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn scan_lf_and_nul_avx2(slice: &[u8]) -> (bool, u64) {
-    use core::arch::x86_64::{
-        _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_movemask_epi8,
-        _mm256_or_si256, _mm256_set1_epi8, _mm256_setzero_si256,
+/// Kernels for vectors without mask registers.
+///
+/// A byte that compares equal becomes `-1`, so subtracting comparisons counts
+/// matches in each byte lane without any popcount. A lane gains at most 4 per
+/// step, so 63 steps (`4 * 63 = 252`) fit before it must be summed up.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! impl_accumulating_kernel {
+    (
+        $kernel:ident, $arch:ident, $feat:literal, $lanes:expr,
+        |$byte:ident| $splat:expr, |$ptr:ident| $load:expr,
+        $eq:ident, $or:ident, $sub:ident,
+        |$any:ident| $is_nonzero:expr, |$acc:ident| $sum:expr
+    ) => {
+        #[target_feature(enable = $feat)]
+        #[inline]
+        #[allow(unsafe_op_in_unsafe_fn)]
+        unsafe fn $kernel<const CHECK_NUL: bool>(
+            slice: &[u8],
+            needle: u8,
+        ) -> (bool, u64) {
+            use core::arch::$arch::*;
+
+            const STEP: usize = 4 * $lanes;
+            macro_rules! splat {
+                ($b:expr) => {{
+                    let $byte: u8 = $b;
+                    $splat
+                }};
+            }
+            macro_rules! load {
+                ($at:expr) => {{
+                    let $ptr = slice.as_ptr().add($at);
+                    $load
+                }};
+            }
+            let (zero, nl) = (splat!(0), splat!(needle));
+            let len = slice.len();
+            let (mut off, mut count) = (0usize, 0u64);
+            while off + $lanes <= len {
+                let steps = ((len - off) / STEP).min(63);
+                let mut $acc = zero;
+                for _ in 0..steps {
+                    let (v0, v1, v2, v3) = (
+                        load!(off),
+                        load!(off + $lanes),
+                        load!(off + 2 * $lanes),
+                        load!(off + 3 * $lanes),
+                    );
+                    if CHECK_NUL {
+                        let $any = $or(
+                            $or($eq(v0, zero), $eq(v1, zero)),
+                            $or($eq(v2, zero), $eq(v3, zero)),
+                        );
+                        if $is_nonzero {
+                            return (true, 0);
+                        }
+                    }
+                    $acc = $sub($acc, $eq(v0, nl));
+                    $acc = $sub($acc, $eq(v1, nl));
+                    $acc = $sub($acc, $eq(v2, nl));
+                    $acc = $sub($acc, $eq(v3, nl));
+                    off += STEP;
+                }
+                if steps == 0 {
+                    // At most three whole vectors are left.
+                    while off + $lanes <= len {
+                        let v = load!(off);
+                        if CHECK_NUL {
+                            let $any = $eq(v, zero);
+                            if $is_nonzero {
+                                return (true, 0);
+                            }
+                        }
+                        $acc = $sub($acc, $eq(v, nl));
+                        off += $lanes;
+                    }
+                }
+                count += $sum;
+            }
+            let tail = &slice[off..];
+            if CHECK_NUL {
+                let (has_nul, tail_count) = scan_lf_and_nul_scalar(tail);
+                if has_nul { (true, 0) } else { (false, count + tail_count) }
+            } else {
+                (false, count + count_byte_scalar(tail, needle))
+            }
+        }
     };
-    let (zero, nl) = (_mm256_setzero_si256(), _mm256_set1_epi8(b'\n' as i8));
-    let (ptr, len) = (slice.as_ptr(), slice.len());
-    let (mut off, mut count) = (0usize, 0u64);
-    while off + 128 <= len {
-        let v0 = _mm256_loadu_si256(ptr.add(off).cast());
-        let v1 = _mm256_loadu_si256(ptr.add(off + 32).cast());
-        let v2 = _mm256_loadu_si256(ptr.add(off + 64).cast());
-        let v3 = _mm256_loadu_si256(ptr.add(off + 96).cast());
-        let nul_or = _mm256_or_si256(
-            _mm256_or_si256(
-                _mm256_cmpeq_epi8(v0, zero),
-                _mm256_cmpeq_epi8(v1, zero),
-            ),
-            _mm256_or_si256(
-                _mm256_cmpeq_epi8(v2, zero),
-                _mm256_cmpeq_epi8(v3, zero),
-            ),
-        );
-        if _mm256_movemask_epi8(nul_or) != 0 {
-            return (true, 0);
-        }
-        count += ((_mm256_movemask_epi8(_mm256_cmpeq_epi8(v0, nl)) as u32)
-            .count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v1, nl)) as u32)
-                .count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v2, nl)) as u32)
-                .count_ones()
-            + (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v3, nl)) as u32)
-                .count_ones()) as u64;
-        off += 128;
-    }
-    while off + 32 <= len {
-        let v = _mm256_loadu_si256(ptr.add(off).cast());
-        if _mm256_movemask_epi8(_mm256_cmpeq_epi8(v, zero)) != 0 {
-            return (true, 0);
-        }
-        count += (_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, nl)) as u32)
-            .count_ones() as u64;
-        off += 32;
-    }
-    let (tail_nul, tail_lf) = scan_lf_and_nul_scalar(&slice[off..]);
-    if tail_nul { (true, 0) } else { (false, count + tail_lf) }
 }
 
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-#[allow(unsafe_op_in_unsafe_fn)]
-unsafe fn scan_lf_and_nul_neon(slice: &[u8]) -> (bool, u64) {
-    use core::arch::aarch64::{
-        vaddvq_u8, vandq_u8, vceqq_u8, vdupq_n_u8, vld1q_u8, vmaxvq_u8,
-        vorrq_u8,
-    };
-    let (zero, nl, one) = (vdupq_n_u8(0), vdupq_n_u8(b'\n'), vdupq_n_u8(1));
-    let (ptr, len) = (slice.as_ptr(), slice.len());
-    let (mut off, mut count) = (0usize, 0u64);
-    while off + 64 <= len {
-        let (v0, v1, v2, v3) = (
-            vld1q_u8(ptr.add(off)),
-            vld1q_u8(ptr.add(off + 16)),
-            vld1q_u8(ptr.add(off + 32)),
-            vld1q_u8(ptr.add(off + 48)),
+#[cfg(target_arch = "x86_64")]
+impl_scan_entry_points!(
+    count_byte_avx2,
+    scan_lf_and_nul_avx2,
+    scan_avx2,
+    ["avx2"]
+);
+
+#[cfg(target_arch = "x86_64")]
+impl_accumulating_kernel!(
+    scan_avx2,
+    x86_64,
+    "avx2",
+    32,
+    |b| _mm256_set1_epi8(b as i8),
+    |p| _mm256_loadu_si256(p.cast()),
+    _mm256_cmpeq_epi8,
+    _mm256_or_si256,
+    _mm256_sub_epi8,
+    |any| _mm256_movemask_epi8(any) != 0,
+    |acc| {
+        let s = _mm256_sad_epu8(acc, _mm256_setzero_si256());
+        let s = _mm_add_epi64(
+            _mm256_castsi256_si128(s),
+            _mm256_extracti128_si256(s, 1),
         );
-        let nul_or = vorrq_u8(
-            vorrq_u8(vceqq_u8(v0, zero), vceqq_u8(v1, zero)),
-            vorrq_u8(vceqq_u8(v2, zero), vceqq_u8(v3, zero)),
-        );
-        if vmaxvq_u8(nul_or) != 0 {
-            return (true, 0);
-        }
-        let s = vaddvq_u8(vandq_u8(vceqq_u8(v0, nl), one)) as u64
-            + vaddvq_u8(vandq_u8(vceqq_u8(v1, nl), one)) as u64
-            + vaddvq_u8(vandq_u8(vceqq_u8(v2, nl), one)) as u64
-            + vaddvq_u8(vandq_u8(vceqq_u8(v3, nl), one)) as u64;
-        count += s;
-        off += 64;
+        let s = _mm_add_epi64(s, _mm_unpackhi_epi64(s, s));
+        _mm_cvtsi128_si64(s) as u64
     }
-    let (tail_nul, tail_lf) = scan_lf_and_nul_scalar(&slice[off..]);
-    if tail_nul { (true, 0) } else { (false, count + tail_lf) }
-}
+);
+
+#[cfg(target_arch = "x86_64")]
+impl_scan_entry_points!(
+    count_byte_sse2,
+    scan_lf_and_nul_sse2,
+    scan_sse2,
+    ["sse2"]
+);
+
+#[cfg(target_arch = "x86_64")]
+impl_accumulating_kernel!(
+    scan_sse2,
+    x86_64,
+    "sse2",
+    16,
+    |b| _mm_set1_epi8(b as i8),
+    |p| _mm_loadu_si128(p.cast()),
+    _mm_cmpeq_epi8,
+    _mm_or_si128,
+    _mm_sub_epi8,
+    |any| _mm_movemask_epi8(any) != 0,
+    |acc| {
+        let s = _mm_sad_epu8(acc, _mm_setzero_si128());
+        let s = _mm_add_epi64(s, _mm_unpackhi_epi64(s, s));
+        _mm_cvtsi128_si64(s) as u64
+    }
+);
+
+#[cfg(target_arch = "aarch64")]
+impl_scan_entry_points!(
+    count_byte_neon,
+    scan_lf_and_nul_neon,
+    scan_neon,
+    ["neon"]
+);
+
+#[cfg(target_arch = "aarch64")]
+impl_accumulating_kernel!(
+    scan_neon,
+    aarch64,
+    "neon",
+    16,
+    |b| vdupq_n_u8(b),
+    |p| vld1q_u8(p),
+    vceqq_u8,
+    vorrq_u8,
+    vsubq_u8,
+    |any| vmaxvq_u8(any) != 0,
+    |acc| u64::from(vaddlvq_u8(acc))
+);
 
 /// Given a line that possibly ends with a terminator, return that line without
 /// the terminator.
@@ -647,12 +662,13 @@ and exhibited clearly, with a label attached.\
                     assert_eq!(exp, count(s, term));
                     #[cfg(target_arch = "x86_64")]
                     {
+                        assert_eq!(exp, unsafe { count_byte_sse2(s, term) });
                         if std::is_x86_feature_detected!("avx2") {
                             assert_eq!(exp, unsafe {
                                 count_byte_avx2(s, term)
                             });
                         }
-                        if std::is_x86_feature_detected!("avx512bw") {
+                        if has_avx512() {
                             assert_eq!(exp, unsafe {
                                 count_byte_avx512(s, term)
                             });
@@ -661,15 +677,18 @@ and exhibited clearly, with a label attached.\
                 }
                 #[cfg(target_arch = "x86_64")]
                 {
+                    assert_eq!(sc, unsafe { scan_lf_and_nul_sse2(s) });
                     if std::is_x86_feature_detected!("avx2") {
                         assert_eq!(sc, unsafe { scan_lf_and_nul_avx2(s) });
                     }
-                    if std::is_x86_feature_detected!("avx512bw") {
+                    if has_avx512() {
                         assert_eq!(sc, unsafe { scan_lf_and_nul_avx512(s) });
                     }
                 }
             };
             check(&buf);
+            // Saturate every byte lane for as long as the kernels allow.
+            check(&vec![b'\n'; len]);
             for pos in [
                 0,
                 31,
