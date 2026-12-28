@@ -789,3 +789,55 @@ fn shim_quiet_max_count_pcre2_word_and_invalid_utf8_context() {
         check(&["-r", "-v", "-A2", "foo", "u"]);
     }
 }
+
+/// In UTF-8 locales, glibc still decodes the 4 to 6 byte sequences for code
+/// points past U+10FFFF, so negated brackets match them.
+#[test]
+fn grep_shim_negated_bracket_past_unicode() {
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_past_unicode");
+    let Some(l) = layout(&dir) else { return };
+    let mut hay = vec![];
+    for seq in [
+        &b"\xf4\x8f\xbf\xbf"[..],
+        b"\xf4\x90\x80\x80",
+        b"\xf7\xbf\xbf\xbf",
+        b"\xf8\x87\x80\x80\x80",
+        b"\xf8\x88\x80\x80\x80",
+        b"\xfc\x84\x80\x80\x80\x80",
+        b"\xfd\xbf\xbf\xbf\xbf\xbf",
+        b"\xf4\x90\x80",
+        b"\xed\xa0\x80",
+        b"\xff",
+        b"a",
+    ] {
+        hay.extend([b"x", seq, b"y\n", seq, b"\n"].concat());
+    }
+    dir.create_bytes("hay", &hay);
+    for lc in ["C.UTF-8", "C"] {
+        for pat in ["[^a]", "^[^a]$", "x[^a]y", "x[^a-c]*y", "x[^a]", "x.y"] {
+            for flag in ["-n", "-an", "-ac", "-av", "-ao", "-aw", "-ax"] {
+                let args = [flag, "-e", pat, "hay"];
+                let run = |prog, force| {
+                    run_prog_lc(
+                        prog,
+                        Some(dir.path()),
+                        &l.path,
+                        lc,
+                        force,
+                        &args,
+                    )
+                };
+                let ctx = format!("{lc} {args:?}");
+                assert_same(
+                    &run(&l.grep, true),
+                    &run(&l.sys, false),
+                    false,
+                    &ctx,
+                );
+            }
+        }
+    }
+}

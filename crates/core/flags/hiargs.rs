@@ -1117,9 +1117,18 @@ impl HiArgs {
             )
             && zero_context
             && self.max_count.is_none()
-            && !self.invert_match
+            // Inverted lines are only ever counted in parallel, and `-q` is
+            // better off stopping at the first one.
+            && (!self.invert_match
+                || (matches!(self.mode, Mode::Search(SearchMode::Count))
+                    && self.stats.is_none()
+                    && !self.quit_after_match))
             && !self.stop_on_nonmatch
             && self.max_bytes.is_none()
+    }
+
+    pub(crate) fn invert_match(&self) -> bool {
+        self.invert_match
     }
 
     pub(crate) fn line_number_needed(&self) -> bool {
@@ -1132,10 +1141,6 @@ impl HiArgs {
 
     pub(crate) fn binary_is_none(&self) -> bool {
         self.binary.is_none()
-    }
-
-    pub(crate) fn mmap_is_enabled(&self) -> bool {
-        self.mmap_choice.is_enabled()
     }
 
     pub(crate) fn has_mmap_binary_semantics(&self) -> bool {

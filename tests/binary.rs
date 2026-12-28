@@ -123,7 +123,8 @@ rgtest!(big_explicit_file_matches_mmap, |dir: Dir, _: TestCommand| {
     }
     data[288 * 1024] = 0;
     dir.create_bytes("hay", &data);
-    for args in [&["-n"][..], &["-c"], &["-o", "-b"], &["-C1"]] {
+    for args in [&["-n"][..], &["-c"], &["-c", "-v"], &["-o", "-b"], &["-C1"]]
+    {
         let run = |extra: &[&str]| {
             let mut cmd = dir.command();
             cmd.args(extra).args(args).args(&["needle", "hay"]);
@@ -131,6 +132,10 @@ rgtest!(big_explicit_file_matches_mmap, |dir: Dir, _: TestCommand| {
         };
         let got = run(&[]);
         eqnice!(run(&["--mmap"]), got);
+        if args.contains(&"-v") {
+            // Here the NUL is on a line that gets printed.
+            continue;
+        }
         assert!(!got.contains("binary file matches"), "{args:?}: {got}");
         if args != ["-c"] {
             assert_eq!(got.matches("needle").count(), 16, "{args:?}");

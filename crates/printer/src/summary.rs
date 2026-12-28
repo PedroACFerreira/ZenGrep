@@ -787,6 +787,22 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for SummarySink<'p, 's, M, W> {
         Ok(true)
     }
 
+    fn matched_lines_bulk(
+        &mut self,
+        searcher: &Searcher,
+        count: u64,
+    ) -> Option<Result<bool, io::Error>> {
+        // Without stats, `matched` only counts lines, unless it can quit.
+        if self.stats.is_some()
+            || self.summary.config.kind.quit_early()
+            || self.multi_line(searcher)
+        {
+            return None;
+        }
+        self.match_count += count;
+        Some(Ok(true))
+    }
+
     fn binary_data(
         &mut self,
         searcher: &Searcher,

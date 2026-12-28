@@ -514,6 +514,12 @@ fn find_bracket_close(s: &str, start: usize, is_glob: bool) -> Option<usize> {
     None
 }
 
+/// What glibc also decodes as one character in UTF-8 locales: the sequences for code points past
+/// U+10FFFF that UTF-8 once had. A negated bracket expression matches those, but `.` does not.
+const PAST_UNICODE: &str = r"(?-u:\xF4[\x90-\xBF][\x80-\xBF]{2}|[\xF5-\xF7][\x80-\xBF]{3}|\xF8[\x88-\xBF][\x80-\xBF]{3}|[\xF9-\xFB][\x80-\xBF]{4}|\xFC[\x84-\xBF][\x80-\xBF]{4}|\xFD[\x80-\xBF]{5})";
+
+/// Copies the bracket expression at `start`, returning where it ends. `allow_classes` is only set
+/// in the C locale, where characters are bytes.
 fn copy_bracket_expr(
     pat: &str,
     start: usize,
@@ -538,8 +544,9 @@ fn copy_bracket_expr(
         return None;
     }
     let end = find_bracket_close(pat, start, false)?;
-    out.push('[');
     let (mut body, mut state) = (&pat[start + 1..end - 1], State::Start);
+    let past_unicode = !allow_classes && body.starts_with('^');
+    out.push_str(if past_unicode { "(?:[" } else { "[" });
     if let Some(r) = body.strip_prefix('^') {
         out.push('^');
         body = r;
@@ -604,6 +611,11 @@ fn copy_bracket_expr(
         }
     }
     out.push(']');
+    if past_unicode {
+        out.push('|');
+        out.push_str(PAST_UNICODE);
+        out.push(')');
+    }
     Some(end)
 }
 

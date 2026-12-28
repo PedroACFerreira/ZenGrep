@@ -161,13 +161,73 @@ fn for_each_line_tri(win: &[u8], on_tri: impl FnMut(u32) -> bool) {
 /// Indexing it would lengthen tens of thousands of posting lists to describe one file.
 const MAX_CHUNK_TRIGRAMS: usize = 40_000;
 
+/// Chunks up to this long use a table that fits in the L1 cache. No chunk has more trigrams than
+/// bytes, which leaves a quarter of its slots free.
+const SMALL_TABLE_WINDOW: usize = 3_070;
+
+/// An open-addressing set of the trigrams of one chunk, `N` slots (a power of two) in size.
+/// Entries are tagged with the chunk's number, so that starting a new one empties the table.
+struct SeenTris<const N: usize> {
+    slots: Vec<u32>,
+    chunk: u8,
+}
+
+impl<const N: usize> SeenTris<N> {
+    const fn new() -> Self {
+        Self { slots: Vec::new(), chunk: 0 }
+    }
+
+    /// Adds the distinct trigrams of `win` to `out`, giving up with `false` once there are more
+    /// than `max`. That cap is what keeps slots free, so that probing always ends.
+    fn extract(
+        &mut self,
+        win: &[u8],
+        max: usize,
+        out: &mut [Vec<u32>; MERGE_SHARDS],
+    ) -> bool {
+        debug_assert!(max < N);
+        self.slots.resize(N, 0);
+        self.chunk = self.chunk.wrapping_add(1);
+        if self.chunk == 0 {
+            self.slots.fill(0);
+            self.chunk = 1;
+        }
+        let slots: &mut [u32; N] =
+            self.slots.as_mut_slice().try_into().unwrap();
+        let tag = u32::from(self.chunk) << 24;
+        let mut distinct = 0usize;
+        for_each_line_tri(win, |roll| {
+            let stamped = tag | roll;
+            let h = roll.wrapping_mul(0x9E37_79B9);
+            let mut idx = (h >> 16) as usize & (N - 1);
+            loop {
+                let cur = slots[idx];
+                if cur == stamped {
+                    return true;
+                }
+                if (cur & 0xFF00_0000) != tag {
+                    slots[idx] = stamped;
+                    distinct += 1;
+                    if distinct > max {
+                        return false;
+                    }
+                    out[(h >> MERGE_SHARD_SHIFT) as usize].push(roll);
+                    return true;
+                }
+                idx = (idx + 1) & (N - 1);
+            }
+        });
+        distinct <= max
+    }
+}
+
 /// Collects the distinct trigrams of one chunk. Returns `false`, leaving `out` incomplete, when
 /// there are more than [`MAX_CHUNK_TRIGRAMS`].
 fn extract_window_tris_into(
     win: &[u8],
     out: &mut [Vec<u32>; MERGE_SHARDS],
-    seen_slots: &mut Vec<u32>,
-    seen_gen: &mut u8,
+    seen_small: &mut SeenTris<4_096>,
+    seen: &mut SeenTris<65_536>,
 ) -> bool {
     if win.len() <= 96 {
         let (mut small, mut n) = ([0u32; 94], 0usize);
@@ -186,52 +246,20 @@ fn extract_window_tris_into(
         }
         return true;
     }
-    const TABLE_LEN: usize = 65_536;
-    const TABLE_MASK: usize = TABLE_LEN - 1;
-    // The distinct-trigram cap is what keeps free slots in the table, so probing always ends.
-    const { assert!(MAX_CHUNK_TRIGRAMS < TABLE_LEN * 3 / 4) };
-    if seen_slots.is_empty() {
-        seen_slots.resize(TABLE_LEN, 0);
-    }
-    *seen_gen = seen_gen.wrapping_add(1);
-    if *seen_gen == 0 {
-        seen_slots.fill(0);
-        *seen_gen = 1;
-    }
-    let slots: &mut [u32; TABLE_LEN] =
-        seen_slots.as_mut_slice().try_into().unwrap();
-    let tag = u32::from(*seen_gen) << 24;
+    // Most chunks repeat most of their trigrams, and every file of a batch holds on to its lists.
     for bucket in out.iter_mut() {
-        bucket.reserve((win.len() / MERGE_SHARDS).min(1024));
+        bucket.reserve((win.len() / (MERGE_SHARDS * 16)).clamp(8, 256));
     }
-    let mut distinct = 0usize;
-    for_each_line_tri(win, |roll| {
-        let stamped = tag | roll;
-        let h = roll.wrapping_mul(0x9E37_79B9);
-        let mut idx = (h >> 16) as usize & TABLE_MASK;
-        loop {
-            let cur = slots[idx];
-            if cur == stamped {
-                return true;
-            }
-            if (cur & 0xFF00_0000) != tag {
-                slots[idx] = stamped;
-                distinct += 1;
-                if distinct > MAX_CHUNK_TRIGRAMS {
-                    return false;
-                }
-                out[(h >> MERGE_SHARD_SHIFT) as usize].push(roll);
-                return true;
-            }
-            idx = (idx + 1) & TABLE_MASK;
-        }
-    });
-    distinct <= MAX_CHUNK_TRIGRAMS
+    if win.len() <= SMALL_TABLE_WINDOW {
+        seen_small.extract(win, SMALL_TABLE_WINDOW, out)
+    } else {
+        seen.extract(win, MAX_CHUNK_TRIGRAMS, out)
+    }
 }
 
 struct ExtractWorkerState {
-    seen_slots: Vec<u32>,
-    seen_gen: u8,
+    seen_small: SeenTris<4_096>,
+    seen: SeenTris<65_536>,
     file_buf: Vec<u8>,
     cstr_scratch: Vec<u8>,
     dir_cache: CachedIndexedDirFd,
@@ -249,8 +277,8 @@ struct ExtractCtx<'a> {
 impl ExtractWorkerState {
     fn new() -> Self {
         Self {
-            seen_slots: Vec::new(),
-            seen_gen: 0,
+            seen_small: SeenTris::new(),
+            seen: SeenTris::new(),
             file_buf: Vec::with_capacity(128 * 1024),
             cstr_scratch: Vec::with_capacity(256),
             dir_cache: CachedIndexedDirFd::new(),
@@ -377,8 +405,8 @@ impl ExtractWorkerState {
                 if !extract_window_tris_into(
                     &self.file_buf[start..end],
                     &mut out.tris,
-                    &mut self.seen_slots,
-                    &mut self.seen_gen,
+                    &mut self.seen_small,
+                    &mut self.seen,
                 ) {
                     out.set_always_scan_for_content();
                     return;
@@ -465,7 +493,7 @@ fn run_batched_extraction<'a>(
         }
         on_batch(base, &slots[..batch_len]);
         for slot in &mut slots[..batch_len] {
-            if slot.tris.iter().map(Vec::capacity).sum::<usize>() > 16 * 1024 {
+            if slot.tris.iter().map(Vec::capacity).sum::<usize>() > 4 * 1024 {
                 *slot = PerFileExtracted::default();
             }
         }
@@ -2452,8 +2480,9 @@ mod tests {
             FILE_FLAG_ALWAYS_SCAN, FILE_FLAG_BUNDLE, HDR_FLAG_IDENTITY_CHUNKS,
             LoadedIndex, index_file_path, load_index,
         },
-        ReusedRawPlan, build_index_for_root, prepare_repo_scan,
-        try_match_incremental,
+        MERGE_SHARDS, ReusedRawPlan, SMALL_TABLE_WINDOW, SeenTris,
+        build_index_for_root, extract_window_tris_into, prepare_repo_scan,
+        shard_of, try_match_incremental,
     };
 
     const CHILD_ROOT: &str = "ZRG_TEST_REBUILD_ROOT";
@@ -2486,6 +2515,43 @@ mod tests {
 
     /// The cache folder comes from the environment, which threads of a test binary share, so the
     /// actual test runs in a child process with its own.
+    /// Both tables find the same trigrams as a plain set, also once their
+    /// chunk numbers have wrapped around.
+    #[test]
+    fn chunk_trigrams_match_a_plain_set() {
+        let (mut small, mut large) = (SeenTris::new(), SeenTris::new());
+        let mut rng = 1u32;
+        for round in 0..600usize {
+            let len = [97, 500, SMALL_TABLE_WINDOW, SMALL_TABLE_WINDOW + 1]
+                [round % 4];
+            let win: Vec<u8> = (0..len)
+                .map(|_| {
+                    rng = rng
+                        .wrapping_mul(1_664_525)
+                        .wrapping_add(1_013_904_223);
+                    // Mostly distinct trigrams, to fill the table up.
+                    ((rng >> 24) as u8).max(b'\r' + 1)
+                })
+                .collect();
+            let mut out: [Vec<u32>; MERGE_SHARDS] = Default::default();
+            assert!(extract_window_tris_into(
+                &win, &mut out, &mut small, &mut large
+            ));
+            assert!(
+                out.iter().enumerate().all(|(s, tris)| tris
+                    .iter()
+                    .all(|&tri| shard_of(tri) == s))
+            );
+            let mut got = out.concat();
+            got.sort_unstable();
+            let want: std::collections::BTreeSet<u32> = win
+                .windows(3)
+                .map(|t| u32::from_be_bytes([0, t[0], t[1], t[2]]))
+                .collect();
+            assert!(got.iter().eq(&want), "round {round}");
+        }
+    }
+
     #[test]
     fn rebuilds_retake_racy_verdicts_only() {
         let Some(root) = std::env::var_os(CHILD_ROOT).map(PathBuf::from)

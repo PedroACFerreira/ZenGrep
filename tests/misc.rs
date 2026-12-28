@@ -1248,3 +1248,96 @@ rgtest!(sortr_accessed, |dir: Dir, mut cmd: TestCommand| {
     let expected = "dir/d:test\nb:test\ndir/c:test\na:test\n";
     eqnice!(expected, cmd.args(["--sortr", "accessed", "test"]).stdout());
 });
+
+// Counting the lines that do not match goes through shortcuts that take whole
+// blocks of them at once, and splits big files between threads.
+rgtest!(count_inverted, |dir: Dir, _: TestCommand| {
+    const LEN: usize = 2 << 20;
+    let mixed = "some filler text\nneedle\n\n".repeat(LEN / 25);
+    let hits = "needle\n".repeat(LEN / 7);
+    let plain = "some filler text\n".repeat(LEN / 17);
+    let mut nul = mixed.clone().into_bytes();
+    nul[LEN / 2] = 0;
+    let n = LEN / 25;
+    for (name, data, want) in [
+        ("empty", &b""[..], 0),
+        ("one", b"abc", 1),
+        ("hit", b"needle", 0),
+        ("blank", b"\n\n", 2),
+        ("mixed", mixed.as_bytes(), 2 * n),
+        ("tail", format!("{mixed}tail").as_bytes(), 2 * n + 1),
+        ("hits", hits.as_bytes(), 0),
+        ("hits-tail", format!("{hits}needle").as_bytes(), 0),
+        ("plain", plain.as_bytes(), LEN / 17),
+    ] {
+        dir.create_bytes(name, data);
+        for flags in [&["-j1"][..], &["-j3"], &["-j3", "-n"], &["-j3", "-a"]] {
+            let run = |extra: &[&str]| {
+                let mut cmd = dir.command();
+                cmd.args(flags).args(extra).args(["-cv", "needle", name]);
+                let out = cmd.cmd().output().unwrap();
+                assert_eq!(out.status.success(), want > 0, "{name} {flags:?}");
+                String::from_utf8(out.stdout).unwrap()
+            };
+            let count = format!("{want}\n");
+            eqnice!(count, run(&["--include-zero"]));
+            eqnice!(if want > 0 { &count } else { "" }, run(&[]));
+        }
+    }
+
+    dir.create_bytes("nul", &nul);
+    let run = |flags: &[&str]| {
+        let mut cmd = dir.command();
+        cmd.args(["-cv", "needle"]).args(flags);
+        // Searching the directory reports nothing about a binary file.
+        String::from_utf8(cmd.cmd().output().unwrap().stdout).unwrap()
+    };
+    for flags in [&["nul"][..], &["--mmap", "nul"], &["-a", "nul"], &["-gnul"]]
+    {
+        let run = |j| run(&[&[j][..], flags].concat());
+        eqnice!(run("-j1"), run("-j3"));
+    }
+    eqnice!(format!("{}\n", 2 * n), run(&["-j3", "-a", "nul"]));
+});
+
+// Every vector width finds the same matches, whatever they are next to.
+rgtest!(simd_tiers_agree, |dir: Dir, _: TestCommand| {
+    let words = ["alpha", "beta", "gamma", "Alpha", "alph", "xbeta", "gammas"];
+    let mut hay = String::new();
+    for i in 0..3000 {
+        hay.push_str(&".".repeat(i * 7 % 150));
+        hay.push_str(if i % 3 == 0 { " " } else { "" });
+        hay.push_str(words[i % words.len()]);
+        hay.push_str(if i % 5 == 0 { "\n" } else { " tail\n" });
+    }
+    hay.push_str("ends in alpha");
+    dir.create("hay", &hay);
+    let many = "alpha|beta|gamma|d1|e2|f3|g4|h5|i6|j7|k8|l9";
+    for args in [
+        &["-n", "alpha|beta|gamma"][..],
+        &["-n", many],
+        &["-nw", "alpha|beta|gamma"],
+        &["-nx", r"\.*(alpha|beta|gamma)"],
+        &["-on", "(alpha)|(?:beta)|gamma"],
+        &["-ob", "alph|alpha|gammas|gamma"],
+        &["-n", r"\balpha|beta\b"],
+        &["-n", "^(alpha|beta)|(gamma|beta)$"],
+        &["-n", r"alpha\s|beta\s"],
+        &["-c", "zeta|theta|kappa"],
+        &["-ni", "alpha|beta|gamma"],
+        &["-cv", "alpha|beta|gamma"],
+    ] {
+        let run = |tier: &str| {
+            let mut cmd = dir.command();
+            // An unsupported tier falls back to one that is, with a warning.
+            cmd.cmd().env("ZRG_SIMD_TIER", tier);
+            let out = cmd.args(args).arg("hay").cmd().output().unwrap();
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let want = run("scalar");
+        assert_eq!(want.is_empty(), args[1].starts_with("zeta"), "{args:?}");
+        for tier in ["sse2", "ssse3", "avx2", "avx512"] {
+            eqnice!(want, run(tier));
+        }
+    }
+});

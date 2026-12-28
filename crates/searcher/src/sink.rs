@@ -127,6 +127,24 @@ pub trait Sink {
         _mat: &SinkMatch<'_>,
     ) -> Result<bool, Self::Error>;
 
+    /// Reports `count` consecutive matching lines at once, in place of a
+    /// `matched` call for each of them. This is optional to implement.
+    ///
+    /// An inverted search calls this for runs of lines without binary data
+    /// when nothing but their number could matter to the searcher itself.
+    ///
+    /// If this returns `None`, which is the default, then the lines are given
+    /// to `matched` one by one, and this isn't called again during the same
+    /// search. Any other value is treated like the result of `matched`.
+    #[inline]
+    fn matched_lines_bulk(
+        &mut self,
+        _searcher: &Searcher,
+        _count: u64,
+    ) -> Option<Result<bool, Self::Error>> {
+        None
+    }
+
     /// This method is called whenever a context line is found, and is optional
     /// to implement. By default, it does nothing and returns `true`.
     ///
@@ -251,6 +269,15 @@ macro_rules! delegate_sink {
                 mat: &SinkMatch<'_>,
             ) -> Result<bool, S::Error> {
                 (**self).matched(searcher, mat)
+            }
+
+            #[inline]
+            fn matched_lines_bulk(
+                &mut self,
+                searcher: &Searcher,
+                count: u64,
+            ) -> Option<Result<bool, S::Error>> {
+                (**self).matched_lines_bulk(searcher, count)
             }
 
             #[inline]

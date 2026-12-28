@@ -139,7 +139,12 @@ impl RegexMatcherBuilder {
             config.line_terminator.is_some(),
             config.case_insensitive,
         );
-        let regex = chir.to_regex_opts(case_fold_prefilter.is_some())?;
+        // A folded pattern leaves the regex engine little to do but confirm
+        // candidates; an exact one it may well be faster at.
+        let regex =
+            chir.to_regex_opts(case_fold_prefilter.as_ref().is_some_and(
+                |pre| config.case_insensitive || !pre.is_exact(),
+            ))?;
         log::trace!("final regex: {:?}", chir.hir().to_string());
         let fast_line_regex = if case_fold_prefilter.is_some() {
             None
@@ -898,9 +903,12 @@ impl Matcher for RegexMatcher {
                 .map(|off| LineMatchKind::Confirmed(off + nlen)));
         }
         if let Some(ref pre) = self.case_fold_prefilter {
-            return Ok(pre
-                .find_candidate(haystack)
-                .map(LineMatchKind::Candidate));
+            let hit = pre.find_candidate(haystack);
+            return Ok(if pre.is_whole_regex() {
+                hit.map(LineMatchKind::Confirmed)
+            } else {
+                hit.map(LineMatchKind::Candidate)
+            });
         }
         Ok(match self.fast_line_regex {
             Some(ref regex) => regex

@@ -998,7 +998,7 @@ impl Searcher {
         M: Matcher,
         S: Sink,
     {
-        let mut rdr = head.chain(rest);
+        let mut rdr = PrefixReader { prefix: head, file: rest };
         // `search_slice` hands these off to `search_reader` as well, or
         // searches the whole input at once.
         if self.slice_needs_transcoding(head)
@@ -1586,13 +1586,11 @@ fn pread_up_to(
 /// Unlike `Read::chain`, a read that drains the prefix is topped up from the
 /// file. Binary detection runs once per read, so a short read at the seam
 /// would let lines be searched before a NUL just after them is seen.
-#[cfg(unix)]
 struct PrefixReader<'a> {
     prefix: &'a [u8],
     file: &'a File,
 }
 
-#[cfg(unix)]
 impl io::Read for PrefixReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.prefix.len().min(buf.len());
@@ -2018,6 +2016,44 @@ mod tests {
                         data.as_bstr(),
                     );
                 }
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// A transcoder's output depends on how its input is split up, so the
+    /// bytes already read and the rest of the file have to arrive as one.
+    /// (On macOS, `search_path` never reads ahead.)
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn heap_snapshot_transcodes_like_slice() {
+        let base = b"foo x\n".repeat(25_000);
+        let path = scratch_file("snapshot-utf16");
+        for nul in [32_767, 37_072, 65_530, 131_071] {
+            let mut text = base.clone();
+            text[nul] = 0;
+            let mut data = vec![0xFF, 0xFE];
+            data.extend(text.iter().flat_map(|&b| [b, 0]));
+            assert!(data.len() > 2 * 128 * 1024);
+            std::fs::write(&path, &data).unwrap();
+            for binary in [
+                BinaryDetection::convert(0),
+                BinaryDetection::quit(0),
+                BinaryDetection::none(),
+            ] {
+                let mut searcher = SearcherBuilder::new()
+                    .binary_detection(binary.clone())
+                    .memory_map(MmapChoice::heap_snapshot(4096))
+                    .build();
+                let matcher = RegexMatcher::new("foo");
+                let mut want = KitchenSink::new();
+                searcher.search_slice(&matcher, &data, &mut want).unwrap();
+                let mut got = KitchenSink::new();
+                searcher.search_path(&matcher, &path, &mut got).unwrap();
+                assert!(
+                    got.as_bytes() == want.as_bytes(),
+                    "nul={nul} {binary:?}"
+                );
             }
         }
         std::fs::remove_file(&path).unwrap();

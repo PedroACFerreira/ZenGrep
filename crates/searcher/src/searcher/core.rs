@@ -45,6 +45,8 @@ pub(crate) struct Core<'s, M: 's, S> {
     in_invert_span_cont: bool,
     has_matched: bool,
     count: u64,
+    /// Whether the sink may still accept `matched_lines_bulk`.
+    try_bulk: bool,
 }
 
 #[doc(hidden)]
@@ -133,6 +135,8 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             in_invert_span_cont: false,
             has_matched: false,
             count: 0,
+            try_bulk: searcher.config.max_matches.is_none()
+                && searcher.config.max_context() == 0,
         };
         if !core.searcher.multi_line_with_matcher(&core.matcher) {
             if core.is_line_by_line_fast() {
@@ -327,6 +331,23 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
             Ok(self.config.binary.quit_byte().is_some())
         } else {
             Ok(false)
+        }
+    }
+
+    /// Whether `detect_binary` would return `false`, without recording an
+    /// offset, for every part of `range`.
+    fn adds_no_binary(&self, buf: &[u8], range: &Range) -> bool {
+        let (BinaryDetection::Quit(byte) | BinaryDetection::Convert(byte)) =
+            self.config.binary.0
+        else {
+            return true;
+        };
+        if !self.binary {
+            true
+        } else if self.binary_byte_offset.is_some() {
+            self.config.binary.quit_byte().is_none()
+        } else {
+            buf[*range].find_byte(byte).is_none()
         }
     }
 
@@ -619,6 +640,22 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         if !self.before_context_by_line(buf, invert_match.start())? {
             return Ok(false);
         }
+        let no_binary = self.adds_no_binary(buf, &invert_match);
+        if self.try_bulk && no_binary && !self.gnu_utf8_active() {
+            let (span, term) =
+                (&buf[invert_match], self.config.line_term.as_byte());
+            let lines =
+                lines::count(span, term) + u64::from(!span.ends_with(&[term]));
+            if let Some(keepgoing) =
+                self.sink.matched_lines_bulk(self.searcher, lines)
+            {
+                self.count += lines;
+                self.last_line_visited = invert_match.end();
+                self.has_sunk = true;
+                return keepgoing;
+            }
+            self.try_bulk = false;
+        }
         let mut stepper = LineStep::new(
             self.config.line_term.as_byte(),
             invert_match.start(),
@@ -631,7 +668,9 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
                 return Ok(true);
             }
             self.count += 1;
-            if !self.sink_matched(buf, &line)? {
+            if (!no_binary && self.detect_binary(buf, &line)?)
+                || !self.sink_matched_text(buf, &line)?
+            {
                 self.in_invert_span_cont = false;
                 return Ok(false);
             }
@@ -722,12 +761,22 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
         buf: &[u8],
         range: &Range,
     ) -> Result<bool, S::Error> {
-        let already_checked_break =
-            std::mem::replace(&mut self.before_ctx_checked_break, false)
-                || self.in_invert_span_cont;
         if self.binary && self.detect_binary(buf, range)? {
             return Ok(false);
         }
+        self.sink_matched_text(buf, range)
+    }
+
+    /// `sink_matched` for a line already checked for binary data.
+    #[inline(always)]
+    fn sink_matched_text(
+        &mut self,
+        buf: &[u8],
+        range: &Range,
+    ) -> Result<bool, S::Error> {
+        let already_checked_break =
+            std::mem::replace(&mut self.before_ctx_checked_break, false)
+                || self.in_invert_span_cont;
         if !already_checked_break && !self.sink_break_context(range.start())? {
             return Ok(false);
         }

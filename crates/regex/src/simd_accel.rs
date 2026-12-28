@@ -12,7 +12,7 @@ reported as a candidate of its own (see `ExoticFolds`).
 
 use std::ops::Range;
 
-use regex_syntax::hir::{self, Hir, HirKind};
+use regex_syntax::hir::{self, Hir, HirKind, LookSet};
 
 #[inline]
 fn byte_rarity_rank(lower_or_exact: u8, is_case_folded: bool) -> u16 {
@@ -330,6 +330,15 @@ impl SimdTier {
         }
         self != Self::Scalar
     }
+
+    /// Whether that kernel looks at 64 bytes at a time.
+    fn has_wide_teddy(self) -> bool {
+        #[cfg(target_arch = "x86_64")]
+        let wide = self == Self::Avx512;
+        #[cfg(not(target_arch = "x86_64"))]
+        let wide = false;
+        wide
+    }
 }
 
 /// Hardware tier, capped by `ZRG_SIMD_TIER` (read once per process; the
@@ -506,6 +515,8 @@ pub(crate) struct MultiAltCaseFoldPrefilter {
     teddy: TeddyLut,
     min_branch_len: usize,
     exotics: ExoticFolds,
+    /// The regex is nothing but these branches, so every hit is a match.
+    is_whole_regex: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -526,6 +537,11 @@ impl Avx512CaseFoldPrefilter {
         let tier = detect_simd_tier();
         if tier == SimdTier::Scalar {
             return None;
+        }
+        if !force_even_if_exact
+            && let Some(m) = MultiAltCaseFoldPrefilter::from_exact(hir, tier)
+        {
+            return Some(Self::MultiAlt(Box::new(m)));
         }
         let opt_single = SingleCaseFoldPrefilter::from_hir(
             hir,
@@ -562,6 +578,39 @@ impl Avx512CaseFoldPrefilter {
             Self::Single(ref s) => s.find_candidate(haystack),
             Self::MultiAlt(ref m) => m.find_candidate(haystack),
         }
+    }
+
+    /// Whether every candidate is the start of a match, and not just a line
+    /// to check.
+    #[inline]
+    pub(crate) fn is_whole_regex(&self) -> bool {
+        matches!(*self, Self::MultiAlt(ref m) if m.is_whole_regex)
+    }
+
+    /// Whether the pattern has no case folding, which leaves the regex engine
+    /// able to use its own literal optimizations.
+    pub(crate) fn is_exact(&self) -> bool {
+        match *self {
+            Self::Single(ref s) => s.is_exact(),
+            Self::MultiAlt(ref m) => m.branches.iter().all(|b| b.is_exact()),
+        }
+    }
+}
+
+/// The branches of a regex that is a single alternation, give or take groups
+/// and word boundaries around it, and whether it has none of the latter.
+fn sole_alternation(hir: &Hir) -> Option<(&[Hir], bool)> {
+    match *peel_captures(hir).kind() {
+        HirKind::Alternation(ref subs) => Some((subs, true)),
+        HirKind::Concat(ref subs) => {
+            let mut rest = subs.iter().filter(|s| {
+                !matches!(*s.kind(), HirKind::Look(look)
+                    if LookSet::singleton(look).contains_word())
+            });
+            let (subs, _) = sole_alternation(rest.next()?)?;
+            rest.next().is_none().then_some((subs, false))
+        }
+        _ => None,
     }
 }
 
@@ -794,6 +843,26 @@ macro_rules! impl_teddy_kernel {
 }
 
 impl MultiAltCaseFoldPrefilter {
+    /// A prefilter for an alternation of case sensitive literals. The regex
+    /// engine has one of its own for those, which only the 64-byte kernel
+    /// beats, and not when most hits fail to match: that rules out line
+    /// anchors, and branches that are more than a literal.
+    fn from_exact(hir: &Hir, tier: SimdTier) -> Option<Self> {
+        if !tier.has_wide_teddy() {
+            return None;
+        }
+        let (subs, is_bare) = sole_alternation(hir)?;
+        let (_, mut pf) = Self::from_subs(subs, true, tier)?;
+        let is_literal = |(sub, b): (&Hir, &SingleCaseFoldPrefilter)| {
+            matches!(
+                *peel_captures(sub).kind(),
+                HirKind::Literal(ref lit) if lit.0 == b.targets
+            )
+        };
+        pf.is_whole_regex = is_bare;
+        subs.iter().zip(&pf.branches).all(is_literal).then_some(pf)
+    }
+
     fn from_subs(
         subs: &[Hir],
         force_even_if_exact: bool,
@@ -827,10 +896,16 @@ impl MultiAltCaseFoldPrefilter {
                 teddy,
                 min_branch_len,
                 exotics,
+                is_whole_regex: false,
             },
         ))
     }
 
+    // Without any kernels, the match below always returns.
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        allow(unreachable_code)
+    )]
     #[inline]
     fn find_candidate(&self, haystack: &[u8]) -> Option<usize> {
         if haystack.len() < self.min_branch_len {
@@ -838,7 +913,7 @@ impl MultiAltCaseFoldPrefilter {
         }
         // SAFETY: the tier was detected on this CPU, and every tier implies
         // the features of the narrower kernels it falls back to.
-        let hit = match self.branches[0].simd_tier {
+        let hit: Option<usize> = match self.branches[0].simd_tier {
             #[cfg(target_arch = "x86_64")]
             SimdTier::Avx512 if haystack.len() >= 66 => unsafe {
                 by_folds!(self.find_avx512_teddy(haystack))
@@ -1170,6 +1245,11 @@ impl SingleCaseFoldPrefilter {
         self.targets.len().max(self.max_idx + lanes)
     }
 
+    // Without any kernels, the match below always returns.
+    #[cfg_attr(
+        not(any(target_arch = "x86_64", target_arch = "aarch64")),
+        allow(unreachable_code)
+    )]
     #[inline]
     pub(crate) fn find_candidate(&self, haystack: &[u8]) -> Option<usize> {
         if haystack.len() < self.targets.len() {
@@ -1177,7 +1257,7 @@ impl SingleCaseFoldPrefilter {
         }
         // SAFETY: the tier was detected on this CPU, and every tier implies
         // the features of the narrower kernels it falls back to.
-        let hit = match self.simd_tier {
+        let hit: Option<usize> = match self.simd_tier {
             #[cfg(target_arch = "x86_64")]
             SimdTier::Avx512 if haystack.len() >= self.min_simd_len(64) => unsafe {
                 by_folds!(self.find_avx512(haystack))
@@ -1224,6 +1304,10 @@ impl SingleCaseFoldPrefilter {
                 && (!has_third || (haystack[pos + idx3] | m3) == t3)
                 && (!need_verify || self.verify_at(haystack, pos))
         })
+    }
+
+    fn is_exact(&self) -> bool {
+        self.masks.iter().all(|&m| m == 0)
     }
 
     #[inline(always)]

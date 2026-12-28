@@ -711,6 +711,8 @@ struct SliceCtx<'a> {
     mmap_binary_semantics: bool,
     need_line_numbers: bool,
     count_lines_only: bool,
+    /// Count the lines that do not match. Implies `count_lines_only`.
+    invert_match: bool,
     check_binary_nul: bool,
     convert_nul_to_lf: bool,
     check_gnu_utf8: bool,
@@ -886,6 +888,20 @@ impl SliceCtx<'_> {
             return;
         }
 
+        if self.invert_match {
+            let (has_nul, newlines) =
+                scan_nul_and_count_lf(slice, self.check_binary_nul, true);
+            if has_nul {
+                self.fallback_to_seq.store(true, Ordering::Relaxed);
+                return;
+            }
+            let lines = newlines + u64::from(!slice.ends_with(b"\n"));
+            // SAFETY: `c` is uniquely owned by this thread.
+            let slot = unsafe { &mut *self.outcomes.0[c].get() };
+            slot.match_count = lines - local_match_count;
+            return;
+        }
+
         // The search already counted lines up to the last match, and the sink
         // already checked matching lines for NUL, so only scan what is left.
         let rel = |abs: u64| (abs - chunk_abs_start) as usize;
@@ -1038,6 +1054,7 @@ where
         // Under `--mmap` (or `<= 10` explicit files, which mirror `SliceByLine`
         // binary semantics), ripgrep searches without converting NUL to `\n`.
         let can_parallel_bin_convert = !args.has_mmap_binary_semantics()
+            && !args.invert_match()
             && !line_in_bom_probe
             && !need_bin_even_on_zero
             && !check_gnu_utf8
@@ -1125,6 +1142,7 @@ where
         mmap_binary_semantics: args.has_mmap_binary_semantics(),
         need_line_numbers,
         count_lines_only,
+        invert_match: args.invert_match(),
         check_binary_nul,
         convert_nul_to_lf,
         check_gnu_utf8,
