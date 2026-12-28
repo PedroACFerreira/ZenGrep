@@ -5,6 +5,14 @@ use bstr::ByteSlice;
 /// The default buffer capacity that we use for the line buffer.
 pub(crate) const DEFAULT_BUFFER_CAPACITY: usize = 64 * (1 << 10); // 64 KB
 
+/// The buffer length that a long stream is read with once `WIDEN_AFTER` bytes
+/// of it are consumed. Still small enough to stay in the L2 cache.
+const WIDE_BUFFER_LEN: usize = 256 * (1 << 10);
+
+/// Bytes to consume before reading more at a time, so that small inputs never
+/// pay for the larger buffer.
+const WIDEN_AFTER: u64 = 256 * (1 << 10);
+
 /// Maximum retained per-searcher buffer capacity after completing a file.
 /// Prevents parallel directory-walk workers from pinning hundreds of megabytes
 /// of heap memory across an entire walk after scanning a single giant line or
@@ -453,6 +461,7 @@ impl LineBuffer {
 
         self.roll();
         assert_eq!(self.pos, 0);
+        self.widen_for_long_stream();
         loop {
             let readlen = if let Some(block_sz) =
                 self.config.gnu_block_read_size
@@ -547,6 +556,24 @@ impl LineBuffer {
         self.pos = 0;
         self.last_lineterm = roll_len;
         self.end = roll_len;
+    }
+
+    /// Reads in larger pieces from here on if the stream turned out to be long.
+    ///
+    /// Not with binary detection: that looks at one read at a time, so the
+    /// size of the reads decides which lines are searched before binary data
+    /// is noticed. Explicitly configured sizes and limits are kept as well.
+    fn widen_for_long_stream(&mut self) {
+        if self.absolute_byte_offset >= WIDEN_AFTER
+            && self.buf.len() < WIDE_BUFFER_LEN
+            && self.config.capacity == DEFAULT_BUFFER_CAPACITY
+            && self.config.gnu_block_read_size.is_none()
+            && self.config.binary == BinaryDetection::None
+            && matches!(self.config.buffer_alloc, BufferAllocation::Eager)
+        {
+            self.buf.reserve_exact(WIDE_BUFFER_LEN - self.buf.len());
+            self.buf.resize(WIDE_BUFFER_LEN, 0);
+        }
     }
 
     /// Ensures that the internal buffer has a non-zero amount of free space
@@ -785,6 +812,68 @@ and exhibited clearly, with a label attached.\
             linebuf.grow_buffer().unwrap();
             assert_eq!(linebuf.buf.len(), want * MIB);
             assert_eq!(linebuf.capacity(), want * MIB);
+        }
+    }
+
+    /// Only a long stream without binary detection or limits is read in larger
+    /// pieces, and never before `WIDEN_AFTER`. The contents stay the same.
+    #[test]
+    fn buffer_widens_for_long_streams_only() {
+        struct Sizes<'a>(&'a [u8], Vec<usize>);
+        impl io::Read for Sizes<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.1.push(buf.len());
+                self.0.read(buf)
+            }
+        }
+
+        let bytes: Vec<u8> = (0..100_000)
+            .flat_map(|i| format!("line {i}\n").into_bytes())
+            .collect();
+        assert!(bytes.len() > 4 * WIDE_BUFFER_LEN);
+        let builder = LineBufferBuilder::new;
+        for (mut linebuf, widens) in [
+            (builder().build(), true),
+            (builder().capacity(4096).build(), false),
+            (builder().gnu_block_read_size(Some(8192)).build(), false),
+            (
+                builder()
+                    .buffer_alloc(BufferAllocation::Error(1 << 20))
+                    .build(),
+                false,
+            ),
+            (
+                builder().binary_detection(BinaryDetection::Quit(0)).build(),
+                false,
+            ),
+            (
+                builder()
+                    .binary_detection(BinaryDetection::Convert(0))
+                    .build(),
+                false,
+            ),
+        ] {
+            // Reusing the buffer starts over with small reads.
+            for _ in 0..2 {
+                let mut src = Sizes(&bytes, vec![]);
+                let mut rdr = LineBufferReader::new(&mut src, &mut linebuf);
+                let mut got = vec![];
+                while rdr.fill().unwrap() {
+                    got.push_str(rdr.buffer());
+                    rdr.consume_all();
+                }
+                assert_eq!(rdr.absolute_byte_offset(), bytes.len() as u64);
+                assert!(got == bytes);
+                let small = WIDEN_AFTER as usize / DEFAULT_BUFFER_CAPACITY;
+                assert!(
+                    src.1[..small]
+                        .iter()
+                        .all(|&n| n <= DEFAULT_BUFFER_CAPACITY)
+                );
+                let max = *src.1.iter().max().unwrap();
+                assert_eq!(max > DEFAULT_BUFFER_CAPACITY, widens);
+                assert!(max <= WIDE_BUFFER_LEN);
+            }
         }
     }
 

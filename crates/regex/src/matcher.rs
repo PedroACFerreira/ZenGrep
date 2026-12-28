@@ -28,6 +28,7 @@ use crate::{
 #[derive(Clone, Debug)]
 pub struct RegexMatcherBuilder {
     config: Config,
+    invalid_utf8_filter: Vec<String>,
 }
 
 #[inline]
@@ -47,7 +48,10 @@ impl Default for RegexMatcherBuilder {
 impl RegexMatcherBuilder {
     /// Create a new builder for configuring a regex matcher.
     pub fn new() -> RegexMatcherBuilder {
-        RegexMatcherBuilder { config: Config::default() }
+        RegexMatcherBuilder {
+            config: Config::default(),
+            invalid_utf8_filter: vec![],
+        }
     }
 
     /// Build a new matcher using the current configuration for the provided
@@ -74,6 +78,22 @@ impl RegexMatcherBuilder {
     /// given are joined together into a single alternation. That is, it
     /// reports matches where at least one of the given patterns matches.
     pub fn build_many<P: AsRef<str>>(
+        &self,
+        patterns: &[P],
+    ) -> Result<RegexMatcher, Error> {
+        let mut matcher = self.build_unfiltered(patterns)?;
+        if !self.invalid_utf8_filter.is_empty() {
+            let mut chir =
+                self.config.build_many(&self.invalid_utf8_filter)?;
+            if chir.config().whole_line {
+                chir = chir.into_whole_line();
+            }
+            matcher.invalid_utf8_filter = Some(chir.to_regex()?);
+        }
+        Ok(matcher)
+    }
+
+    fn build_unfiltered<P: AsRef<str>>(
         &self,
         patterns: &[P],
     ) -> Result<RegexMatcher, Error> {
@@ -115,6 +135,7 @@ impl RegexMatcherBuilder {
                 trigram_plan,
                 non_matching_bytes: chir.non_matching_bytes(),
                 gnu_word_regexes: None,
+                invalid_utf8_filter: None,
             });
         }
 
@@ -170,6 +191,7 @@ impl RegexMatcherBuilder {
             trigram_plan,
             non_matching_bytes,
             gnu_word_regexes,
+            invalid_utf8_filter: None,
         })
     }
 
@@ -179,6 +201,21 @@ impl RegexMatcherBuilder {
         literals: &[B],
     ) -> Result<RegexMatcher, Error> {
         self.build_many(literals)
+    }
+
+    /// Set patterns that a line holding invalid UTF-8 must match one of, in
+    /// addition to one of the matcher's own patterns, to count as matching.
+    ///
+    /// This decides which lines match, through `Matcher::is_match` and
+    /// `Matcher::find_candidate_line`, but not what matches within them. GNU
+    /// grep has two matchers that disagree on invalid UTF-8 in the same way.
+    pub fn invalid_utf8_filter<P: Into<String>>(
+        &mut self,
+        patterns: impl IntoIterator<Item = P>,
+    ) -> &mut RegexMatcherBuilder {
+        self.invalid_utf8_filter =
+            patterns.into_iter().map(Into::into).collect();
+        self
     }
 
     /// Set the value for the case insensitive (`i`) flag.
@@ -312,6 +349,7 @@ pub struct RegexMatcher {
     trigram_plan: TrigramPlan,
     non_matching_bytes: ByteSet,
     gnu_word_regexes: Option<(Regex, Regex)>,
+    invalid_utf8_filter: Option<Regex>,
 }
 
 #[inline]
@@ -354,64 +392,35 @@ impl RegexMatcher {
     }
 }
 
-struct GnuWordSegCursor<'h> {
-    haystack: &'h [u8],
-    pos: usize,
-    sub: &'h str,
-    step_past: usize,
-    next_term_pos: Option<usize>,
-    done: bool,
+/// Whether a word character starts at `at`. Invalid UTF-8 is never one.
+#[inline]
+fn gnu_word_char_at(haystack: &[u8], at: usize) -> bool {
+    let tail = &haystack[at..haystack.len().min(at + 4)];
+    match tail.first() {
+        None => false,
+        Some(b) if b.is_ascii() => is_gnu_word_char(char::from(*b)),
+        Some(_) => tail
+            .utf8_chunks()
+            .next()
+            .and_then(|chunk| chunk.valid().chars().next())
+            .is_some_and(is_gnu_word_char),
+    }
 }
 
-impl<'h> GnuWordSegCursor<'h> {
-    #[inline]
-    fn new(haystack: &'h [u8]) -> Self {
-        let mut c = Self {
-            haystack,
-            pos: 0,
-            sub: "",
-            step_past: 0,
-            next_term_pos: None,
-            done: haystack.is_empty(),
-        };
-        if !c.done {
-            c.set_pos(0);
-        }
-        c
-    }
+/// Whether a word character ends at `at`.
+#[inline]
+fn gnu_word_char_before(haystack: &[u8], at: usize) -> bool {
+    let from = at.saturating_sub(4);
+    let last = &haystack[from..at];
+    last.iter().rposition(|&b| !is_utf8_continuation(b)).is_some_and(|i| {
+        std::str::from_utf8(&last[i..])
+            .is_ok_and(|s| s.chars().all(is_gnu_word_char))
+    })
+}
 
-    #[inline]
-    fn set_pos(&mut self, pos: usize) {
-        self.pos = pos;
-        self.next_term_pos = None;
-        match std::str::from_utf8(&self.haystack[pos..]) {
-            Ok(s) => {
-                self.sub = s;
-                self.step_past = self.haystack.len();
-            }
-            Err(err) => {
-                let vlen = err.valid_up_to();
-                let ilen = err
-                    .error_len()
-                    .unwrap_or(self.haystack.len() - pos - vlen)
-                    .max(1);
-                self.sub =
-                    std::str::from_utf8(&self.haystack[pos..pos + vlen])
-                        .unwrap_or("");
-                self.step_past = pos + vlen + ilen;
-            }
-        }
-    }
-
-    #[inline]
-    fn advance_segment(&mut self) {
-        if self.step_past <= self.pos || self.step_past >= self.haystack.len()
-        {
-            self.done = true;
-        } else {
-            self.set_pos(self.step_past);
-        }
-    }
+#[inline]
+fn is_utf8_continuation(byte: u8) -> bool {
+    byte & 0xC0 == 0x80
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -475,104 +484,59 @@ impl RegexMatcher {
             .is_some_and(|m| m.start() == abs_s && m.end() == abs_e)
     }
 
-    fn find_in_gnu_word_utf8_segment(
+    /// Finds the next GNU `-w` match at or after `at`.
+    ///
+    /// `next_term_pos` caches where the line under search ends, for calls
+    /// with the same `haystack` and increasing `at`.
+    fn find_next_gnu_word(
         &self,
         haystack: &[u8],
-        sub: &str,
-        pos: usize,
-        start_local_at: usize,
+        mut at: usize,
         next_term_pos: &mut Option<usize>,
     ) -> Option<Match> {
         let (ref inner_re, ref span_re) = *self.gnu_word_regexes.as_ref()?;
         let term_byte = self.config.line_terminator.map(|lt| lt.as_byte());
-        let mut local_at = start_local_at;
-        while local_at <= sub.len() {
-            while local_at < sub.len() && !sub.is_char_boundary(local_at) {
-                local_at += 1;
+        while at <= haystack.len() {
+            while haystack.get(at).is_some_and(|&b| is_utf8_continuation(b)) {
+                at += 1;
             }
-            let inp = Input::new(sub).span(local_at..sub.len());
-            let Some(m) = inner_re.find(inp) else {
-                break;
+            let start = inner_re
+                .find(Input::new(haystack).span(at..haystack.len()))?
+                .start();
+            at = start + 1;
+            if gnu_word_char_before(haystack, start) {
+                continue;
+            }
+            let line_end = match (term_byte, *next_term_pos) {
+                (None, _) => haystack.len(),
+                (Some(_), Some(end)) if start <= end => end,
+                (Some(term), _) => {
+                    let end = memchr::memchr(term, &haystack[start..])
+                        .map_or(haystack.len(), |i| start + i);
+                    *next_term_pos = Some(end);
+                    end
+                }
             };
-            let ms = m.start();
-            let left_ok =
-                !sub[..ms].chars().next_back().is_some_and(is_gnu_word_char);
-            if left_ok {
-                let rec_end = match term_byte {
-                    Some(tb) => match *next_term_pos {
-                        Some(tp) if ms <= tp => tp,
-                        _ => {
-                            let tp = memchr::memchr(tb, &sub.as_bytes()[ms..])
-                                .map_or(sub.len(), |i| ms + i);
-                            *next_term_pos = Some(tp);
-                            tp
-                        }
-                    },
-                    None => sub.len(),
-                };
-                if let Some(max_m) = span_re.find(
-                    Input::new(haystack)
-                        .span((pos + ms)..(pos + rec_end))
-                        .anchored(Anchored::Yes),
-                ) {
-                    let max_me = max_m.end() - pos;
-                    if !sub[max_me..]
-                        .chars()
-                        .next()
-                        .is_some_and(is_gnu_word_char)
-                    {
-                        return Some(Match::new(pos + ms, pos + max_me));
-                    }
-                    for cand_end in (ms..max_me).rev() {
-                        if !sub.is_char_boundary(cand_end)
-                            || sub[cand_end..]
-                                .chars()
-                                .next()
-                                .is_some_and(is_gnu_word_char)
-                        {
-                            continue;
-                        }
-                        if Self::verify_gnu_word_span(
-                            span_re,
-                            haystack,
-                            pos + ms,
-                            pos + cand_end,
-                        ) {
-                            return Some(Match::new(pos + ms, pos + cand_end));
-                        }
-                    }
+            let Some(longest) = span_re.find(
+                Input::new(haystack)
+                    .span(start..line_end)
+                    .anchored(Anchored::Yes),
+            ) else {
+                continue;
+            };
+            if !gnu_word_char_at(haystack, longest.end()) {
+                return Some(Match::new(start, longest.end()));
+            }
+            for end in (start..longest.end()).rev() {
+                if !is_utf8_continuation(haystack[end])
+                    && !gnu_word_char_at(haystack, end)
+                    && Self::verify_gnu_word_span(
+                        span_re, haystack, start, end,
+                    )
+                {
+                    return Some(Match::new(start, end));
                 }
             }
-            let step = sub[ms..].chars().next().map_or(1, char::len_utf8);
-            let Some(next) = ms.checked_add(step) else {
-                break;
-            };
-            local_at = next;
-        }
-        None
-    }
-
-    /// Finds the next GNU `-w` match at or after `at`, scanning the valid UTF-8
-    /// segments of `cursor`'s haystack in order.
-    #[inline]
-    fn find_next_gnu_word(
-        &self,
-        cursor: &mut GnuWordSegCursor<'_>,
-        at: usize,
-    ) -> Option<Match> {
-        while !cursor.done {
-            if cursor.pos + cursor.sub.len() >= at
-                && let Some(m) = self.find_in_gnu_word_utf8_segment(
-                    cursor.haystack,
-                    cursor.sub,
-                    cursor.pos,
-                    at.saturating_sub(cursor.pos),
-                    &mut cursor.next_term_pos,
-                )
-            {
-                return Some(m);
-            }
-            cursor.advance_segment();
         }
         None
     }
@@ -640,14 +604,15 @@ impl RegexMatcher {
             return Ok(Ok(()));
         }
         let use_gnu = self.gnu_word_regexes.is_some() && !haystack.is_ascii();
-        let mut cursor =
-            GnuWordSegCursor::new(if use_gnu { haystack } else { &[] });
+        let mut line_end = None;
         let (mut last_end, mut last_match) = (at, None);
         while last_end <= haystack.len() {
             let opt_m = match (use_gnu, caps.as_deref_mut()) {
-                (true, Some(c)) => match self
-                    .find_next_gnu_word(&mut cursor, last_end)
-                {
+                (true, Some(c)) => match self.find_next_gnu_word(
+                    haystack,
+                    last_end,
+                    &mut line_end,
+                ) {
                     Some(m) if self.populate_gnu_captures(haystack, m, c) => {
                         Some(m)
                     }
@@ -656,7 +621,9 @@ impl RegexMatcher {
                         None
                     }
                 },
-                (true, None) => self.find_next_gnu_word(&mut cursor, last_end),
+                (true, None) => {
+                    self.find_next_gnu_word(haystack, last_end, &mut line_end)
+                }
                 (false, Some(c)) => {
                     c.use_gnu = false;
                     let input =
@@ -748,8 +715,7 @@ impl Matcher for RegexMatcher {
             return Ok(Self::find_plain_at(finder, haystack, at));
         }
         if self.gnu_word_regexes.is_some() && !haystack.is_ascii() {
-            let mut cursor = GnuWordSegCursor::new(haystack);
-            return Ok(self.find_next_gnu_word(&mut cursor, at));
+            return Ok(self.find_next_gnu_word(haystack, at, &mut None));
         }
         let re = self.regex.as_ref().unwrap();
         let input = Input::new(haystack).span(at..haystack.len());
@@ -839,8 +805,8 @@ impl Matcher for RegexMatcher {
             return Ok(caps.plain_match.is_some());
         }
         if self.gnu_word_regexes.is_some() && !haystack.is_ascii() {
-            let mut cursor = GnuWordSegCursor::new(haystack);
-            let Some(m) = self.find_next_gnu_word(&mut cursor, at) else {
+            let Some(m) = self.find_next_gnu_word(haystack, at, &mut None)
+            else {
                 caps.use_gnu = false;
                 return Ok(false);
             };
@@ -867,9 +833,8 @@ impl Matcher for RegexMatcher {
             );
         }
         if self.gnu_word_regexes.is_some() && !haystack.is_ascii() {
-            let mut cursor = GnuWordSegCursor::new(haystack);
             return Ok(self
-                .find_next_gnu_word(&mut cursor, at)
+                .find_next_gnu_word(haystack, at, &mut None)
                 .map(|m| m.end()));
         }
         let input = Input::new(haystack).span(at..haystack.len());
@@ -892,7 +857,33 @@ impl Matcher for RegexMatcher {
     }
 
     #[inline]
+    fn is_match(&self, haystack: &[u8]) -> Result<bool, NoError> {
+        Ok(self.shortest_match_at(haystack, 0)?.is_some()
+            && self.invalid_utf8_filter.as_ref().is_none_or(|filter| {
+                std::str::from_utf8(haystack).is_ok()
+                    || filter.is_match(haystack)
+            }))
+    }
+
+    #[inline]
     fn find_candidate_line(
+        &self,
+        haystack: &[u8],
+    ) -> Result<Option<LineMatchKind>, NoError> {
+        Ok(match self.find_unfiltered_line(haystack)? {
+            Some(LineMatchKind::Confirmed(at))
+                if self.invalid_utf8_filter.is_some() =>
+            {
+                Some(LineMatchKind::Candidate(at))
+            }
+            kind => kind,
+        })
+    }
+}
+
+impl RegexMatcher {
+    #[inline]
+    fn find_unfiltered_line(
         &self,
         haystack: &[u8],
     ) -> Result<Option<LineMatchKind>, NoError> {
@@ -1014,6 +1005,32 @@ mod tests {
             .build(r"abc\sxyz")
             .unwrap();
         assert!(!matcher.is_match(b"abc\nxyz").unwrap());
+    }
+
+    /// The filter only has a say on lines with invalid UTF-8, and only on
+    /// whether they match.
+    #[test]
+    fn invalid_utf8_filter() {
+        let matcher = RegexMatcherBuilder::new()
+            .line_terminator(Some(b'\n'))
+            .invalid_utf8_filter(["ab", "cd"])
+            .build(r"a(?-u:\xFF)?")
+            .unwrap();
+        for (line, want) in [
+            (&b"a"[..], true),
+            (b"x", false),
+            (b"a\xFF", false),
+            (b"a\xFFab", true),
+            (b"\xFFcd", false),
+            (b"\xFFcda", true),
+        ] {
+            assert_eq!(matcher.is_match(line).unwrap(), want, "{line:?}");
+        }
+        assert_eq!(matcher.find(b"a\xFF").unwrap(), Some(Match::new(0, 2)));
+        assert!(matches!(
+            matcher.find_candidate_line(b"x\na\xFF\n").unwrap(),
+            Some(LineMatchKind::Candidate(_))
+        ));
     }
 
     #[test]

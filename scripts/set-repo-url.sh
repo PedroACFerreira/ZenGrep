@@ -29,7 +29,7 @@ required = [
     "crates/core/flags/doc/template.rg.1", "site/src/app.js",
 ]
 targets = required + [
-    "scripts/install.sh", "docs/ADAPTERS.md", "CONTRIBUTING.md", "CHANGELOG.md",
+    "scripts/install.sh", "scripts/install.ps1", "docs/ADAPTERS.md", "CONTRIBUTING.md", "CHANGELOG.md",
     ".github/RELEASE-CHECKLIST.md", ".github/ISSUE_TEMPLATE/bug_report.yml",
     ".github/ISSUE_TEMPLATE/feature_request.md", "site/src/part_head.html",
     "site/src/part_tail.html", "skills/zengrep/SKILL.md",

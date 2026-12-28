@@ -742,6 +742,11 @@ impl HiArgs {
         if !self.binary.is_none() {
             builder.ban_byte(Some(b'\x00'));
         }
+        if crate::messages::is_gnu_grep_compat()
+            && let Ok(filter) = std::env::var("ZRG_GNU_LINE_FILTER")
+        {
+            builder.invalid_utf8_filter(filter.split('\n'));
+        }
         let m = match builder.build_many(&self.patterns.patterns) {
             Ok(m) => m,
             Err(err) => {

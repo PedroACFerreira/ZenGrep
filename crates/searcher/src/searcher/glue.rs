@@ -1820,4 +1820,28 @@ and exhibited clearly, with a label attached.\
             "\nbyte count:0\nbinary offset:1003\n"
         );
     }
+
+    /// An empty match after the last line terminator is not on any line.
+    #[test]
+    fn candidate_past_last_line() {
+        let matcher = grep_regex::RegexMatcherBuilder::new()
+            .multi_line(true)
+            .line_terminator(Some(b'\n'))
+            // Makes every match a candidate.
+            .invalid_utf8_filter(["^$"])
+            .build("^$")
+            .unwrap();
+        for (hay, want) in [
+            (&b"a\n"[..], "\nbyte count:2\n"),
+            (b"a\n\n", "2:\n\nbyte count:3\n"),
+        ] {
+            let mut sink = KitchenSink::new();
+            SearcherBuilder::new()
+                .line_number(false)
+                .build()
+                .search_slice(&matcher, hay, &mut sink)
+                .unwrap();
+            assert_eq!(std::str::from_utf8(sink.as_bytes()).unwrap(), want);
+        }
+    }
 }

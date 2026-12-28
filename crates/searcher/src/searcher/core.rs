@@ -721,6 +721,11 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
                         self.config.line_term.as_byte(),
                         Range::zero(i).offset(pos),
                     );
+                    // As above. The empty string there is not a line.
+                    if line.start() == buf.len() {
+                        pos = buf.len();
+                        continue;
+                    }
                     if self.is_match(&buf[line])? {
                         return Ok(Some(line));
                     }

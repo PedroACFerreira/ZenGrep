@@ -179,7 +179,8 @@ $ source <(zrg --generate complete-zsh)
 Note though that while this approach is easier to setup, is generally slower
 than the previous method, and will add more time to loading your shell prompt.
 
-For **PowerShell**, create the completions (`complete-pwsh` is also accepted as an alias):
+For **PowerShell** on Windows, `scripts/install.ps1` sets this up. To do it by
+hand, create the completions (`complete-pwsh` is also accepted as an alias):
 
 ```
 $ zrg --generate complete-powershell > _zrg.ps1

@@ -331,13 +331,19 @@ impl SimdTier {
         self != Self::Scalar
     }
 
-    /// Whether that kernel looks at 64 bytes at a time.
-    fn has_wide_teddy(self) -> bool {
+    /// Whether that kernel is known to beat the regex engine's own Teddy at
+    /// this many case sensitive literals. Past 8 it has to look up twice as
+    /// much, which only AVX-512 makes up for. NEON has not been measured.
+    fn has_fast_exact_teddy(self, literals: usize) -> bool {
         #[cfg(target_arch = "x86_64")]
-        let wide = self == Self::Avx512;
+        let fast =
+            self == Self::Avx512 || (self == Self::Avx2 && literals <= 8);
         #[cfg(not(target_arch = "x86_64"))]
-        let wide = false;
-        wide
+        let fast = {
+            let _ = literals;
+            false
+        };
+        fast
     }
 }
 
@@ -464,6 +470,8 @@ struct TeddyLut {
     max_branch_len: usize,
     has_bank_b: bool,
     /// `[bank (A=0, B=1)][byte_pos (0..3)][nibble (lo=0, hi=1)][lane (0..16)]` (192 B total).
+    /// The kernels skip the last position's high nibble: that rules out too few
+    /// of the hits, all of which are verified, to be worth its lookups.
     luts: [[[[u8; 16]; 2]; 3]; 2],
 }
 
@@ -694,11 +702,25 @@ macro_rules! step_windows {
 /// prefilter has, so that most patterns do not pay for any.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! by_folds {
-    ($self:ident.$kernel:ident($haystack:expr)) => {
+    ($self:ident.$kernel:ident$(::<$bank:literal>)?($haystack:expr)) => {
         match $self.exotics.count() {
-            0 => $self.$kernel::<0>($haystack),
-            1 => $self.$kernel::<1>($haystack),
-            _ => $self.$kernel::<2>($haystack),
+            0 => $self.$kernel::<0 $(, $bank)?>($haystack),
+            1 => $self.$kernel::<1 $(, $bank)?>($haystack),
+            _ => $self.$kernel::<2 $(, $bank)?>($haystack),
+        }
+    };
+}
+
+/// Likewise for the second bank of a Teddy kernel, which only more than eight
+/// branches need. Its tables would take the registers that the first one's
+/// have to stay in.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+macro_rules! by_folds_and_banks {
+    ($self:ident.$kernel:ident($haystack:expr)) => {
+        if $self.teddy.has_bank_b {
+            by_folds!($self.$kernel::<true>($haystack))
+        } else {
+            by_folds!($self.$kernel::<false>($haystack))
         }
     };
 }
@@ -741,16 +763,20 @@ macro_rules! impl_teddy_kernel {
     (
         $fn_name:ident, $arch:ident, [$($feat:literal),+], $lanes:expr, $vec_ty:ty, $mask_ty:ty,
         |$lp:ident| $lut_load:expr, $setzero:path, $set1:path, $loadu:path, $storeu:path,
-        $and:ident, $srli:ident, $shuf:ident, |$hits:ident, $zero:ident| $nonzero_mask:expr,
+        $and:ident, $or:ident, $srli:ident, $shuf:ident,
+        |$hits:ident, $zero:ident| $nonzero_mask:expr,
         |$c1:ident, $l1:ident, $c2:ident, $l2:ident| $pair_mask:expr
     ) => {
         #[target_feature($(enable = $feat),+)]
         #[allow(unsafe_op_in_unsafe_fn)]
-        unsafe fn $fn_name<const FOLDS: usize>(&self, haystack: &[u8]) -> Option<usize> {
+        unsafe fn $fn_name<const FOLDS: usize, const BANK_B: bool>(
+            &self,
+            haystack: &[u8],
+        ) -> Option<usize> {
             use core::arch::$arch::*;
 
             let ($zero, mask_0f): ($vec_ty, _) = ($setzero(), $set1(0x0f));
-            let (luts, has_b) = (&self.teddy.luts, self.teddy.has_bank_b);
+            let luts = &self.teddy.luts;
             let exotics = self.exotics;
             let [[s0, s1], [k0, k1]] = exotics.lead_pairs();
             let (s0, s1) = ($set1(s0 as i8), $set1(s1 as i8));
@@ -761,32 +787,32 @@ macro_rules! impl_teddy_kernel {
                     $lut_load
                 }};
             }
-            let (ta0l, ta0h, ta1l, ta1h, ta2l, ta2h) = (
+            let (ta0l, ta0h, ta1l, ta1h, ta2l) = (
                 lut!(0, 0, 0), lut!(0, 0, 1), lut!(0, 1, 0),
-                lut!(0, 1, 1), lut!(0, 2, 0), lut!(0, 2, 1),
+                lut!(0, 1, 1), lut!(0, 2, 0),
             );
-            let (tb0l, tb0h, tb1l, tb1h, tb2l, tb2h) = if has_b {
+            let (tb0l, tb0h, tb1l, tb1h, tb2l) = if BANK_B {
                 (
                     lut!(1, 0, 0), lut!(1, 0, 1), lut!(1, 1, 0),
-                    lut!(1, 1, 1), lut!(1, 2, 0), lut!(1, 2, 1),
+                    lut!(1, 1, 1), lut!(1, 2, 0),
                 )
             } else {
-                ($zero, $zero, $zero, $zero, $zero, $zero)
+                ($zero, $zero, $zero, $zero, $zero)
             };
             macro_rules! eval_bank {
-                ($v0l:ident, $v0h:ident, $v1l:ident, $v1h:ident, $v2l:ident, $v2h:ident,
-                 $t0l:ident, $t0h:ident, $t1l:ident, $t1h:ident, $t2l:ident, $t2h:ident) => {{
+                ($v0l:ident, $v0h:ident, $v1l:ident, $v1h:ident, $v2l:ident,
+                 $t0l:ident, $t0h:ident, $t1l:ident, $t1h:ident, $t2l:ident) => {{
                     let m0 = $and($shuf($t0l, $v0l), $shuf($t0h, $v0h));
                     let m1 = $and($shuf($t1l, $v1l), $shuf($t1h, $v1h));
-                    let m2 = $and($shuf($t2l, $v2l), $shuf($t2h, $v2h));
-                    $and($and(m0, m1), m2)
+                    $and($and(m0, m1), $shuf($t2l, $v2l))
                 }};
             }
 
-            step_windows!(
-                $lanes, $mask_ty, haystack.len() - ($lanes + 2), |_off| true,
-                |base, mask_filter| {
-                    let p = haystack.as_ptr().add(base);
+            // The branches that may have their probed triple at each byte of the
+            // window at `base`, one bit each, and where an exotic fold may start.
+            macro_rules! probe {
+                ($base:expr) => {{
+                    let p = haystack.as_ptr().add($base);
                     let (v0, v1, v2) = ($loadu(p.cast()), $loadu(p.add(1).cast()), $loadu(p.add(2).cast()));
                     let mut leads: $mask_ty = 0;
                     if FOLDS > 0 {
@@ -799,19 +825,22 @@ macro_rules! impl_teddy_kernel {
                     }
                     let (v0l, v0h) = ($and(v0, mask_0f), $and($srli(v0, 4), mask_0f));
                     let (v1l, v1h) = ($and(v1, mask_0f), $and($srli(v1, 4), mask_0f));
-                    let (v2l, v2h) = ($and(v2, mask_0f), $and($srli(v2, 4), mask_0f));
-
-                    let $hits = eval_bank!(v0l, v0h, v1l, v1h, v2l, v2h, ta0l, ta0h, ta1l, ta1h, ta2l, ta2h);
-                    let mut m: $mask_ty = $nonzero_mask;
-                    let hits_a = $hits;
-                    let hits_b = if has_b {
-                        let $hits = eval_bank!(v0l, v0h, v1l, v1h, v2l, v2h, tb0l, tb0h, tb1l, tb1h, tb2l, tb2h);
-                        m |= $nonzero_mask;
-                        $hits
+                    let v2l = $and(v2, mask_0f);
+                    let hits_a = eval_bank!(v0l, v0h, v1l, v1h, v2l, ta0l, ta0h, ta1l, ta1h, ta2l);
+                    let hits_b = if BANK_B {
+                        eval_bank!(v0l, v0h, v1l, v1h, v2l, tb0l, tb0h, tb1l, tb1h, tb2l)
                     } else {
                         $zero
                     };
-                    m &= mask_filter;
+                    (hits_a, hits_b, leads)
+                }};
+            }
+            // Returns from the kernel if anything the probe saw is a hit.
+            macro_rules! check {
+                ($base:expr, $probed:expr, $filter:expr) => {{
+                    let (base, (hits_a, hits_b, leads)) = ($base, $probed);
+                    let $hits = $or(hits_a, hits_b);
+                    let m: $mask_ty = $nonzero_mask & $filter;
                     let exotic_at = if leads != 0 {
                         exotics.first_of(haystack, base, leads as u64)
                     } else {
@@ -820,7 +849,7 @@ macro_rules! impl_teddy_kernel {
                     if m != 0 {
                         let mut lanes_a = [0u8; $lanes];
                         $storeu(lanes_a.as_mut_ptr().cast(), hits_a);
-                        let cand = if has_b {
+                        let cand = if BANK_B {
                             let mut lanes_b = [0u8; $lanes];
                             $storeu(lanes_b.as_mut_ptr().cast(), hits_b);
                             self.verify_teddy_hits(haystack, base, &lanes_a, Some(&lanes_b), m as u64)
@@ -836,22 +865,44 @@ macro_rules! impl_teddy_kernel {
                     if exotic_at != usize::MAX {
                         return Some(exotic_at);
                     }
+                }};
+            }
+
+            let max_off = haystack.len() - ($lanes + 2);
+            let mut off = 0usize;
+            // One test and branch covers two windows, as most have no hit.
+            while off + $lanes <= max_off {
+                let (lo, hi) = (probe!(off), probe!(off + $lanes));
+                let $hits = $or($or(lo.0, hi.0), $or(lo.1, hi.1));
+                if ($nonzero_mask | lo.2 | hi.2) != 0 {
+                    check!(off, lo, !0);
+                    check!(off + $lanes, hi, !0);
                 }
-            )
+                off += 2 * $lanes;
+            }
+            if off <= max_off {
+                check!(off, probe!(off), !0);
+                off += $lanes;
+            }
+            let overlap = off - max_off;
+            if overlap < $lanes {
+                check!(max_off, probe!(max_off), (!0 as $mask_ty) << overlap);
+            }
+            None
         }
     };
 }
 
 impl MultiAltCaseFoldPrefilter {
     /// A prefilter for an alternation of case sensitive literals. The regex
-    /// engine has one of its own for those, which only the 64-byte kernel
-    /// beats, and not when most hits fail to match: that rules out line
-    /// anchors, and branches that are more than a literal.
+    /// engine has one of its own for those, which looks at the first bytes of
+    /// each instead of its rarest. That only loses while most hits do match,
+    /// which rules out line anchors, and branches that are more than a literal.
     fn from_exact(hir: &Hir, tier: SimdTier) -> Option<Self> {
-        if !tier.has_wide_teddy() {
+        let (subs, is_bare) = sole_alternation(hir)?;
+        if !tier.has_fast_exact_teddy(subs.len()) {
             return None;
         }
-        let (subs, is_bare) = sole_alternation(hir)?;
         let (_, mut pf) = Self::from_subs(subs, true, tier)?;
         let is_literal = |(sub, b): (&Hir, &SingleCaseFoldPrefilter)| {
             matches!(
@@ -916,19 +967,19 @@ impl MultiAltCaseFoldPrefilter {
         let hit: Option<usize> = match self.branches[0].simd_tier {
             #[cfg(target_arch = "x86_64")]
             SimdTier::Avx512 if haystack.len() >= 66 => unsafe {
-                by_folds!(self.find_avx512_teddy(haystack))
+                by_folds_and_banks!(self.find_avx512_teddy(haystack))
             },
             #[cfg(target_arch = "x86_64")]
             SimdTier::Avx512 | SimdTier::Avx2 if haystack.len() >= 34 => unsafe {
-                by_folds!(self.find_avx2_teddy(haystack))
+                by_folds_and_banks!(self.find_avx2_teddy(haystack))
             },
             #[cfg(target_arch = "x86_64")]
             SimdTier::Avx512 | SimdTier::Avx2 | SimdTier::Ssse3
                 if haystack.len() >= 18 =>
-            unsafe { by_folds!(self.find_ssse3_teddy(haystack)) },
+            unsafe { by_folds_and_banks!(self.find_ssse3_teddy(haystack)) },
             #[cfg(target_arch = "aarch64")]
             SimdTier::Neon if haystack.len() >= 18 => unsafe {
-                by_folds!(self.find_neon_teddy(haystack))
+                by_folds_and_banks!(self.find_neon_teddy(haystack))
             },
             _ => {
                 let hit = self.find_scalar(haystack);
@@ -1015,6 +1066,7 @@ impl MultiAltCaseFoldPrefilter {
         _mm512_loadu_si512,
         _mm512_storeu_si512,
         _mm512_and_si512,
+        _mm512_or_si512,
         _mm512_srli_epi16,
         _mm512_shuffle_epi8,
         |h, _z| _mm512_test_epi8_mask(h, h),
@@ -1036,6 +1088,7 @@ impl MultiAltCaseFoldPrefilter {
         _mm256_loadu_si256,
         _mm256_storeu_si256,
         _mm256_and_si256,
+        _mm256_or_si256,
         _mm256_srli_epi16,
         _mm256_shuffle_epi8,
         |h, z| (!_mm256_movemask_epi8(_mm256_cmpeq_epi8(h, z))) as u32,
@@ -1059,6 +1112,7 @@ impl MultiAltCaseFoldPrefilter {
         _mm_loadu_si128,
         _mm_storeu_si128,
         _mm_and_si128,
+        _mm_or_si128,
         _mm_srli_epi16,
         _mm_shuffle_epi8,
         |h, z| (!_mm_movemask_epi8(_mm_cmpeq_epi8(h, z))) as u16,
@@ -1082,6 +1136,7 @@ impl MultiAltCaseFoldPrefilter {
         vld1q_u8,
         vst1q_u8,
         vandq_u8,
+        vorrq_u8,
         vshrq_n_u8,
         vqtbl1q_u8,
         |h, _z| neon::movemask(h),
@@ -2223,6 +2278,111 @@ mod tests {
             }
         }
         assert!(hits > rounds);
+    }
+
+    /// Alternations of case sensitive literals: following the candidates finds
+    /// exactly the lines that match, on every tier that has the kernel.
+    #[test]
+    fn exact_alternation_parity() {
+        const FILLER: [&str; 12] = [
+            " ",
+            "\n",
+            "\n",
+            "e",
+            "alph",
+            "ravo",
+            "ALPHA",
+            "\u{e9}",
+            "\u{20ac}",
+            "golf_epoc",
+            "................",
+            "zz",
+        ];
+        let mut tiers = vec![];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::is_x86_feature_detected!("ssse3") {
+                tiers.push(SimdTier::Ssse3);
+            }
+            if std::is_x86_feature_detected!("avx2") {
+                tiers.push(SimdTier::Avx2);
+            }
+            if std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512bw")
+            {
+                tiers.push(SimdTier::Avx512);
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        tiers.push(SimdTier::Neon);
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut rng = |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        for pat in [
+            "alpha|bravo",
+            "alpha|bravo|charlie|delta",
+            "caf\u{e9}|na\u{ef}ve|\u{20ac}uro|alpha",
+            "aab|aba|baa|abb",
+            "one|two|three|four|five|six|seven|eight",
+            PAT_14,
+        ] {
+            let hir = regex_syntax::parse(pat).unwrap();
+            let re = regex_automata::meta::Regex::new(pat).unwrap();
+            let is_match = |line: &[u8]| re.is_match(line);
+            let words: Vec<&str> = pat.split('|').collect();
+            for &tier in &tiers {
+                let pf = MultiAltCaseFoldPrefilter::from_exact(&hir, tier);
+                let Some(pf) = pf else {
+                    assert!(
+                        !tier.has_fast_exact_teddy(words.len()),
+                        "{tier:?} {pat}"
+                    );
+                    continue;
+                };
+                for word in &words {
+                    let n = word.len();
+                    for len in (n..=140).chain([191, 192, 193, 257]) {
+                        for at in 0..=len - n {
+                            let mut hay = vec![b'.'; len];
+                            assert_eq!(pf.find_candidate(&hay), None);
+                            hay[at..at + n].copy_from_slice(word.as_bytes());
+                            let got = pf.find_candidate(&hay);
+                            assert!(
+                                got.is_some_and(|c| (at..at + n).contains(&c)),
+                                "{tier:?} {word} len={len} at={at}: {got:?}"
+                            );
+                        }
+                    }
+                }
+                for _ in 0..400 {
+                    let len = rng(900);
+                    let mut hay = vec![];
+                    while hay.len() < len {
+                        let piece = match rng(5) {
+                            0 => words[rng(words.len())],
+                            _ => FILLER[rng(FILLER.len())],
+                        };
+                        hay.extend_from_slice(piece.as_bytes());
+                    }
+                    let want = matching_lines(&hay, |_| Some(0), is_match);
+                    let got = matching_lines(
+                        &hay,
+                        |h| pf.find_candidate(h),
+                        is_match,
+                    );
+                    assert_eq!(
+                        got,
+                        want,
+                        "{tier:?} {pat} {:?}",
+                        String::from_utf8_lossy(&hay)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

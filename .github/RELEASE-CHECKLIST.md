@@ -39,7 +39,7 @@ git push origin v16.0.0
 
 `.github/workflows/release.yml` will automatically:
 1. Re-verify slug sync, site parity, benchmark audit, and the full test suite.
-2. Build 8 self-contained LTO archives (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`) with static PCRE2 (`PCRE2_SYS_STATIC=1`; JIT enabled on 7 targets and interpreter fallback on `aarch64-unknown-linux-musl`), ad-hoc Apple Silicon codesigning, man pages, completions, and `install.sh`. (You can also dry-run the full 8-target build matrix before tagging via **Actions -> release -> Run workflow**.)
+2. Build 8 self-contained LTO archives (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`) with static PCRE2 (`PCRE2_SYS_STATIC=1`; JIT enabled on 7 targets and interpreter fallback on `aarch64-unknown-linux-musl`), ad-hoc Apple Silicon codesigning, man pages, completions, and `install.sh` (plus `install.ps1` in the Windows archives). (You can also dry-run the full 8-target build matrix before tagging via **Actions -> release -> Run workflow**.)
 3. Verify zero `libpcre2` dynamic dependencies (`otool -L` / `ldd`) and static `musl` linkage.
 4. Generate normalized `SHA256SUMS`, extract the `16.0.0` notes from `CHANGELOG.md`, and publish the GitHub Release.
 
@@ -62,4 +62,11 @@ curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/script
 # Full install (zrg + rg + grep shim + coding agents):
 curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.sh | bash -s -- --auto
 zrg --version && zrg --doctor
+```
+
+On Windows, in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.ps1 | iex
+zrg --version
 ```

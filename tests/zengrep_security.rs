@@ -932,6 +932,7 @@ fn installer_fix_backups_slug_and_windows_prebuilt() {
         "crates/core/flags/doc/template.rg.1",
         "site/src/app.js",
         "scripts/install.sh",
+        "scripts/install.ps1",
         "docs/ADAPTERS.md",
         "CONTRIBUTING.md",
         "CHANGELOG.md",

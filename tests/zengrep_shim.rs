@@ -790,14 +790,16 @@ fn shim_quiet_max_count_pcre2_word_and_invalid_utf8_context() {
     }
 }
 
-/// In UTF-8 locales, glibc still decodes the 4 to 6 byte sequences for code
-/// points past U+10FFFF, so negated brackets match them.
+/// In UTF-8 locales, GNU grep has two matchers that disagree on invalid UTF-8.
+/// Which one is in charge depends on the pattern and flags. glibc's takes the 4
+/// to 6 byte sequences for code points past U+10FFFF for a character, and
+/// sometimes surrogates.
 #[test]
-fn grep_shim_negated_bracket_past_unicode() {
+fn grep_shim_invalid_utf8() {
     if !system_grep_is_gnu() {
         return;
     }
-    let dir = Dir::new("shim_past_unicode");
+    let dir = Dir::new("shim_invalid_utf8");
     let Some(l) = layout(&dir) else { return };
     let mut hay = vec![];
     for seq in [
@@ -810,34 +812,62 @@ fn grep_shim_negated_bracket_past_unicode() {
         b"\xfd\xbf\xbf\xbf\xbf\xbf",
         b"\xf4\x90\x80",
         b"\xed\xa0\x80",
+        b"\xe2\x82",
         b"\xff",
         b"a",
     ] {
         hay.extend([b"x", seq, b"y\n", seq, b"\n"].concat());
+        hay.extend([b"b ", seq, b"\n", seq, seq, b" a\n"].concat());
     }
     dir.create_bytes("hay", &hay);
+    dir.create_bytes("text", b"abc\nb\n");
+    let check = |lc: &str, args: &[&str]| {
+        let run = |prog, force| {
+            run_prog_lc(prog, Some(dir.path()), &l.path, lc, force, args)
+        };
+        assert_same(
+            &run(&l.grep, true),
+            &run(&l.sys, false),
+            false,
+            &format!("{lc} {args:?}"),
+        );
+    };
+    let pats = [
+        "[^a]",
+        "^[^a]$",
+        "x[^a]y",
+        "x[^a-c]*y",
+        "x[^a]",
+        "x.y",
+        ".",
+        "..",
+        "^.$",
+        ".[^a]",
+        "[^a].",
+        "^.[^a]$",
+        "^[^a].$",
+        "b.*[^a]",
+        ".[a-c]*",
+        ".[0-9]*",
+        ".[ab]*",
+        "^.*[a-c]*$",
+        "b .",
+        ". a",
+        ".*[^b]",
+    ];
+    let flags =
+        ["-n", "-an", "-ac", "-av", "-o", "-ao", "-aob", "-aw", "-aow", "-ax"];
     for lc in ["C.UTF-8", "C"] {
-        for pat in ["[^a]", "^[^a]$", "x[^a]y", "x[^a-c]*y", "x[^a]", "x.y"] {
-            for flag in ["-n", "-an", "-ac", "-av", "-ao", "-aw", "-ax"] {
-                let args = [flag, "-e", pat, "hay"];
-                let run = |prog, force| {
-                    run_prog_lc(
-                        prog,
-                        Some(dir.path()),
-                        &l.path,
-                        lc,
-                        force,
-                        &args,
-                    )
-                };
-                let ctx = format!("{lc} {args:?}");
-                assert_same(
-                    &run(&l.grep, true),
-                    &run(&l.sys, false),
-                    false,
-                    &ctx,
-                );
+        for pat in pats {
+            for flag in flags {
+                check(lc, &[flag, "-e", pat, "hay"]);
             }
         }
+        check(lc, &["-ai", "-e", ".[^x]", "hay"]);
+        check(lc, &["-aio", "-e", "x.", "hay"]);
+        check(lc, &["-a", "-e", "x.$", "-e", "[^a]b", "hay"]);
+        // There is no empty line after the last one.
+        check(lc, &["-nxE", "-e", ".*[^a-c]?", "hay", "text"]);
+        check(lc, &["-cxE", "-e", "z?[^a-c]?.?", "text"]);
     }
 }

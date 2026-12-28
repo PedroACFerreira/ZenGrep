@@ -96,6 +96,12 @@ jobs:
         run: |
           rustup target add aarch64-apple-darwin
           cargo build --locked --workspace --target aarch64-apple-darwin --features pcre2
+      - name: Test the Windows installer
+        if: matrix.target == 'x86_64-pc-windows-msvc'
+        shell: cmd
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File ci\test-install.ps1 target\${{ matrix.target }}\debug || exit /b 1
+          pwsh -NoProfile -File ci\test-install.ps1 target\${{ matrix.target }}\debug || exit /b 1
       - name: Verify Windows ARM64 MSVC PCRE2 build
         if: matrix.target == 'x86_64-pc-windows-msvc'
         run: |

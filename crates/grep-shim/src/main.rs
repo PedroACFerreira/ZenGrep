@@ -515,8 +515,67 @@ fn find_bracket_close(s: &str, start: usize, is_glob: bool) -> Option<usize> {
 }
 
 /// What glibc also decodes as one character in UTF-8 locales: the sequences for code points past
-/// U+10FFFF that UTF-8 once had. A negated bracket expression matches those, but `.` does not.
+/// U+10FFFF that UTF-8 once had. A negated bracket expression matches those; for `.`, see
+/// `Rendering`.
 const PAST_UNICODE: &str = r"(?-u:\xF4[\x90-\xBF][\x80-\xBF]{2}|[\xF5-\xF7][\x80-\xBF]{3}|\xF8[\x88-\xBF][\x80-\xBF]{3}|[\xF9-\xFB][\x80-\xBF]{4}|\xFC[\x84-\xBF][\x80-\xBF]{4}|\xFD[\x80-\xBF]{5})";
+
+/// Surrogates, which glibc's matcher takes for a `.` if it can work on bytes.
+const SURROGATE: &str = r"(?-u:\xED[\xA0-\xBF][\x80-\xBF])";
+
+// Marks in a translated pattern, for `render`. No argument can contain a NUL byte.
+/// An unescaped `.`.
+const DOT: &str = "\0d";
+/// Before and after a negated bracket expression. Not used in the C locale, nor are those below.
+const NEGATED: &str = "\0n";
+const NEGATED_END: &str = "\0m";
+/// Before and after a bracket expression with a range other than of digits.
+const RANGE: &str = "\0r";
+const RANGE_END: &str = "\0q";
+/// A bracket expression that glibc cannot match bytewise, for another reason than the above.
+const WIDE: &str = "\0w";
+
+/// How to spell what `.` and some bracket expressions match.
+///
+/// In UTF-8 locales GNU grep has two matchers, which disagree on invalid UTF-8. Its DFA only takes
+/// valid characters for a `.`, and leaves negated bracket expressions, ranges and `-w` to glibc's
+/// matcher, which also finds the spans for `-o` and takes whatever glibc decodes for a `.`. But the
+/// DFA has a say in all of that: it first rules out the lines that do not match the pattern with
+/// each bracket expression it does not support replaced by "anything".
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Rendering {
+    Dfa,
+    DfaSuperset,
+    Glibc { bytewise: bool },
+}
+
+/// Replaces the marks in `marked`, the translation of one pattern.
+fn render(marked: &str, how: Rendering) -> String {
+    let superset = how == Rendering::DfaSuperset;
+    let mut out = String::with_capacity(marked.len());
+    let mut parts = marked.split('\0');
+    out.push_str(parts.next().unwrap_or(""));
+    for part in parts {
+        let (mark, rest) = part.split_at(1);
+        let skip = superset && matches!(mark, "n" | "r");
+        match (mark, how) {
+            ("d", Rendering::Glibc { bytewise: true }) => {
+                out.extend(["(?:.|", PAST_UNICODE, "|", SURROGATE, ")"]);
+            }
+            ("d", Rendering::Glibc { .. }) => out.extend(["(?:.|", PAST_UNICODE, ")"]),
+            ("d", _) => out.push('.'),
+            ("n" | "r", Rendering::DfaSuperset) => out.push_str("(?:(?-u:.)*)"),
+            ("n", _) => out.push_str("(?:"),
+            ("m", Rendering::Dfa | Rendering::Glibc { .. }) => {
+                out.extend(["|", PAST_UNICODE, ")"]);
+            }
+            _ => {}
+        }
+        if !skip {
+            out.push_str(rest);
+        }
+    }
+    out
+}
 
 /// Copies the bracket expression at `start`, returning where it ends. `allow_classes` is only set
 /// in the C locale, where characters are bytes.
@@ -545,8 +604,10 @@ fn copy_bracket_expr(
     }
     let end = find_bracket_close(pat, start, false)?;
     let (mut body, mut state) = (&pat[start + 1..end - 1], State::Start);
-    let past_unicode = !allow_classes && body.starts_with('^');
-    out.push_str(if past_unicode { "(?:[" } else { "[" });
+    let negated = body.starts_with('^');
+    let non_ascii = !body.is_ascii();
+    let (from, mut has_range, mut only_digit_ranges) = (out.len(), false, true);
+    out.push('[');
     if let Some(r) = body.strip_prefix('^') {
         out.push('^');
         body = r;
@@ -588,6 +649,7 @@ fn copy_bracket_expr(
                 State::Single(s) if allow_ranges => {
                     out.push('-');
                     state = State::Dash(s);
+                    has_range = true;
                 }
                 _ => return None,
             }
@@ -600,6 +662,7 @@ fn copy_bracket_expr(
                 {
                     return None;
                 }
+                only_digit_ranges &= s.is_ascii_digit() && c.is_ascii_digit();
                 state = State::Atom;
             } else {
                 state = State::Single(c);
@@ -611,10 +674,18 @@ fn copy_bracket_expr(
         }
     }
     out.push(']');
-    if past_unicode {
-        out.push('|');
-        out.push_str(PAST_UNICODE);
-        out.push(')');
+    if !allow_classes {
+        let (before, after) = if negated {
+            (NEGATED, NEGATED_END)
+        } else if !only_digit_ranges {
+            (RANGE, RANGE_END)
+        } else if has_range || non_ascii {
+            (WIDE, "")
+        } else {
+            ("", "")
+        };
+        out.insert_str(from, before);
+        out.push_str(after);
     }
     Some(end)
 }
@@ -691,6 +762,7 @@ fn has_unclosed_glob_bracket(g: &str) -> bool {
     scan_outside_brackets(g, true, |_| false)
 }
 
+/// Translates a pattern, leaving marks in it that `render` has to replace.
 fn posix_to_rust_regex(
     pat: &str,
     is_bre: bool,
@@ -832,6 +904,10 @@ fn posix_to_rust_regex(
                 mark(&mut has_atom, &mut groups);
                 out.push('\\');
                 out.push(ch);
+            }
+            (false, '.') => {
+                mark(&mut has_atom, &mut groups);
+                out.push_str(DOT);
             }
             (false, _) => {
                 mark(&mut has_atom, &mut groups);
@@ -1085,6 +1161,8 @@ impl GrepOpts {
 struct TranslatedZrg {
     args: Vec<OsString>,
     gnu_file_globs: Option<String>,
+    /// Patterns of which one must also match for a line that is not valid UTF-8 to match.
+    gnu_line_filter: Option<String>,
     env_flags: [(&'static str, bool); 4],
     needs_pcre2: bool,
 }
@@ -1401,7 +1479,8 @@ fn translate_to_zrg_with(
         && flavor == RegexFlavor::Fixed
         && opts.patterns.iter().any(|p| p.contains(['i', 'I', 'k', 'K']));
 
-    let translated_patterns: Vec<String> = opts
+    let non_summary = !opts.count_only && !opts.files_with_matches && !opts.quiet;
+    let mut translated_patterns: Vec<String> = opts
         .patterns
         .iter()
         .map(|pat| match flavor {
@@ -1426,6 +1505,27 @@ fn translate_to_zrg_with(
             }
         })
         .collect::<Result<_, _>>()?;
+    let mut line_filter = None;
+    if matches!(flavor, RegexFlavor::Bre | RegexFlavor::Ere) {
+        let has = |marks: &[&str]| {
+            translated_patterns.iter().any(|p| marks.iter().any(|m| p.contains(m)))
+        };
+        let glibc_selects = has(&[NEGATED, RANGE]) || (opts.word_regexp && !opts.line_regexp);
+        let how = if !is_c_locale
+            && has(&[DOT])
+            && (glibc_selects || (opts.only_matching && non_summary))
+        {
+            let filter: Vec<_> =
+                translated_patterns.iter().map(|p| render(p, Rendering::DfaSuperset)).collect();
+            line_filter = Some(filter.join("\n"));
+            Rendering::Glibc { bytewise: !opts.ignore_case && !has(&[NEGATED, RANGE, WIDE]) }
+        } else {
+            Rendering::Dfa
+        };
+        for p in &mut translated_patterns {
+            *p = render(p, how);
+        }
+    }
 
     let mut out: Vec<OsString> =
         Vec::with_capacity(translated_patterns.len() * 2 + paths.len() + 26);
@@ -1496,11 +1596,10 @@ fn translate_to_zrg_with(
     out.push("--".into());
     out.extend(paths.iter().map(OsString::from));
 
-    let non_summary = !opts.count_only && !opts.files_with_matches && !opts.quiet;
-
     Ok(TranslatedZrg {
         args: out,
         gnu_file_globs: (!opts.file_globs.is_empty()).then(|| opts.file_globs.join("\n")),
+        gnu_line_filter: line_filter,
         env_flags: [
             (
                 "ZRG_GNU_UTF8_CHECK",
@@ -1565,6 +1664,7 @@ fn main() {
         }
     };
     set_opt_env(&mut cmd, "ZRG_GNU_FILE_GLOBS", tx.gnu_file_globs.as_deref());
+    set_opt_env(&mut cmd, "ZRG_GNU_LINE_FILTER", tx.gnu_line_filter.as_deref());
     for (key, on) in tx.env_flags {
         set_opt_env(&mut cmd, key, on.then_some("1"));
     }

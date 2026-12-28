@@ -118,6 +118,7 @@ jobs:
           cp scripts/install.sh "$STAGE/install.sh"
           EXT=""
           [ "${{ runner.os }}" = "Windows" ] && EXT=".exe"
+          [ -z "$EXT" ] || cp scripts/install.ps1 "$STAGE/install.ps1"
           cp "target/${{ matrix.target }}/release-lto/zrg${EXT}" "$STAGE/"
           cp "target/${{ matrix.target }}/release-lto/zrg-grep-shim${EXT}" "$STAGE/"
           if [ "${{ runner.os }}" = "macOS" ]; then

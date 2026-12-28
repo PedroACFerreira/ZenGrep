@@ -40,6 +40,14 @@ curl -fsSL https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/script
 
 This installs `zrg` into `~/.local/bin` (along with its man page and shell completions under `~/.local/share`) without touching `rg`, `grep` or any coding-agent settings. Make sure `~/.local/bin` is on your `PATH`.
 
+On Windows (x86_64 or ARM64), run this in PowerShell:
+
+```powershell
+irm https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.ps1 | iex
+```
+
+It installs `zrg.exe` into `%USERPROFILE%\.local\bin`, adds that folder to your user `PATH` and sets up tab completion. To also replace `rg`, run `scripts\install.ps1 -Mode rg-alias` from a clone (or `install.ps1` from an extracted release); `-Uninstall` undoes everything.
+
 Other ways to get it:
 
 ```sh
