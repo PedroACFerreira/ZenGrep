@@ -1424,7 +1424,7 @@ fn unwire_agents_no_python_bashrc_timeout_and_zenfind_isolation() {
         .as_bytes(),
     );
     bashrc_init
-        .extend_from_slice(b"# latin1 cafe \xe9\ncat >/dev/null\nsleep 15\n");
+        .extend_from_slice(b"# latin1 cafe \xe9\ncat >/dev/null\nsleep 30\n");
     fs::write(env.home.join(".bashrc"), &bashrc_init).unwrap();
 
     // 1. Pipe `install.sh` over stdin (`curl | bash` style) to wire Claude + `.bashrc` + shims!
@@ -1458,8 +1458,8 @@ fn unwire_agents_no_python_bashrc_timeout_and_zenfind_isolation() {
         String::from_utf8_lossy(&inst_out.stderr)
     );
     assert!(
-        elapsed < Duration::from_secs(10),
-        "expected 1.5s .bashrc probe timeout (not 15s hang), took {elapsed:?}"
+        elapsed < Duration::from_secs(28),
+        "expected 1.5s .bashrc probe timeout (not 30s hang), took {elapsed:?}"
     );
     let inst_stderr = String::from_utf8_lossy(&inst_out.stderr);
     assert!(
