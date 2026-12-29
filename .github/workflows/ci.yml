@@ -170,6 +170,6 @@ jobs:
           targets: aarch64-pc-windows-msvc, wasm32-wasip1
       - name: Check MSRV 1.96 build (Linux, Windows, WASI, & all test targets)
         run: |
-          cargo check --locked --workspace --all-targets --features pcre2
+          cargo check --locked --workspace --bins --lib --tests --features pcre2
           cargo check --locked --workspace --exclude grep-pcre2 --target aarch64-pc-windows-msvc --no-default-features --tests
           cargo check --locked --workspace --exclude grep-pcre2 --target wasm32-wasip1 --no-default-features

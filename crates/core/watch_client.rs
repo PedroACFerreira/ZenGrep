@@ -218,11 +218,14 @@ mod rpc {
     ) -> (WatchStatus, bool) {
         #[cfg(not(target_os = "linux"))]
         if cdir
-            .join(format!("{}.wt9999999", hash_root(canon_root)))
+            .join(format!(
+                "{}.wt9999999",
+                crate::trigram_index::hash_root(canon_root)
+            ))
             .as_os_str()
-            .as_bytes()
+            .as_encoded_bytes()
             .len()
-            > SUN_PATH_SAFE_MAX
+            > 102
         {
             return (WatchStatus::Fallback { should_spawn: false }, false);
         }
