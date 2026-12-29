@@ -216,19 +216,6 @@ mod rpc {
         expected_header_csum: u64,
         stamp: Option<FileIdStamp>,
     ) -> (WatchStatus, bool) {
-        #[cfg(not(target_os = "linux"))]
-        if cdir
-            .join(format!(
-                "{}.wt9999999",
-                crate::trigram_index::hash_root(canon_root)
-            ))
-            .as_os_str()
-            .as_encoded_bytes()
-            .len()
-            > 102
-        {
-            return (WatchStatus::Fallback { should_spawn: false }, false);
-        }
         if has_active_watch_backoff(cdir, canon_root) {
             return (WatchStatus::Fallback { should_spawn: false }, false);
         }
