@@ -1,58 +1,26 @@
 ZenGrep 16.1.0 (2026-12-29)
 ===========================
-Feature, performance, platform, and parity release covering Waves 2 through 13
-on top of `ZenGrep 16.0.0`.
+Feature, performance, and cross-platform release on top of `ZenGrep 16.0.0`.
 
-Highlights & Enhancements:
+Highlights:
 
-* `ZRGIDX10` 64 KiB superchunks, mmap metadata, & cross-OS catalog/watcher:
-  - Upgraded the out-of-repo trigram catalog to `ZRGIDX10` with 64 KiB
-    superchunks, read-only mmap-borrowed metadata tables, on-demand 64 KiB
-    Merkle block verification, elided ubiquitous stop-trigrams, and 16-shard
-    parallel builds.
-  - Added native Windows `ZRGIDX10` catalog support (`%LOCALAPPDATA%\zrg\v2`)
-    with `FILE_SHARE_READ | FILE_SHARE_DELETE` memory-safe `mmap` opens and
-    `FILE_FLAG_OPEN_REPARSE_POINT` safety, plus bare-hub `git worktree`
-    warm-sibling index seeding and 32+ concurrent-agent `.wsock` resilience.
-  - Added a native macOS `CoreServices` `FSEvents` file watcher with
-    `getpeereid` client authentication, matching Linux `inotify` idle auto-exit
-    (`15` minutes) and adding hardlink, swapped-ancestor, and remote/network
-    mount guards across both platforms.
-* SIMD exact Teddy, parallel/bulk `-v -c`, & lean startup:
-  - Added `AVX-512` and `AVX2` exact (case-sensitive) Teddy prefilters
-    alongside `AVX-512`, `AVX2`, and `ARM64 NEON` case-insensitive SIMD
-    prefiltering, plus cross-architecture hardening and a native Windows
-    parallel file slicer (`seek_read`).
-  - Added parallel and bulk inverted line counting (`-v -c`) and adaptive
-    `256 KiB` streaming reads.
-  - Added a lean `stdin` and single-file startup fast path that skips
-    repository, ignore-rule, and `.zidx` index initialization when searching
-    streams or standalone files.
-* Universal `grep`/`egrep`/`fgrep` & coding-agent wiring:
-  - Default `./scripts/install.sh` and `zrg --audit-agents --fix` now wire
-    `rg`, `grep`, `egrep`, `fgrep`, non-interactive shell/SSH `PATH` entries,
-    `~/.agents/skills/zengrep/SKILL.md`, and bundled agent copies (including
-    npm-installed Codex alongside Claude Code, Cursor, Antigravity, Grok CLI,
-    and OpenCode) with reversible `.stock` backups.
-  - Added a native Windows PowerShell installer (`scripts/install.ps1`).
-  - Upgraded `zrg-grep-shim` with an 8-slot `ZRGPRB03` binary probe cache,
-    `< 256–512 KiB` (`1..=8` files or seekable `< 256 KiB` `stdin`) passthrough
-    threshold, and full GNU `grep` 3.11/3.12 parity for `-P` (`(?aD)` ASCII
-    `\d`/`\D` with `(?-a)`/`(*UCP)`/`[[:...:]]` host delegation), explicit-file
-    `-I`, `-L`, `O_NONBLOCK` `-f`, BRE `\{m,n\}` intervals, raw UTF-8/locale
-    handling, and non-TTY `stdin` pipelines.
-  - Added counterbalanced `ABBA` benchmark blocks (`bench/reproduce.py`) and
-    `ZRG_SIM_SEED` deterministic simulation tests.
+* Faster, leaner repo index across Linux, macOS, and Windows:
+  - Shrunk index memory footprint and startup overhead by reading metadata directly from disk without extra heap copies, verifying blocks on demand, and building indexes across 16 parallel shards.
+  - Added persistent repo index support on Windows alongside Linux and macOS, plus native macOS live file watching that exits automatically after 15 idle minutes just like Linux.
+  - Linked Git worktrees (including bare-repository worktree hubs) now seed their index from an already-indexed sibling checkout instead of re-indexing from scratch, and background watchers handle 32+ concurrent coding agents cleanly without stampedes.
+* Faster log scanning and leaner single-file startup:
+  - Added hardware-accelerated exact multi-word prefiltering alongside case-insensitive prefiltering on x86_64 and ARM64, plus parallel file slicing on Windows.
+  - Added parallel inverted line counting (`-v -c`) and a lean startup path for `stdin` pipes and single-file searches that skips repository and index setup completely.
+* Automatic `grep` compatibility and coding-agent setup:
+  - `install.sh`, `install.ps1`, and `zrg --audit-agents --fix` wire `rg`, `grep`, `egrep`, `fgrep`, non-interactive SSH `PATH` entries, coding-agent binaries (Claude Code, Codex, Cursor, Grok Build, Antigravity, and OpenCode), and agent skill files with reversible backups (`--uninstall` restores every original).
+  - Full GNU `grep` 3.11 and 3.12 compatibility in `zrg-grep-shim`, including Perl-regex locale edge cases, non-blocking pattern inputs, and fast passthrough on tiny inputs.
+* Verification and benchmarks:
+  - Added counterbalanced benchmark verification (`bench/reproduce.py`), deterministic seeded index simulation tests, and eight prebuilt release archives across Linux (`gnu` and static `musl`), macOS (Apple Silicon and Intel), and Windows (`x64` and `ARM64`).
 
 Bug Fixes & Upstream `ripgrep` Parity:
 
-* Hardened PCRE2 (`-P`) `.zidx` trigram extraction for soundness across
-  lookarounds, inline flags, and character classes so candidate pruning never
-  drops matching files.
-* Fixed upstream `ripgrep` edge cases: `-B`/`-C` context handling around
-  suppressed binary matches, `globset` POSIX character-class hyphens and
-  bracket `[...]` escapes, `--files -l` behavior, `-v --stop-on-nonmatch`, and
-  `(?x)` extended-mode trailing comments.
+* Hardened Perl-regex (`-P`) index candidate filtering across lookarounds, inline flags, and character classes so candidate pruning never drops matching files.
+* Fixed upstream `ripgrep` edge cases around context lines near binary files, glob bracket escapes and character-class hyphens, `--files -l`, `-v --stop-on-nonmatch`, and extended-mode trailing comments.
 
 ZenGrep 16.0.0 (2026-12-21)
 ===========================

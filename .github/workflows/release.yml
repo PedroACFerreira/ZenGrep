@@ -10,6 +10,7 @@ env:
   RUST_BACKTRACE: 1
   ZRG_TELEMETRY: "0"
   PCRE2_SYS_STATIC: "1"
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: "true"
 
 permissions:
   contents: read
@@ -34,7 +35,7 @@ jobs:
         shell: bash
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
-          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)".*$/\1/p' Cargo.toml | head -n 1)"
           if [ "$TAG_VER" != "$CARGO_VER" ]; then
             echo "error: tag version ($TAG_VER) != Cargo.toml version ($CARGO_VER)" >&2
             exit 1
