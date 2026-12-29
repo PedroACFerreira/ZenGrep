@@ -1776,3 +1776,136 @@ fn npm_codex_wiring_dedup_and_stock_safe_unwire() {
     assert!(read(&home_rg).contains("ripgrep 1"));
     assert!(read(&other_rg).contains("ripgrep 3"));
 }
+
+#[test]
+fn self_update_verifies_sha256_and_atomically_upgrades_binaries() {
+    let env = TestEnv::new("self_update_e2e");
+    let install_dir = env.dir.path().join("install-bin");
+    let release_dir = env.dir.path().join("mock-release");
+    let stage_parent = env.dir.path().join("stage-build");
+    let stage_name = "zengrep-99.0.0-x86_64-unknown-linux-musl";
+    let stage_dir = stage_parent.join(stage_name);
+    fs::create_dir_all(&install_dir).unwrap();
+    fs::create_dir_all(&release_dir).unwrap();
+    fs::create_dir_all(&stage_dir).unwrap();
+
+    fs::write(install_dir.join("zrg"), b"old-zrg").unwrap();
+    fs::write(install_dir.join("zrg-grep-shim"), b"old-shim").unwrap();
+
+    let fake_zrg = stage_dir.join("zrg");
+    fs::write(&fake_zrg, b"#!/bin/sh\necho 'zrg 99.0.0'\n").unwrap();
+    fs::set_permissions(&fake_zrg, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_shim = stage_dir.join("zrg-grep-shim");
+    fs::write(&fake_shim, b"#!/bin/sh\necho 'zrg-grep-shim 99.0.0'\n")
+        .unwrap();
+    fs::set_permissions(&fake_shim, fs::Permissions::from_mode(0o755))
+        .unwrap();
+
+    let archive_name = format!("{stage_name}.tar.gz");
+    let archive_path = release_dir.join(&archive_name);
+    let tar_status = Command::new("tar")
+        .arg("-czf")
+        .arg(&archive_path)
+        .arg("-C")
+        .arg(&stage_parent)
+        .arg(stage_name)
+        .status()
+        .expect("tar -czf");
+    assert!(tar_status.success());
+
+    let sha_out = Command::new("sha256sum")
+        .arg(&archive_path)
+        .output()
+        .expect("sha256sum");
+    assert!(sha_out.status.success());
+    let real_hash = String::from_utf8_lossy(&sha_out.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned();
+
+    // 1. Toggle --auto-update on/status/off cleanly in isolated HOME.
+    let on_out = env.zrg_cmd(&["--auto-update", "on"]).output().unwrap();
+    assert!(on_out.status.success(), "{:?}", on_out);
+    let st_out = env.zrg_cmd(&["--auto-update", "status"]).output().unwrap();
+    assert!(st_out.status.success());
+    assert!(String::from_utf8_lossy(&st_out.stdout).contains("enabled"));
+    let off_out = env.zrg_cmd(&["--auto-update", "off"]).output().unwrap();
+    assert!(off_out.status.success());
+
+    // 2. Same version reports already up to date without network calls.
+    let same_ver = format!("v{}", env!("CARGO_PKG_VERSION"));
+    let upto_out = env
+        .zrg_cmd(&["--update"])
+        .env("ZRG_UPDATE_LATEST_TAG", &same_ver)
+        .output()
+        .unwrap();
+    assert!(upto_out.status.success(), "{:?}", upto_out);
+    assert!(
+        String::from_utf8_lossy(&upto_out.stdout)
+            .contains("already up to date")
+    );
+
+    // 3. Tampered SHA256SUMS must fail closed before touching install_dir.
+    fs::write(
+        release_dir.join("SHA256SUMS"),
+        format!(
+            "0000000000000000000000000000000000000000000000000000000000000000  {archive_name}\n"
+        ),
+    )
+    .unwrap();
+    let bad_out = env
+        .zrg_cmd(&["--update"])
+        .env("ZRG_UPDATE_LATEST_TAG", "v99.0.0")
+        .env("ZRG_UPDATE_TARGET", "x86_64-unknown-linux-musl")
+        .env("ZRG_UPDATE_INSTALL_DIR", &install_dir)
+        .env(
+            "ZRG_UPDATE_BASE_URL",
+            format!("file://{}", release_dir.display()),
+        )
+        .output()
+        .unwrap();
+    assert!(!bad_out.status.success(), "tampered SHA256SUMS must fail");
+    assert_eq!(fs::read(install_dir.join("zrg")).unwrap(), b"old-zrg");
+
+    // 4. Valid SHA256SUMS atomically upgrades zrg and zrg-grep-shim.
+    fs::write(
+        release_dir.join("SHA256SUMS"),
+        format!("{real_hash}  {archive_name}\n"),
+    )
+    .unwrap();
+    let ok_out = env
+        .zrg_cmd(&["--update"])
+        .env("ZRG_UPDATE_LATEST_TAG", "v99.0.0")
+        .env("ZRG_UPDATE_TARGET", "x86_64-unknown-linux-musl")
+        .env("ZRG_UPDATE_INSTALL_DIR", &install_dir)
+        .env(
+            "ZRG_UPDATE_BASE_URL",
+            format!("file://{}", release_dir.display()),
+        )
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "valid self-update failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&ok_out.stdout).contains("SHA-256 verified")
+    );
+    let ver_check = Command::new(install_dir.join("zrg"))
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&ver_check.stdout).trim(),
+        "zrg 99.0.0"
+    );
+    let shim_check =
+        Command::new(install_dir.join("zrg-grep-shim")).output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&shim_check.stdout).trim(),
+        "zrg-grep-shim 99.0.0"
+    );
+}

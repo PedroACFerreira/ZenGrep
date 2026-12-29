@@ -36,6 +36,9 @@ Do not add the install folder to the user PATH.
 .PARAMETER NoCompletion
 Do not install tab completion, nor load it from the PowerShell profile.
 
+.PARAMETER NoAutoUpdate
+Leave 24h background GitHub Release auto-updates disabled (enabled by default).
+
 .PARAMETER Uninstall
 Remove ZenGrep and restore what it replaced.
 
@@ -55,6 +58,7 @@ param(
     [string]$Pcre2 = 'on',
     [switch]$NoPath,
     [switch]$NoCompletion,
+    [switch]$NoAutoUpdate,
     [switch]$Uninstall,
     [switch]$DryRun
 )
@@ -544,6 +548,12 @@ $ModeExplicit = $PSBoundParameters.ContainsKey('Mode')
             -not @([IO.Directory]::GetFileSystemEntries($zrgShareDir)).Count) {
             Remove-Item -LiteralPath $zrgShareDir -Force -ErrorAction SilentlyContinue
         }
+        $appData = if ($env:APPDATA) { $env:APPDATA } else { Join-Path $env:USERPROFILE 'AppData\Roaming' }
+        $autoUpdFile = Join-Path $appData 'zrg\autoupdate'
+        if (Test-Path -LiteralPath $autoUpdFile -PathType Leaf) {
+            if ($DryRun) { Write-Step "remove $autoUpdFile" }
+            else { Remove-Item -LiteralPath $autoUpdFile -Force -ErrorAction SilentlyContinue }
+        }
         Uninstall-Completion
         Clear-Leftovers
         # Other programs may have come to rely on the folder being on PATH.
@@ -612,6 +622,10 @@ $ModeExplicit = $PSBoundParameters.ContainsKey('Mode')
         $defaultPrefix = Resolve-Prefix (Join-Path $env:USERPROFILE '.local\bin')
         if (-not $DryRun -and $Mode -ne 'zrg-only' -and (Get-PathKey $Prefix) -eq (Get-PathKey $defaultPrefix)) {
             & (Join-Path $Prefix 'zrg.exe') --audit-agents --fix | Out-Host
+        }
+        if (-not $DryRun) {
+            $autoMode = if ($NoAutoUpdate) { 'off' } else { 'on' }
+            & (Join-Path $Prefix 'zrg.exe') --auto-update $autoMode | Out-Null
         }
         Save-State
     } finally {

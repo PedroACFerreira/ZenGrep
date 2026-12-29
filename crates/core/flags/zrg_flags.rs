@@ -6,7 +6,10 @@ ZenGrep (`zrg`) CLI extension flags (`--index`, `--watch`, `--zrg-status`,
 
 use crate::flags::{
     Category, Flag, FlagValue,
-    lowargs::{IndexMode, LowArgs, Mode, SpecialMode, TelemetryToggle},
+    lowargs::{
+        AutoUpdateToggle, IndexMode, LowArgs, Mode, SpecialMode,
+        TelemetryToggle,
+    },
 };
 
 impl TelemetryToggle {
@@ -28,6 +31,7 @@ enum ZrgAction {
     Mode(Mode),
     Special(SpecialMode),
     Telemetry,
+    AutoUpdate,
 }
 
 #[derive(Debug)]
@@ -133,6 +137,27 @@ impl Flag for ZrgFlagSpec {
                     },
                 };
                 args.special = Some(SpecialMode::ZrgTelemetry(toggle));
+            }
+            ZrgAction::AutoUpdate => {
+                let raw =
+                    String::from_utf8(v.unwrap_value().into_encoded_bytes())
+                        .map_err(|_| {
+                        anyhow::anyhow!("--auto-update mode must be UTF-8")
+                    })?;
+                let low = raw.trim().to_ascii_lowercase();
+                let toggle = match crate::proc_shared::parse_bool_flag(&low) {
+                    Some(true) => AutoUpdateToggle::On,
+                    Some(false) => AutoUpdateToggle::Off,
+                    None => match low.as_str() {
+                        "enable" => AutoUpdateToggle::On,
+                        "disable" => AutoUpdateToggle::Off,
+                        "status" => AutoUpdateToggle::Status,
+                        other => anyhow::bail!(
+                            "invalid --auto-update mode '{other}' (expected: on, off, or status)"
+                        ),
+                    },
+                };
+                args.special = Some(SpecialMode::ZrgAutoUpdate(toggle));
             }
         }
         Ok(())
@@ -245,6 +270,24 @@ const SPECS: &[ZrgFlagSpec] = &[
         short_doc: "Toggle, inspect, or scrub opt-in local search timing (on, off, status, scrub).",
         long_doc: "\nConfigure opt-in local timing in \\fB~/.config/zrg/telemetry\\fP without network\ncalls (\\fBon\\fP, \\fBoff\\fP, \\fBstatus\\fP, or \\fBscrub\\fP; alias: \\fB\\-\\-telemetry\\fP).\n",
         action: ZrgAction::Telemetry,
+    },
+    ZrgFlagSpec::switch(
+        "zrg-update",
+        None,
+        &["update", "self-update"],
+        ZrgAction::Special(SpecialMode::ZrgUpdate),
+        "Download, verify (SHA-256), and install the latest ZenGrep GitHub Release.",
+        "\nDownload the latest ZenGrep GitHub Release archive for this platform, verify its\nSHA-256 checksum against \\fBSHA256SUMS\\fP, and atomically replace installed\nbinaries in place (aliases: \\fB\\-\\-update\\fP, \\fB\\-\\-self\\-update\\fP). Pass\n\\fBzrg \\-\\-update \\-\\-check\\fP to inspect availability without installing.\n",
+    ),
+    ZrgFlagSpec {
+        long: "zrg-auto-update",
+        negated: None,
+        aliases: &["auto-update"],
+        var: Some("MODE"),
+        choices: &["on", "off", "status"],
+        short_doc: "Enable, disable, or inspect 24h background GitHub Release auto-updates.",
+        long_doc: "\nConfigure 24h background GitHub Release checks in \\fB~/.config/zrg/autoupdate\\fP\n(\\fBon\\fP, \\fBoff\\fP, or \\fBstatus\\fP; alias: \\fB\\-\\-auto\\-update\\fP).\n",
+        action: ZrgAction::AutoUpdate,
     },
     ZrgFlagSpec::switch(
         "zrg-verify",

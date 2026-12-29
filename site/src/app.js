@@ -362,7 +362,7 @@
         else flags.push(`--agents ${selectedAgents.join(",")}`);
         installCmd = `curl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- ${flags.join(" ")}`;
       }
-      installCmd += `\n\n# Undo anytime:\ncurl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --uninstall`;
+      installCmd += `\n\n# Auto-updates every 24h (zrg --update anytime; zrg --auto-update off to opt out)\n# Undo anytime:\ncurl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --uninstall`;
     } else if (state.method === "brew") {
       installCmd = `brew tap pedroacferreira/zengrep https://github.com/${REPO_SLUG}\nbrew install --HEAD pedroacferreira/zengrep/zengrep`;
       if (selectedAgents.length > 0) installCmd += `\nzrg --audit-agents --fix`;

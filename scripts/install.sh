@@ -2,7 +2,7 @@
 # ZenGrep (zrg) Safe, Reversible Installer & Agent Adapter (Bash 3.2+, never writes to /tmp)
 set -euo pipefail
 
-MODE="side-by-side"; AGENTS="none"; TELEMETRY="off"; PCRE2="auto"
+MODE="side-by-side"; AGENTS="none"; TELEMETRY="off"; AUTO_UPDATE="on"; PCRE2="auto"
 AUTO_DETECT=0; MODE_EXPLICIT=0; AGENTS_EXPLICIT=0; TELEMETRY_EXPLICIT=0
 NATIVE_CPU=0; DO_UNINSTALL=0; DRY_RUN=0; REPO_SLUG="PedroACFerreira/ZenGrep"
 PREFIX="${ZRG_INSTALL_PREFIX-__ZRG_DEFAULT_PREFIX__}"
@@ -25,6 +25,7 @@ Options:
   --prefix <DIR>        Target bin directory (default: ~/.local/bin)
   --agents <LIST>       Configure AI coding CLIs: none | auto | all | claude,codex,cursor,antigravity,opencode,grok,raptor,aider
   --telemetry <on|off>  Opt in (`on`) or keep disabled (`off`, default) for local-only TSV latency stats
+  --auto-update <on|off> Automatic 24h GitHub Release updates (`on`, default) or opt out (`off` / `--no-auto-update`)
   --pcre2 <auto|on|off> Build with PCRE2 `-P` support when compiling from source (default: auto)
   --native              Compile with `-C target-cpu=native` for maximum single-host performance
   --uninstall           Cleanly remove ZenGrep shims and restore any `.stock` backups
@@ -34,13 +35,14 @@ EOF
 }
 
 while [[ $# -gt 0 ]]; do
-  case "$1" in --mode=*|--prefix=*|--agents=*|--telemetry=*|--pcre2=*) set -- "${1%%=*}" "${1#*=}" "${@:2}" ;; esac
+  case "$1" in --mode=*|--prefix=*|--agents=*|--telemetry=*|--auto-update=*|--pcre2=*) set -- "${1%%=*}" "${1#*=}" "${@:2}" ;; esac
   case "$1" in
-    --auto) AUTO_DETECT=1; shift ;; --native) NATIVE_CPU=1; shift ;; --uninstall) DO_UNINSTALL=1; shift ;; --dry-run) DRY_RUN=1; shift ;; -h|--help) usage; exit 0 ;;
+    --auto) AUTO_DETECT=1; shift ;; --native) NATIVE_CPU=1; shift ;; --no-auto-update) AUTO_UPDATE="off"; shift ;; --uninstall) DO_UNINSTALL=1; shift ;; --dry-run) DRY_RUN=1; shift ;; -h|--help) usage; exit 0 ;;
     --mode)      require_opt_val "$@"; MODE="$2"; MODE_EXPLICIT=1; shift 2 ;;
     --prefix)    require_opt_val "$@"; PREFIX="$2"; shift 2 ;;
     --agents)    require_opt_val "$@"; AGENTS="$2"; AGENTS_EXPLICIT=1; shift 2 ;;
     --telemetry) require_opt_val "$@"; TELEMETRY="$2"; TELEMETRY_EXPLICIT=1; shift 2 ;;
+    --auto-update) require_opt_val "$@"; AUTO_UPDATE="$2"; shift 2 ;;
     --pcre2)     require_opt_val "$@"; PCRE2="$2"; shift 2 ;;
     *)           die2 "unknown option '$1' (try --help)" ;;
   esac
@@ -54,6 +56,7 @@ fi
 case "$MODE" in standalone) MODE="side-by-side" ;; rg-only) MODE="rg-alias" ;; esac
 case "$MODE" in side-by-side|rg-alias|full) ;; *) die2 "invalid --mode '$MODE' (expected side-by-side/standalone, rg-alias/rg-only, or full)" ;; esac
 case "$TELEMETRY" in on|off) ;; *) die2 "invalid --telemetry '$TELEMETRY' (expected on or off)" ;; esac
+case "$AUTO_UPDATE" in on|off) ;; *) die2 "invalid --auto-update '$AUTO_UPDATE' (expected on or off)" ;; esac
 case "$PCRE2" in auto|on|off) ;; *) die2 "invalid --pcre2 '$PCRE2' (expected auto, on, or off)" ;; esac
 _AGENT_LIST="claude,codex,cursor,antigravity,opencode,grok,raptor,aider"
 [[ -n "$AGENTS" && "$AGENTS" != *, && "$AGENTS" != ,* && "$AGENTS" != *,,* ]] || die2 "invalid --agents '$AGENTS' (expected auto, none, all, or comma-separated $_AGENT_LIST)"
@@ -126,7 +129,7 @@ fi
 
 if resolve_safe_abs_dir soft "TMPDIR" "${TMPDIR:-}" 0; then SCRATCH_DIR="$_SAFE_DIR"; else SCRATCH_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/zrg/build-tmp"; fi
 XDG_CFG="${XDG_CONFIG_HOME:-$HOME/.config}"; XDG_DAT="${XDG_DATA_HOME:-$HOME/.local/share}"
-CONFIG_DIR="$XDG_CFG/zrg"; TELEMETRY_PREF_FILE="$CONFIG_DIR/telemetry"
+CONFIG_DIR="$XDG_CFG/zrg"; TELEMETRY_PREF_FILE="$CONFIG_DIR/telemetry"; AUTOUPDATE_PREF_FILE="$CONFIG_DIR/autoupdate"
 HOME_ANCHOR_STATE="$HOME/.config/zrg/install_xdg_base"; HOME_DATA_ANCHOR_STATE="$HOME/.config/zrg/install_xdg_data_base"
 RECORDED_XDG_CFG=""; RECORDED_XDG_DATA=""
 [[ "$(basename "$PREFIX")" == "bin" ]] && SHARE_DIR="$(dirname "$PREFIX")/share" || SHARE_DIR="$PREFIX/share"
@@ -773,7 +776,7 @@ if [[ "$DO_UNINSTALL" -eq 1 ]]; then
     fi
     remove_if_zrg_generated_doc "$cfg_base/fish/completions/rg.fish" "$FISH_RG_WRAP_SIG"
     remove_if_zrg_generated_doc "$cfg_base/nushell/completions-zrg.nu" '^def "nu-complete (zrg|rg) '
-    for zrg_state_f in "$cfg_base/zrg/telemetry" "$cfg_base/zrg/install_xdg_base" "$cfg_base/zrg/install_xdg_data_base"; do [[ ! -f "$zrg_state_f" ]] || run rm -f "$zrg_state_f"; done
+    for zrg_state_f in "$cfg_base/zrg/telemetry" "$cfg_base/zrg/autoupdate" "$cfg_base/zrg/install_xdg_base" "$cfg_base/zrg/install_xdg_data_base"; do [[ ! -f "$zrg_state_f" ]] || run rm -f "$zrg_state_f"; done
     [[ ! -f "$cfg_base/zrg/backup_manifest.tsv" || -s "$cfg_base/zrg/backup_manifest.tsv" ]] || run rm -f "$cfg_base/zrg/backup_manifest.tsv"
     remove_if_zrg_generated_doc "$cfg_base/environment.d/10-zengrep-path.conf" '^# Prepend ZenGrep bin directory'
     remove_if_zrg_generated_doc "$cfg_base/environment.d/45-zengrep.conf" '^# Route Cursor, Grok CLI, and Claude Code search engines to ZenGrep'
@@ -1041,11 +1044,14 @@ else
   fi
 fi
 
-echo "[3/4] Configuring local telemetry preference ($TELEMETRY) & agent adapters ($AGENTS) ..."
-if [[ "$DRY_RUN" -eq 1 ]]; then echo "[dry-run] write $([[ "$TELEMETRY" == "on" ]] && echo 1 || echo 0) -> $TELEMETRY_PREF_FILE"
+echo "[3/4] Configuring local preferences (telemetry=$TELEMETRY, auto-update=$AUTO_UPDATE) & agent adapters ($AGENTS) ..."
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] write $([[ "$TELEMETRY" == "on" ]] && echo 1 || echo 0) -> $TELEMETRY_PREF_FILE"
+  echo "[dry-run] write $AUTO_UPDATE -> $AUTOUPDATE_PREF_FILE"
 else
   mkdir -p -m 0700 "$CONFIG_DIR"; chmod 0700 "$CONFIG_DIR" 2>/dev/null || true
   printf '%s\n' "$([[ "$TELEMETRY" == "on" ]] && echo 1 || echo 0)" | write_safe_file 0600 "$TELEMETRY_PREF_FILE" || true
+  printf '%s\n' "$AUTO_UPDATE" | write_safe_file 0600 "$AUTOUPDATE_PREF_FILE" || true
   [[ "$XDG_CFG" == "$HOME/.config" ]] || { mkdir -p -m 0700 "$HOME/.config/zrg"; printf '%s\n' "$XDG_CFG" | write_safe_file 0600 "$HOME_ANCHOR_STATE" || true; }
   [[ "$XDG_DAT" == "$HOME/.local/share" ]] || { mkdir -p -m 0700 "$HOME/.config/zrg"; printf '%s\n' "$XDG_DAT" | write_safe_file 0600 "$HOME_DATA_ANCHOR_STATE" || true; }
 fi

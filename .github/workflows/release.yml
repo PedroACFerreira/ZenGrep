@@ -77,7 +77,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
             archive: tar.gz
             musl: false
-          - os: macos-26
+          - os: macos-26-intel
             target: aarch64-apple-darwin
             archive: tar.gz
             musl: false
@@ -120,7 +120,7 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            VERSION="16.1.0-dryrun"
+            VERSION="16.2.0-dryrun"
           fi
           STAGE="zengrep-${VERSION}-${{ matrix.target }}"
           mkdir -p "$STAGE/doc" "$STAGE/complete"
@@ -155,10 +155,18 @@ jobs:
               fi
             done
           fi
-          "$STAGE/zrg${EXT}" --version
-          "$STAGE/zrg${EXT}" --generate man > "$STAGE/doc/zrg.1"
+          GEN_ZRG="$STAGE/zrg${EXT}"
+          if [ "${{ runner.os }}" = "macOS" ] && [ "${{ matrix.target }}" = "aarch64-apple-darwin" ] && [ "$(uname -m)" != "arm64" ]; then
+            for bin in "$STAGE/zrg" "$STAGE/zrg-grep-shim"; do
+              file "$bin" | grep -Eq 'Mach-O 64-bit executable arm64'
+            done
+            cargo build --locked --release --bin zrg
+            GEN_ZRG="target/release/zrg"
+          fi
+          "$GEN_ZRG" --version
+          "$GEN_ZRG" --generate man > "$STAGE/doc/zrg.1"
           for pair in complete-bash:zrg.bash complete-fish:zrg.fish complete-zsh:_zrg complete-nushell:zrg.nu complete-powershell:_zrg.ps1; do
-            "$STAGE/zrg${EXT}" --generate "${pair%%:*}" > "$STAGE/complete/${pair#*:}"
+            "$GEN_ZRG" --generate "${pair%%:*}" > "$STAGE/complete/${pair#*:}"
           done
           if [ -n "$EXT" ]; then
             if command -v 7z >/dev/null 2>&1; then

@@ -155,8 +155,30 @@ pub(crate) enum SpecialMode {
     ZrgBench,
     /// Toggle or inspect opt-in local timing (`zrg --telemetry on|off|status`).
     ZrgTelemetry(TelemetryToggle),
+    /// Download, verify (SHA-256), and install the latest GitHub Release (`zrg --update`).
+    ZrgUpdate,
+    /// Toggle or inspect 24h background GitHub Release auto-updates (`zrg --auto-update on|off|status`).
+    ZrgAutoUpdate(AutoUpdateToggle),
     /// Verify output + exit-code parity vs stock `ripgrep` (`zrg --verify`).
     ZrgVerify,
+}
+
+/// Action for `zrg --auto-update <on|off|status>`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum AutoUpdateToggle {
+    On,
+    Off,
+    Status,
+}
+
+impl AutoUpdateToggle {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Off => "off",
+            Self::Status => "status",
+        }
+    }
 }
 
 /// Action for `zrg --telemetry <on|off|status|scrub>`.

@@ -30,6 +30,7 @@ use non_unix_stubs::{parallel_file, trigram_index};
 mod parallel_file;
 mod proc_shared;
 mod safety_guard;
+mod self_update;
 mod telemetry;
 #[cfg(any(unix, windows))]
 mod trigram_index;
@@ -81,11 +82,12 @@ pub(crate) fn handle_stdout_error(
 }
 
 /// Agent-tool modes reachable both as a leading argv flag (early dispatch) and via `special`.
-const AGENT_TOOL_FLAGS: [(&str, &str, SpecialMode); 4] = [
+const AGENT_TOOL_FLAGS: [(&str, &str, SpecialMode); 5] = [
     ("--audit-agents", "--zrg-audit-agents", SpecialMode::ZrgAuditAgents),
     ("--unwire-agents", "--zrg-unwire-agents", SpecialMode::ZrgUnwireAgents),
     ("--verify", "--zrg-verify", SpecialMode::ZrgVerify),
     ("--bench", "--zrg-bench", SpecialMode::ZrgBench),
+    ("--update", "--zrg-update", SpecialMode::ZrgUpdate),
 ];
 
 #[cold]
@@ -146,6 +148,15 @@ fn run_agent_tool_special(
         (SpecialMode::ZrgVerify, trailing_opt) => {
             let fwd = trailing_opt.unwrap_or_else(filtered_argv);
             Ok((String::new(), agent_bench::run_verify_challenge(&fwd)?))
+        }
+        (SpecialMode::ZrgUpdate, trailing_opt) => {
+            let fwd = trailing_opt.unwrap_or_else(|| {
+                filtered_argv()
+                    .into_iter()
+                    .filter(|a| a != "--self-update")
+                    .collect()
+            });
+            self_update::run_update_cli(&fwd)
         }
         _ => unreachable!(),
     }
@@ -317,6 +328,7 @@ fn main() -> ExitCode {
         Err(err) => handle_top_level_error(err, proc_started),
     };
     telemetry::emit_telemetry_on_exit(proc_started, exit_u8);
+    self_update::maybe_spawn_background_autoupdate();
     if SAW_BROKEN_PIPE.load(std::sync::atomic::Ordering::Relaxed)
         && messages::is_gnu_grep_compat()
     {
@@ -1241,13 +1253,17 @@ fn special(mode: SpecialMode) -> anyhow::Result<u8> {
         SpecialMode::ZrgAuditAgents
         | SpecialMode::ZrgUnwireAgents
         | SpecialMode::ZrgBench
-        | SpecialMode::ZrgVerify => {
+        | SpecialMode::ZrgVerify
+        | SpecialMode::ZrgUpdate => {
             let (out, code) = run_agent_tool_special(mode, None)?;
             exit = code;
             out
         }
         SpecialMode::ZrgTelemetry(t) => {
             telemetry::set_telemetry_mode(t.as_str())?
+        }
+        SpecialMode::ZrgAutoUpdate(m) => {
+            self_update::set_autoupdate_mode(m.as_str())?
         }
     };
     if !output.is_empty() {

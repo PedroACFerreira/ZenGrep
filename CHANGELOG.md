@@ -1,3 +1,19 @@
+ZenGrep 16.2.0 (2026-12-29)
+===========================
+Feature, reliability, and release-automation update on top of `ZenGrep 16.1.0`.
+
+Highlights:
+
+* Automatic GitHub Release updates and `zrg --update`:
+  - Installs made through `install.sh` or `install.ps1` now check GitHub Releases quietly in the background at most once every 24 hours, verify the published SHA-256 checksums before unpacking anything, atomically replace the installed binaries, and re-verify coding-agent shims so agent updates never leave a stale binary behind.
+  - Run `zrg --update` (or `zrg --update --check`) anytime to update on demand, or opt out with `zrg --auto-update off`, `--no-auto-update`, or `-NoAutoUpdate` (package-manager installs under Nix, Homebrew, Cargo, or system folders are skipped automatically).
+  - Resolves the latest release tag via GitHub's direct `/releases/latest` redirect before falling back to the REST API so shared networks never hit GitHub's unauthenticated API rate limit.
+* macOS multi-agent burst hardening and release reliability:
+  - Raised the background watcher's local socket backlog on macOS and raised soft file-descriptor limits automatically at startup so heavy 32-agent search bursts never drop watcher connections or hit macOS's default 256-file limit.
+  - Switched Apple Silicon release builds to deterministic cross-compilation with ad-hoc code signing and architecture verification so multi-platform GitHub Releases publish without hosted ARM runner queue delays.
+* Clearer documentation and live guide:
+  - Simplified the front-page overview and interactive guide to explain automatic coding-agent fallback (`rg` and `grep` routing alongside bundled-binary wiring and skill files) in plain language.
+
 ZenGrep 16.1.0 (2026-12-29)
 ===========================
 Feature, performance, and cross-platform release on top of `ZenGrep 16.0.0`.

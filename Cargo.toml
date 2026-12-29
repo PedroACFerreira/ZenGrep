@@ -1,6 +1,6 @@
 [package]
 name = "zengrep"
-version = "16.1.0"  #:version
+version = "16.2.0"  #:version
 authors = [
   "ZenGrep Contributors",
 ]

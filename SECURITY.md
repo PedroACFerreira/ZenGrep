@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security fixes apply to the latest `ZenGrep` (`16.1.0` / `main`) release line.
+Security fixes apply to the latest `ZenGrep` (`16.2.0` / `main`) release line.
 
 | Version | Supported |
 | :--- | :--- |
-| `16.1.x` (`main`) | Yes |
-| `< 16.1.0` | No |
+| `16.2.x` (`main`) | Yes |
+| `< 16.2.0` | No |
 
 ## Reporting a Vulnerability
 

@@ -405,6 +405,7 @@ pub(crate) fn render_doctor_report() -> anyhow::Result<String> {
          PATH grep:         {grep_status}\n\
          Cache permissions: {cache_perm_str}\n\
          Telemetry:         {telem_str}\n\
+         Auto-update:       {}\n\
          Safety guard:      {} protected umbrella roots ({})\n\n\
          Index Cache Status:\n\
          {idx_summary}{}",
@@ -412,6 +413,7 @@ pub(crate) fn render_doctor_report() -> anyhow::Result<String> {
         env::consts::OS,
         env::consts::ARCH,
         zrg_hits.first().map_or_else(|| "not on PATH".to_owned(), |p| sp(p)),
+        crate::self_update::doctor_autoupdate_summary(&exe),
         umbrellas.len(),
         disp_umbrellas.join(", "),
         crate::agent_tools::render_audit_agents_report(true),
