@@ -216,6 +216,16 @@ mod rpc {
         expected_header_csum: u64,
         stamp: Option<FileIdStamp>,
     ) -> (WatchStatus, bool) {
+        #[cfg(not(target_os = "linux"))]
+        if cdir
+            .join(format!("{}.wt9999999", hash_root(canon_root)))
+            .as_os_str()
+            .as_bytes()
+            .len()
+            > SUN_PATH_SAFE_MAX
+        {
+            return (WatchStatus::Fallback { should_spawn: false }, false);
+        }
         if has_active_watch_backoff(cdir, canon_root) {
             return (WatchStatus::Fallback { should_spawn: false }, false);
         }
@@ -229,7 +239,7 @@ mod rpc {
         else {
             return (respawn(), false);
         };
-        if !prepare_authenticated_stream(&stream, 25) {
+        if !prepare_authenticated_stream(&stream, 80) {
             return (WatchStatus::Fallback { should_spawn: false }, false);
         }
         let mut req = [0u8; 49];
@@ -637,7 +647,7 @@ mod rpc {
         }
 
         let (mut stream, idx_root, sub) =
-            connect_covering_watcher(canon_root, 25)?;
+            connect_covering_watcher(canon_root, 80)?;
         let flags = if want_stats { REQ_TOTALS } else { 0 };
         let (req, has_exact_filter) = encode_request(
             b'E',
@@ -648,14 +658,19 @@ mod rpc {
             &sub,
             Some(plan),
         )?;
+        const MAX_WATCH_REPLY_BYTES: u64 = 64 << 20;
         let mut reply = Vec::with_capacity(256);
-        if let Err(err) = stream
-            .write_all(&req)
-            .and_then(|()| stream.read_to_end(&mut reply))
-        {
+        if let Err(err) = stream.write_all(&req).and_then(|()| {
+            (&mut stream)
+                .take(MAX_WATCH_REPLY_BYTES + 1)
+                .read_to_end(&mut reply)
+        }) {
             if is_io_timeout(&err) {
                 record_watch_backoff(&cache_dir(), &idx_root);
             }
+            return None;
+        }
+        if (reply.len() as u64) > MAX_WATCH_REPLY_BYTES {
             return None;
         }
 

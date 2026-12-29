@@ -845,7 +845,7 @@ pub(crate) fn open_safe_file(
 
 #[doc(hidden)]
 pub fn open_safe_ignore_file(path: &Path) -> io::Result<File> {
-    open_safe_file(path, true, false, None)
+    open_safe_file(path, true, false, Some(16 << 20))
 }
 
 pub(crate) fn read_bounded_git_meta(path: &Path) -> io::Result<String> {

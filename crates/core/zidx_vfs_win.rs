@@ -42,6 +42,7 @@ const FIND_EX_SEARCH_NAME_MATCH: i32 = 0;
 const FIND_FIRST_EX_LARGE_FETCH: u32 = 0x0000_0002;
 const GET_FILE_EX_INFO_STANDARD: i32 = 0;
 const SHARE_ALL: u32 = 0x07; // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
+const SHARE_READ_DELETE: u32 = 0x05; // FILE_SHARE_READ | FILE_SHARE_DELETE (blocks concurrent writers during mmap)
 const DETACHED_CREATION_FLAGS: u32 = 0x0800_0008; // CREATE_NO_WINDOW | DETACHED_PROCESS
 const WIN_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
@@ -974,6 +975,11 @@ pub(in crate::trigram_index) fn open_regular_at_path(
     let f = match fs::OpenOptions::new()
         .read(true)
         .share_mode(SHARE_ALL)
+        .custom_flags(if follow_symlink {
+            0
+        } else {
+            FILE_FLAG_OPEN_REPARSE_POINT
+        })
         .open(path)
     {
         Ok(f) => f,
@@ -985,6 +991,13 @@ pub(in crate::trigram_index) fn open_regular_at_path(
         }
         Err(err) => return Err(err),
     };
+    if !follow_symlink
+        && stat_open_file(&f).map_or(true, |fst| {
+            !fst.is_reg() || (fst.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+        })
+    {
+        return Ok(None);
+    }
     let Ok(meta) = f.metadata() else { return Ok(None) };
     if !meta.is_file() {
         return Ok(None);
@@ -1184,7 +1197,7 @@ pub(in crate::trigram_index) fn open_verified_owner_regular_os(
     }
     let f = fs::OpenOptions::new()
         .read(true)
-        .share_mode(SHARE_ALL)
+        .share_mode(SHARE_READ_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
         .ok()?;

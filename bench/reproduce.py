@@ -371,24 +371,43 @@ def run_paired_case(label: str, stock_cmd: list[str], zrg_cmd: list[str], env: d
         subprocess.run(stock_cmd, check=False, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         subprocess.run(zrg_cmd, check=False, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     stock_times, zrg_times = [], []
-    for i in range(runs):
-        first, second = (stock_cmd, zrg_cmd) if i % 2 == 0 else (zrg_cmd, stock_cmd)
-        r1, r2 = run_timed_child(first, env, sort_lines), run_timed_child(second, env, sort_lines)
-        (sm, sh, src), (zm, zh, zrc) = (r1, r2) if i % 2 == 0 else (r2, r1)
-        if sh != zh or src != zrc or src == 2 or zrc == 2:
-            raise RuntimeError(f"Output parity or error status on '{label}': stock=({src}, {sh}) vs zrg=({zrc}, {zh})")
-        stock_times.append(sm); zrg_times.append(zm)
+    # Counterbalanced ABBA blocks (stock -> zrg -> zrg -> stock, alternating BAAB on odd blocks)
+    # cancel linear thermal/boost/cache drift while preserving exact `runs` paired observations.
+    done = 0
+    block_idx = 0
+    while done < runs:
+        if done + 2 <= runs:
+            if block_idx % 2 == 0:
+                a1, b1 = run_timed_child(stock_cmd, env, sort_lines), run_timed_child(zrg_cmd, env, sort_lines)
+                b2, a2 = run_timed_child(zrg_cmd, env, sort_lines), run_timed_child(stock_cmd, env, sort_lines)
+            else:
+                b1, a1 = run_timed_child(zrg_cmd, env, sort_lines), run_timed_child(stock_cmd, env, sort_lines)
+                a2, b2 = run_timed_child(stock_cmd, env, sort_lines), run_timed_child(zrg_cmd, env, sort_lines)
+            pairs = [(a1, b1), (a2, b2)]
+        else:
+            first, second = (stock_cmd, zrg_cmd) if block_idx % 2 == 0 else (zrg_cmd, stock_cmd)
+            r1, r2 = run_timed_child(first, env, sort_lines), run_timed_child(second, env, sort_lines)
+            pairs = [(r1, r2) if block_idx % 2 == 0 else (r2, r1)]
+        for (sm, sh, src), (zm, zh, zrc) in pairs:
+            if sh != zh or src != zrc or src == 2 or zrc == 2:
+                raise RuntimeError(f"Output parity or error status on '{label}': stock=({src}, {sh}) vs zrg=({zrc}, {zh})")
+            stock_times.append(sm); zrg_times.append(zm)
+            done += 1
+        block_idx += 1
 
     s_med, z_med = statistics.median(stock_times), statistics.median(zrg_times)
-    s_rss, z_rss = measure_standalone_rss_mib(stock_cmd, env), measure_standalone_rss_mib(zrg_cmd, env)
+    rss_trials = min(3, max(1, runs))
+    s_rss = statistics.median([measure_standalone_rss_mib(stock_cmd, env) for _ in range(rss_trials)])
+    z_rss = statistics.median([measure_standalone_rss_mib(zrg_cmd, env) for _ in range(rss_trials)])
     sp = statistics.median([s / max(z, 0.001) for s, z in zip(stock_times, zrg_times)])
     print(
         f"  {label:<44} stock={s_med:7.2f} ms ({s_rss:6.1f} MiB) | "
-        f"zrg={z_med:7.2f} ms ({z_rss:6.1f} MiB) -> {sp:5.2f}x  [{'line-set match' if sort_lines else 'SHA-256 match'}]"
+        f"zrg={z_med:7.2f} ms ({z_rss:6.1f} MiB) -> {sp:5.2f}x  [ABBA {'line-set match' if sort_lines else 'SHA-256 match'}]"
     )
     return {
         "label": label, "stock_median_ms": round(s_med, 3), "zrg_median_ms": round(z_med, 3),
-        "paired_speedup_x": round(sp, 2), "stock_rss_mib": round(s_rss, 2), "zrg_rss_mib": round(z_rss, 2), "parity_verified": True,
+        "paired_speedup_x": round(sp, 2), "stock_rss_mib": round(s_rss, 2), "zrg_rss_mib": round(z_rss, 2),
+        "interleaving": "ABBA", "parity_verified": True,
     }
 
 

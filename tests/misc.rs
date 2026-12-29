@@ -1285,19 +1285,23 @@ rgtest!(count_inverted, |dir: Dir, _: TestCommand| {
         }
     }
 
-    dir.create_bytes("nul", &nul);
+    dir.create_bytes("nul_bytes", &nul);
     let run = |flags: &[&str]| {
         let mut cmd = dir.command();
         cmd.args(["-cv", "needle"]).args(flags);
         // Searching the directory reports nothing about a binary file.
         String::from_utf8(cmd.cmd().output().unwrap().stdout).unwrap()
     };
-    for flags in [&["nul"][..], &["--mmap", "nul"], &["-a", "nul"], &["-gnul"]]
-    {
+    for flags in [
+        &["nul_bytes"][..],
+        &["--mmap", "nul_bytes"],
+        &["-a", "nul_bytes"],
+        &["-gnul_bytes"],
+    ] {
         let run = |j| run(&[&[j][..], flags].concat());
         eqnice!(run("-j1"), run("-j3"));
     }
-    eqnice!(format!("{}\n", 2 * n), run(&["-j3", "-a", "nul"]));
+    eqnice!(format!("{}\n", 2 * n), run(&["-j3", "-a", "nul_bytes"]));
 });
 
 // Every vector width finds the same matches, whatever they are next to.

@@ -13,7 +13,7 @@ on:
       - "LICENSE-MIT"
       - "UNLICENSE"
       - "assets/**"
-      - "skills/**"
+      - ".agents/**"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/RELEASE-CHECKLIST.md"
   push:
@@ -31,7 +31,7 @@ on:
       - "LICENSE-MIT"
       - "UNLICENSE"
       - "assets/**"
-      - "skills/**"
+      - ".agents/**"
       - ".github/ISSUE_TEMPLATE/**"
       - ".github/RELEASE-CHECKLIST.md"
 
@@ -166,5 +166,10 @@ jobs:
         run: cargo check --locked -p zrg-grep-shim --target aarch64-unknown-linux-musl
       - name: Install MSRV toolchain (1.96)
         uses: dtolnay/rust-toolchain@43b13e76e3d4fded9a5cfc740dff602b4c0f0361 # 1.96
-      - name: Check MSRV 1.96 build
-        run: cargo check --locked --workspace --features pcre2
+        with:
+          targets: aarch64-pc-windows-msvc, wasm32-wasip1
+      - name: Check MSRV 1.96 build (Linux, Windows, WASI, & all test targets)
+        run: |
+          cargo check --locked --workspace --all-targets --features pcre2
+          cargo check --locked --workspace --exclude grep-pcre2 --target aarch64-pc-windows-msvc --no-default-features --tests
+          cargo check --locked --workspace --exclude grep-pcre2 --target wasm32-wasip1 --no-default-features

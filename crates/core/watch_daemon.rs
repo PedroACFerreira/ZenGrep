@@ -1870,6 +1870,25 @@ mod imp {
         if ensure_private_cache_dir(&cdir).is_err() {
             return;
         }
+        let sock_name = watch_sock_name(canon_root);
+        let tmp_name =
+            format!("{}.wt{}", hash_root(canon_root), std::process::id());
+        #[cfg(not(target_os = "linux"))]
+        if cdir.join(&sock_name).as_os_str().as_bytes().len()
+            > SUN_PATH_SAFE_MAX
+            || cdir.join(&tmp_name).as_os_str().as_bytes().len()
+                > SUN_PATH_SAFE_MAX
+        {
+            if let Some(idx) = load_index(canon_root) {
+                record_watch_fail(
+                    &cdir,
+                    canon_root,
+                    idx.hdr.header_checksum,
+                    false,
+                );
+            }
+            return;
+        }
         let Ok(Some(wlock_file)) = zidx_vfs::acquire_or_adopt_flock(
             &watch_lock_path(canon_root),
             false,
@@ -1879,12 +1898,11 @@ mod imp {
         let Some(first_active) = build_active_watch(canon_root) else {
             return;
         };
+        let hdr_csum = first_active.idx.hdr.header_checksum;
         let mut active_slot = Some(first_active);
         trim_heap();
 
-        let sock_path = cdir.join(watch_sock_name(canon_root));
-        let tmp_name =
-            format!("{}.wsock.t{}", hash_root(canon_root), std::process::id());
+        let sock_path = cdir.join(sock_name);
         let tmp_sock = cdir.join(&tmp_name);
         let _ = fs::remove_file(&tmp_sock);
         let prev_umask = unsafe { libc::umask(0o177) };
@@ -1894,6 +1912,7 @@ mod imp {
         }
         let Some(listener) = bind_res else {
             let _ = fs::remove_file(&tmp_sock);
+            record_watch_fail(&cdir, canon_root, hdr_csum, false);
             return;
         };
         let _ =
@@ -1901,6 +1920,7 @@ mod imp {
         let _ = listener.set_nonblocking(true);
         if fs::rename(&tmp_sock, &sock_path).is_err() {
             let _ = fs::remove_file(&tmp_sock);
+            record_watch_fail(&cdir, canon_root, hdr_csum, false);
             return;
         }
         let _ = fs::remove_file(zidx_vfs::cache_artifact_path(

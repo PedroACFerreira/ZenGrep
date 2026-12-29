@@ -453,6 +453,11 @@ sync_agent_rgs() {
     cfg_bases;  for cb in "${_UNIQ_DIRS[@]}"; do cands+=("$cb/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions"/*/"rg${EXE_EXT}"); done
     cands+=("$HOME/Library/Application Support/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions"/*/"rg${EXE_EXT}")
     cands+=("$HOME/AppData/Roaming/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions"/*/"rg${EXE_EXT}")
+    if [[ -n "${LOCALAPPDATA:-}" ]]; then
+      cands+=("$LOCALAPPDATA/cursor-agent/versions"/*/"rg${EXE_EXT}")
+      cands+=("$LOCALAPPDATA/Programs/cursor/resources/app/node_modules/@vscode/ripgrep/bin/rg${EXE_EXT}")
+      cands+=("$LOCALAPPDATA/Programs/cursor/resources/app/node_modules.asar.unpacked/@vscode/ripgrep/bin/rg${EXE_EXT}")
+    fi
   fi
   if [[ "$target_agent" == "antigravity" || "$target_agent" == "all" ]]; then
     cands+=("$HOME/.local/opt/"[Aa]ntigravity*/resources/{app,app.asar.unpacked}/node_modules/@vscode/ripgrep/bin/"rg${EXE_EXT}")
@@ -506,23 +511,38 @@ noninteractive_rc_covers_prefix() {
     rm -f "$_rc_probe"
   fi
   if [[ "$sh_bin" == "bash" ]]; then _sh_args=(--noprofile --norc -c); else _sh_args=(-f -c); fi
-  env -i HOME="$HOME" PATH="/usr/bin:/bin" "$sh_bin" "${_sh_args[@]}" \
-    '[ ! -f "$1" ] || . "$1" >/dev/null 2>&1 || true; printf "%s" "$PATH" > "$2"' \
-    _ "$_rc_probe" "$_rc_out" </dev/null >/dev/null 2>&1 &
-  _cpid=$!
-  while kill -0 "$_cpid" 2>/dev/null; do
-    if [[ "$_ticks" -ge 20 ]]; then
-      kill -TERM "$_cpid" 2>/dev/null || true
-      kill -KILL "$_cpid" 2>/dev/null || true
-      wait "$_cpid" 2>/dev/null || true
+  if command -v timeout >/dev/null 2>&1; then
+    local _t_rc=0
+    timeout -k 0.2 1.5s env -i HOME="$HOME" PATH="/usr/local/bin:/usr/bin:/bin" "$sh_bin" "${_sh_args[@]}" \
+      '[ ! -f "$1" ] || . "$1" >/dev/null 2>&1 || true; printf "%s" "$PATH" > "$2"' \
+      _ "$_rc_probe" "$_rc_out" </dev/null >/dev/null 2>&1 || _t_rc=$?
+    if [[ "$_t_rc" -ne 0 ]]; then
       rm -f "$_rc_probe" "$_rc_out"
-      echo "  -> warn: $rc_file probe timed out after 2s" >&2
+      if [[ "$_t_rc" -eq 124 || "$_t_rc" -eq 137 ]]; then
+        echo "  -> warn: $rc_file probe timed out after 1.5s" >&2
+      fi
       return 1
     fi
-    sleep 0.1 2>/dev/null || { sleep 1; _ticks=$((_ticks + 9)); }
-    _ticks=$((_ticks + 1))
-  done
-  wait "$_cpid" 2>/dev/null || true
+  else
+    env -i HOME="$HOME" PATH="/usr/local/bin:/usr/bin:/bin" "$sh_bin" "${_sh_args[@]}" \
+      '[ ! -f "$1" ] || . "$1" >/dev/null 2>&1 || true; printf "%s" "$PATH" > "$2"' \
+      _ "$_rc_probe" "$_rc_out" </dev/null >/dev/null 2>&1 &
+    _cpid=$!
+    while kill -0 "$_cpid" 2>/dev/null; do
+      if [[ "$_ticks" -ge 15 ]]; then
+        pkill -KILL -P "$_cpid" 2>/dev/null || true
+        kill -TERM "$_cpid" 2>/dev/null || true
+        kill -KILL "$_cpid" 2>/dev/null || true
+        wait "$_cpid" 2>/dev/null || true
+        rm -f "$_rc_probe" "$_rc_out"
+        echo "  -> warn: $rc_file probe timed out after 1.5s" >&2
+        return 1
+      fi
+      sleep 0.1 2>/dev/null || { sleep 1; _ticks=$((_ticks + 9)); }
+      _ticks=$((_ticks + 1))
+    done
+    wait "$_cpid" 2>/dev/null || true
+  fi
   out_p="$(cat "$_rc_out" 2>/dev/null || true)"
   rm -f "$_rc_probe" "$_rc_out"
   case "$out_p" in "$PREFIX"|"$PREFIX:"*) return 0 ;; esac
@@ -726,6 +746,16 @@ if [[ "$DO_UNINSTALL" -eq 1 ]]; then
     remove_if_zrg_generated_doc "$HOME/Library/Application Support/nushell/completions-zrg.nu" '^def "nu-complete (zrg|rg) '
     [[ "$DRY_RUN" -eq 1 ]] || rmdir "$HOME/Library/Application Support/nushell/autoload" 2>/dev/null || true
   fi
+  for _sroot in .agents .grok .claude .codex .cursor; do
+    _sdir="$HOME/$_sroot/skills/zengrep"
+    if [[ -f "$_sdir/SKILL.md.zrg-bak" && ! -L "$_sdir/SKILL.md.zrg-bak" && ! -L "$_sdir" ]]; then
+      run mv -f "$_sdir/SKILL.md.zrg-bak" "$_sdir/SKILL.md"
+    else
+      remove_if_zrg_generated_doc "$_sdir/SKILL.md" '^name: zengrep$'
+      rmdir "$_sdir" "$HOME/$_sroot/skills" 2>/dev/null || true
+      [[ "$_sroot" != ".agents" ]] || rmdir "$HOME/.agents" 2>/dev/null || true
+    fi
+  done
   cfg_bases
   for cfg_base in "${_UNIQ_DIRS[@]}"; do
     if [[ -f "$cfg_base/zrg/sys_local_bin_wired" ]]; then
@@ -1043,6 +1073,18 @@ if [[ "$HOST_OS" == "Linux" && "$AGENTS" != "none" && ( "$MODE" == "rg-alias" ||
   fi
 else remove_if_zrg_generated_doc "$_env_d_file" "$_env_d_sig"; fi
 sync_shell_and_sys_paths wire
+if [[ "$AGENTS" != "none" && ( "$MODE" == "rg-alias" || "$MODE" == "full" ) && -n "${ROOT_DIR:-}" && -f "$ROOT_DIR/skills/zengrep/SKILL.md" ]]; then
+  for _sroot in .agents .grok .claude .codex .cursor; do
+    [[ "$_sroot" == ".agents" || -d "$HOME/$_sroot" ]] || continue
+    [[ ! -L "$HOME/$_sroot" && ! -L "$HOME/$_sroot/skills" && ! -L "$HOME/$_sroot/skills/zengrep" ]] || continue
+    _sdir="$HOME/$_sroot/skills/zengrep"
+    if [[ "$DRY_RUN" -eq 1 ]]; then
+      echo "  -> [dry-run] install $_sdir/SKILL.md"
+    else
+      mkdir -p "$_sdir" 2>/dev/null && write_safe_file 0644 "$_sdir/SKILL.md" < "$ROOT_DIR/skills/zengrep/SKILL.md" || true
+    fi
+  done
+fi
 
 if [[ "$AGENTS" != "none" ]]; then
   case "$MODE" in side-by-side) _agent_bins="zrg" ;; rg-alias) _agent_bins="zrg/rg" ;; *) _agent_bins="zrg/rg/grep" ;; esac

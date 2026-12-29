@@ -770,8 +770,11 @@ fn shim_quiet_max_count_pcre2_word_and_invalid_utf8_context() {
         got.status.code()
     };
 
-    assert_eq!(check(&["-rqc", "-m2", "foo", "a", "missing"], false), Some(2));
-    // GNU grep 3.11 exits 0 as soon as `-q` matches `a`; GNU grep 3.12 opens `missing` and exits 2.
+    // GNU grep 3.11 exits 0 as soon as `-q` matches `a` (including `-rqc`); GNU grep 3.12 opens `missing` and exits 2.
+    assert!(matches!(
+        check(&["-rqc", "-m2", "foo", "a", "missing"], false),
+        Some(0 | 2)
+    ));
     assert!(matches!(
         check(&["-q", "-m2", "foo", "a", "missing"], false),
         Some(0 | 2)
@@ -1346,9 +1349,9 @@ fn shim_pcre2_ascii_digits_parity() {
         (r"\\\d", true),
         (r"(*UCP)\d", false),
         (r"(*UCP)\D", false),
-        (r"(?-a)\d", true),
-        (r"(?-aD)\d", true),
-        (r"(?i-a)\d", true),
+        (r"(?-a)\d", false),
+        (r"(?-aD)\d", false),
+        (r"(?i-a)\d", false),
         (r"[\d]", true),
         (r"[^\d]", true),
         (r"[\D]", true),
@@ -1357,8 +1360,8 @@ fn shim_pcre2_ascii_digits_parity() {
         (r"\Q\d\E", true),
         (r"\Q\\E\d", true),
         (r"(?#\d)\d", true),
-        ("[[:digit:]]", true),
-        (r"\w", true),
+        ("[[:digit:]]", false),
+        (r"\w", false),
         ("(?x)\\d # \\d", true),
     ] {
         for f in [

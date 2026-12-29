@@ -1,6 +1,6 @@
 ZenGrep 16.1.0 (2026-12-29)
 ===========================
-Feature, performance, platform, and parity release covering Waves 2 through 12
+Feature, performance, platform, and parity release covering Waves 2 through 13
 on top of `ZenGrep 16.0.0`.
 
 Highlights & Enhancements:
@@ -11,7 +11,9 @@ Highlights & Enhancements:
     Merkle block verification, elided ubiquitous stop-trigrams, and 16-shard
     parallel builds.
   - Added native Windows `ZRGIDX10` catalog support (`%LOCALAPPDATA%\zrg\v2`)
-    with `FILE_SHARE_DELETE` lock-free refreshes and reparse-point safety.
+    with `FILE_SHARE_READ | FILE_SHARE_DELETE` memory-safe `mmap` opens and
+    `FILE_FLAG_OPEN_REPARSE_POINT` safety, plus bare-hub `git worktree`
+    warm-sibling index seeding and 32+ concurrent-agent `.wsock` resilience.
   - Added a native macOS `CoreServices` `FSEvents` file watcher with
     `getpeereid` client authentication, matching Linux `inotify` idle auto-exit
     (`15` minutes) and adding hardlink, swapped-ancestor, and remote/network
@@ -29,15 +31,18 @@ Highlights & Enhancements:
 * Universal `grep`/`egrep`/`fgrep` & coding-agent wiring:
   - Default `./scripts/install.sh` and `zrg --audit-agents --fix` now wire
     `rg`, `grep`, `egrep`, `fgrep`, non-interactive shell/SSH `PATH` entries,
-    and bundled agent copies (including npm-installed Codex alongside Claude
-    Code, Cursor, Antigravity, Grok CLI, and OpenCode) with reversible `.stock`
-    backups.
+    `~/.agents/skills/zengrep/SKILL.md`, and bundled agent copies (including
+    npm-installed Codex alongside Claude Code, Cursor, Antigravity, Grok CLI,
+    and OpenCode) with reversible `.stock` backups.
   - Added a native Windows PowerShell installer (`scripts/install.ps1`).
   - Upgraded `zrg-grep-shim` with an 8-slot `ZRGPRB03` binary probe cache,
     `< 256–512 KiB` (`1..=8` files or seekable `< 256 KiB` `stdin`) passthrough
-    threshold, and full GNU `grep` parity for `-P` (`(?aD)` ASCII `\d`/`\D`
-    with `(?-a)` override), explicit-file `-I`, `-L`, `-f`, BRE `\{m,n\}`
-    intervals, raw UTF-8/locale handling, and non-TTY `stdin` pipelines.
+    threshold, and full GNU `grep` 3.11/3.12 parity for `-P` (`(?aD)` ASCII
+    `\d`/`\D` with `(?-a)`/`(*UCP)`/`[[:...:]]` host delegation), explicit-file
+    `-I`, `-L`, `O_NONBLOCK` `-f`, BRE `\{m,n\}` intervals, raw UTF-8/locale
+    handling, and non-TTY `stdin` pipelines.
+  - Added counterbalanced `ABBA` benchmark blocks (`bench/reproduce.py`) and
+    `ZRG_SIM_SEED` deterministic simulation tests.
 
 Bug Fixes & Upstream `ripgrep` Parity:
 

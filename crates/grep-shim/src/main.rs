@@ -609,8 +609,21 @@ impl GrepOpts {
                         return Err(Some("pattern_file_special_or_large"));
                     }
                     let mut bytes = Vec::with_capacity((md.len() as usize).min(1 << 20) + 1);
-                    fs::File::open(v)
-                        .and_then(|f| f.take(MAX_PAT_FILE + 1).read_to_end(&mut bytes))
+                    let mut open_opts = fs::OpenOptions::new();
+                    open_opts.read(true);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        open_opts.custom_flags(libc::O_NONBLOCK);
+                    }
+                    open_opts
+                        .open(v)
+                        .and_then(|f| {
+                            if !f.metadata()?.is_file() {
+                                return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+                            }
+                            f.take(MAX_PAT_FILE + 1).read_to_end(&mut bytes)
+                        })
                         .map_err(|_| Some("pattern_file_io"))?;
                     if bytes.len() > MAX_PAT_FILE as usize || bytes.contains(&0) {
                         return Err(Some("pattern_file_special_or_large"));
@@ -1090,10 +1103,32 @@ fn translate_to_zrg_with(
             opts.patterns.len() > 1 || opts.patterns.iter().any(|p| p.contains('\n')),
             Some("pcre2_multi_pattern")
         );
-        // GNU grep 3.11 (compiled without default `PCRE2_UCP`) and GNU grep 3.12 (compiled with
-        // `PCRE2_UCP | PCRE2_EXTRA_ASCII_BSD`) disagree on whether `(*UCP)\d` matches non-ASCII
-        // digits; delegating `(*UCP)` matches whichever host GNU grep is installed.
-        bail_if!(opts.patterns.iter().any(|p| p.contains("(*UCP)")), Some("pcre2_ucp_verb"));
+        // GNU grep 3.11 (linked against PCRE2 <= 10.42 without default `PCRE2_UCP` or `(?aD)`)
+        // and GNU grep 3.12 (linked against PCRE2 >= 10.43 with `PCRE2_UCP | PCRE2_EXTRA_ASCII_BSD`)
+        // disagree on `(*UCP)`, inline `(?a`/`(?-a` toggles, and non-ASCII `\w`/`\W`/`\b`/`\B`/`\s`/`\S`;
+        // delegating those patterns guarantees exact parity with whichever host GNU grep is installed.
+        bail_if!(
+            opts.patterns.iter().any(|p| {
+                p.contains("(*UCP)")
+                    || p.contains("(?a")
+                    || p.contains("(?-a")
+                    || p.contains("-a)")
+                    || (!is_c_locale
+                        && [
+                            r"\w",
+                            r"\W",
+                            r"\b",
+                            r"\B",
+                            r"\s",
+                            r"\S",
+                            "[[:digit:]]",
+                            "[[:xdigit:]]",
+                        ]
+                        .iter()
+                        .any(|esc| p.contains(esc)))
+            }),
+            Some("pcre2_ucp_or_ascii_toggle")
+        );
     } else if opts.patterns.iter().any(|p| p.contains('\n')) {
         opts.patterns =
             opts.patterns.iter().flat_map(|p| p.split('\n').map(str::to_owned)).collect();
@@ -1595,9 +1630,10 @@ mod tests {
         #[cfg(feature = "pcre2")]
         {
             let mut p_out =
-                translate_to_zrg("grep", &to_args(&["-P", r"(?-a)\d", "Cargo.toml"])).unwrap();
-            assert!(p_out.args.iter().any(|a| a == r"(?-a)\d"));
+                translate_to_zrg("grep", &to_args(&["-P", r"[^\D]", "Cargo.toml"])).unwrap();
+            assert!(p_out.args.iter().any(|a| a == r"[^\D]"));
             assert_eq!(p_out.apply_legacy_pcre2_digits(), Err("pcre2_complex_digit"));
+            assert!(translate_to_zrg("grep", &to_args(&["-P", r"(?-a)\d", "Cargo.toml"])).is_err());
         }
         let c0 = translate_to_zrg(
             "grep",

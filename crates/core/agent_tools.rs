@@ -180,6 +180,10 @@ const AGENT_ADAPTERS: &[AgentSpec] = &[
                     "Programs/cursor/resources/app/node_modules/@vscode/ripgrep/bin/rg",
                 ),
                 (
+                    RootKind::LocalAppData,
+                    "Programs/cursor/resources/app/node_modules.asar.unpacked/@vscode/ripgrep/bin/rg",
+                ),
+                (
                     RootKind::XdgCfg,
                     "Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions/*/rg",
                 ),
@@ -877,7 +881,7 @@ fn noninteractive_bashrc_covers(
             "--noprofile",
             "--norc",
             "-c",
-            "__zrg_rc() { eval \"$ZRG_RC_BODY\"; }; unset ZRG_RC_BODY; __zrg_rc >/dev/null 2>&1 || true; printf '%s' \"$PATH\"",
+            "__zrg_rc() { local _b=\"$ZRG_RC_BODY\"; unset ZRG_RC_BODY; eval \"$_b\"; }; __zrg_rc >/dev/null 2>&1 || true; printf '%s' \"$PATH\"",
         ]);
     } else {
         cmd.args([
@@ -901,7 +905,7 @@ fn noninteractive_bashrc_covers(
         let _ = tx.send(buf);
     });
     let t0 = Instant::now();
-    let cap = Duration::from_secs(2);
+    let cap = Duration::from_millis(1500);
     let kill_probe = |c: &mut std::process::Child| {
         unsafe {
             let _ = libc::kill(-pid, libc::SIGKILL);
@@ -912,7 +916,7 @@ fn noninteractive_bashrc_covers(
     let Ok(out_bytes) = rx.recv_timeout(cap) else {
         kill_probe(&mut child);
         let _ = reader.join();
-        eprintln!("zrg: warning: ~/.bashrc probe timed out after 2s");
+        eprintln!("zrg: warning: ~/.bashrc probe timed out after 1.5s");
         return false;
     };
     loop {
@@ -924,7 +928,9 @@ fn noninteractive_bashrc_covers(
             _ => {
                 kill_probe(&mut child);
                 let _ = reader.join();
-                eprintln!("zrg: warning: ~/.bashrc probe timed out after 2s");
+                eprintln!(
+                    "zrg: warning: ~/.bashrc probe timed out after 1.5s"
+                );
                 return false;
             }
         }
@@ -1390,6 +1396,113 @@ fn resolve_installed_zrg_for_fix(
     )
 }
 
+const EMBEDDED_SKILL_MD: &str = include_str!("../../skills/zengrep/SKILL.md");
+const SKILL_ROOTS: &[&str] =
+    &[".agents", ".grok", ".claude", ".codex", ".cursor"];
+
+fn has_symlink_component(home: &Path, root: &str) -> bool {
+    let r = home.join(root);
+    let s = r.join("skills");
+    let z = s.join("zengrep");
+    [r.as_path(), s.as_path(), z.as_path()].iter().any(|p| {
+        fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink())
+    })
+}
+
+fn audit_agent_skills(home: &Path) -> (usize, usize) {
+    let mut present = 0usize;
+    let mut installed = 0usize;
+    for &root in SKILL_ROOTS {
+        let root_dir = home.join(root);
+        if !root_dir.is_dir() && root != ".agents" {
+            continue;
+        }
+        if !root_dir.is_dir() && root == ".agents" {
+            present += 1;
+            continue;
+        }
+        if has_symlink_component(home, root) {
+            present += 1;
+            continue;
+        }
+        present += 1;
+        let skill_p = root_dir.join("skills/zengrep/SKILL.md");
+        if fs::symlink_metadata(&skill_p)
+            .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+        {
+            installed += 1;
+        }
+    }
+    (installed, present)
+}
+
+fn sync_agent_skill_files(home: &Path, install: bool) -> usize {
+    let mut changed = 0usize;
+    for &root in SKILL_ROOTS {
+        if has_symlink_component(home, root) {
+            continue;
+        }
+        let root_dir = home.join(root);
+        let skill_dir = root_dir.join("skills/zengrep");
+        let skill_p = skill_dir.join("SKILL.md");
+        let bak_p = skill_dir.join("SKILL.md.zrg-bak");
+        if install {
+            // Always provision universal `~/.agents/skills/zengrep/SKILL.md`; for vendor-specific
+            // agent dirs, only install when that agent directory already exists.
+            if root != ".agents" && !root_dir.is_dir() {
+                continue;
+            }
+            if fs::symlink_metadata(&skill_p)
+                .is_ok_and(|m| m.file_type().is_symlink() || m.is_dir())
+            {
+                continue;
+            }
+            if let Ok(cur) = fs::read(&skill_p) {
+                if cur == EMBEDDED_SKILL_MD.as_bytes() {
+                    continue;
+                }
+                if fs::symlink_metadata(&bak_p).is_err() {
+                    let _ = write_file_preserving_mode(&bak_p, &cur, 0o644);
+                }
+            } else if fs::create_dir_all(&skill_dir).is_err() {
+                continue;
+            }
+            if write_file_preserving_mode(
+                &skill_p,
+                EMBEDDED_SKILL_MD.as_bytes(),
+                0o644,
+            )
+            .is_ok()
+            {
+                changed += 1;
+            }
+        } else {
+            if fs::symlink_metadata(&bak_p)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            {
+                if fs::rename(&bak_p, &skill_p).is_ok() {
+                    changed += 1;
+                }
+            } else if fs::symlink_metadata(&skill_p)
+                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+                && fs::read(&skill_p)
+                    .is_ok_and(|b| b == EMBEDDED_SKILL_MD.as_bytes())
+                && fs::remove_file(&skill_p).is_ok()
+            {
+                let _ = fs::remove_dir(&skill_dir);
+                if let Some(skills_parent) = skill_dir.parent() {
+                    let _ = fs::remove_dir(skills_parent);
+                }
+                if root == ".agents" {
+                    let _ = fs::remove_dir(&root_dir);
+                }
+                changed += 1;
+            }
+        }
+    }
+    changed
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn repair_agent_wiring() -> anyhow::Result<usize> {
@@ -1397,7 +1510,7 @@ pub(crate) fn repair_agent_wiring() -> anyhow::Result<usize> {
     let roots = AgentEnvRoots::from_env()
         .ok_or_else(|| anyhow::anyhow!("HOME/USERPROFILE is unset"))?;
     let target_zrg = resolve_installed_zrg_for_fix(&roots.home, &self_exe)?;
-    let mut fixed = 0usize;
+    let mut fixed = sync_agent_skill_files(&roots.home, true);
     let bin_shims = ensure_bin_dir_shims(&target_zrg, &self_exe);
     let shim_opt = match &bin_shims {
         #[cfg_attr(not(unix), allow(unused_variables))]
@@ -1963,6 +2076,7 @@ pub(crate) fn unwire_agent_wiring() -> anyhow::Result<usize> {
             );
         }
     }
+    unwired += sync_agent_skill_files(&roots.home, false);
     Ok(unwired)
 }
 
@@ -2223,8 +2337,12 @@ pub(crate) fn render_audit_agents_report(compact_for_doctor: bool) -> String {
             }
         });
 
+    let (skill_installed, skill_present) =
+        roots.as_ref().map(|r| audit_agent_skills(&r.home)).unwrap_or((0, 0));
+    let skills_fixable = skill_present > 0 && skill_installed < skill_present;
     let grep_fixable = shim_opt.is_some() && !(dir_grep_wired && bashrc_ok);
     let any_fixable = grep_fixable
+        || skills_fixable
         || rows.iter().any(|(_, key, st, _)| {
             matches!(
                 st,
@@ -2263,6 +2381,19 @@ pub(crate) fn render_audit_agents_report(compact_for_doctor: bool) -> String {
             "  {:<14} {} {gdetail}",
             "POSIX grep",
             gst.status_badge(badge_tty)
+        );
+    }
+    if !compact_for_doctor && skill_present > 0 {
+        let sk_state = if skill_installed == skill_present {
+            AgentState::Wired
+        } else {
+            AgentState::UnwiredPath
+        };
+        let _ = writeln!(
+            &mut out,
+            "  {:<14} {} ({skill_installed}/{skill_present} skill dirs have zengrep/SKILL.md)",
+            "Agent Skills",
+            sk_state.status_badge(badge_tty)
         );
     }
     if !compact_for_doctor {

@@ -2802,3 +2802,126 @@ fn pseudo_fs_symlink_and_stuck_watcher_backoff() {
         "subsequent queries during active .wbackoff must not connect to frozen .wsock"
     );
 }
+
+/// Deterministic `u64`-seeded simulation (`ZRG_SIM_SEED=<u64>` replayable):
+/// interleaves file creates, content edits, deletions, `.gitignore` updates, and warm rebuilds,
+/// asserting that indexed `zrg` matches the `--no-index` raw-walk oracle byte-for-byte on every step.
+#[test]
+fn worktree_and_concurrent_updates_match_no_index_oracle_across_seeded_schedules()
+ {
+    struct Rng(u64);
+    impl Rng {
+        fn next_u64(&mut self) -> u64 {
+            let mut x = self.0;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            self.0 = x;
+            x
+        }
+        fn pick(&mut self, n: usize) -> usize {
+            (self.next_u64() as usize) % n
+        }
+    }
+
+    let seeds: Vec<u64> = match std::env::var("ZRG_SIM_SEED") {
+        Ok(s) => vec![s.parse::<u64>().expect("ZRG_SIM_SEED must be u64")],
+        Err(_) => vec![0x900D_5EED_0001_1337, 0xCAFE_BABE_2026_1229],
+    };
+
+    let subdirs = ["src", "src/sub", "pkg", "gen"];
+    let names = ["a.rs", "b.rs", "c.log", "d.txt"];
+    let tokens = [
+        "ALPHA_NEEDLE_TOK",
+        "BETA_NEEDLE_TOK",
+        "GAMMA_NEEDLE_TOK",
+        "Error: timeout",
+    ];
+
+    for seed in seeds {
+        let env = TestEnv::new(&format!("sim_{seed:x}"));
+        let repo = env.path("repo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        for sub in subdirs {
+            fs::create_dir_all(repo.join(sub)).unwrap();
+        }
+        write_tree(
+            &repo,
+            &[
+                ("src/a.rs", "pub const K: &str = \"ALPHA_NEEDLE_TOK\";\n"),
+                ("src/sub/b.rs", "pub fn run() { /* BETA_NEEDLE_TOK */ }\n"),
+                ("pkg/c.log", "INFO boot\nError: timeout\n"),
+                (".gitignore", "*.tmp\n"),
+            ],
+        );
+        assert!(
+            env.run_in(&repo, &["--zrg-warm", "."]).status.success(),
+            "initial warm failed for seed {seed}"
+        );
+
+        let mut rng = Rng(seed.max(1));
+        for step in 0..20usize {
+            let op = rng.pick(5);
+            match op {
+                0 | 1 => {
+                    let sub = subdirs[rng.pick(subdirs.len())];
+                    let name = names[rng.pick(names.len())];
+                    let tok = tokens[rng.pick(tokens.len())];
+                    let body = format!(
+                        "// step {step}\n{tok}\nline_{}\n",
+                        rng.next_u64() % 97
+                    );
+                    fs::write(repo.join(sub).join(name), body).unwrap();
+                }
+                2 => {
+                    let sub = subdirs[rng.pick(subdirs.len())];
+                    let name = names[rng.pick(names.len())];
+                    let _ = fs::remove_file(repo.join(sub).join(name));
+                }
+                3 => {
+                    let rule = if step % 2 == 0 {
+                        "*.tmp\n*.log\n"
+                    } else {
+                        "*.tmp\n"
+                    };
+                    fs::write(repo.join(".gitignore"), rule).unwrap();
+                }
+                _ => {
+                    assert!(
+                        env.run_in(&repo, &["--zrg-warm", "."])
+                            .status
+                            .success()
+                    );
+                }
+            }
+
+            let pat = tokens[step % tokens.len()];
+            let got = env
+                .run_in(&repo, &["--no-watch", "--sort", "path", "-n", pat]);
+            let exp = env.run_in(
+                &repo,
+                &["--no-index", "--no-watch", "--sort", "path", "-n", pat],
+            );
+            assert_eq!(
+                got.status.code(),
+                exp.status.code(),
+                "ZRG_SIM_SEED={seed} status mismatch at step {step} (op={op}, pat={pat})"
+            );
+            assert_eq!(
+                got.stdout, exp.stdout,
+                "ZRG_SIM_SEED={seed} output mismatch at step {step} (op={op}, pat={pat})"
+            );
+
+            let got_files = env
+                .run_in(&repo, &["--no-watch", "--files", "--sort", "path"]);
+            let exp_files = env.run_in(
+                &repo,
+                &["--no-index", "--no-watch", "--files", "--sort", "path"],
+            );
+            assert_eq!(
+                got_files.stdout, exp_files.stdout,
+                "ZRG_SIM_SEED={seed} --files mismatch at step {step} (op={op})"
+            );
+        }
+    }
+}

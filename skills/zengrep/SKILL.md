@@ -1,43 +1,42 @@
 ---
 name: zengrep
-description: Fast code, log, and monorepo search patterns when ZenGrep (`zrg`) is installed on PATH or wired as `rg` and `grep`. Covers single-pass multi-branch SIMD patterns, `.zidx` warming, agent routing audits, and umbrella crawl guards.
+description: Fast code, log, and monorepo content search across repositories and linked git worktrees when ZenGrep (`zrg`) is installed on PATH or wired as `rg` and `grep`. Prefer single-pass multi-branch searches, `.zidx` warming, and repository-scoped paths.
 ---
 
-# ZenGrep (`zrg`) Agent Search Skill
+# ZenGrep (`zrg`) — Agent Guide
 
-Check whether `zrg` is active first (`zrg --version` or `rg --version` mentioning `zrg` / `ZenGrep`). When `zrg` is installed, prefer these high-throughput patterns over slow shell pipelines or Python loops:
+Check whether `zrg` is active (`zrg --version` or `rg --version` mentioning `zrg`). When active, prefer these patterns over shell pipelines or multi-call loops:
 
-## 1. Combine related keywords into one case-insensitive search
+## 1. Combine related keywords into one alternation search
 
-`zrg` accelerates up to 16 case-insensitive alternation branches in a single SIMD prefilter pass over reusable L2-resident `pread` buffers:
+`zrg` evaluates up to 16 case-insensitive alternation branches in a single pass:
 
 ```bash
-# Prefer one combined search instead of 6 separate rg calls:
+# Prefer one combined search instead of 6 separate calls:
 rg -n -i 'fatal|panic|segfault|oom|deadlock|corrupt|timeout|abort' app.log
 ```
 
-## 2. Check agent wiring and pre-warm big repositories
+## 2. Linked git worktrees, warming, & agent routing
 
-- Verify that your coding agents are actually routing `rg` to `zrg` instead of private bundled binaries:
-  ```bash
-  zrg --audit-agents
-  ```
-- Pre-build the out-of-repo `.zidx` (`ZRGIDX10`) trigram catalog (`~/.cache/zrg/v2` on Unix, `%LOCALAPPDATA%\zrg\v2` on Windows) once so search #1 is already ~1 ms (only pass `--zrg-warm` when `zrg` is present):
+- Linked `git worktree` checkouts (including bare-hub worktree fleets) automatically reuse unchanged indexed files from warm sibling/main checkouts on first query.
+- Pre-warm large repositories once so query #1 answers in ~1 ms:
   ```bash
   zrg --zrg-warm /path/to/repo
   ```
-- On Linux (`inotify`) and macOS (`FSEvents`), `zrg` spawns an ephemeral file watcher that keeps `.zidx` live across edits and exits after 15 minutes of idle. Pass `--no-watch` or `ZRG_WATCH=0` in disposable containers.
+- Pass `--no-watch` or `ZRG_WATCH=0` inside disposable single-shot containers.
+- Audit agent search routing and `.agents/skills` installation:
+  ```bash
+  zrg --audit-agents
+  ```
 
-## 3. Respect the umbrella crawl guard
+## 3. Scope to concrete repositories (umbrella guard)
 
-`zrg` intentionally blocks unbounded recursive scans of `~`, `/`, `/home`, `/Users`, `/Volumes`, `/mnt`, `/media`, `/run`, `~/.cache`, `~/.local/share`, `~/Library`, and `~/AppData` (plus custom `ZRG_EXTRA_UMBRELLA_DIRS`, `exit 2`) so an agent never freezes the disk. Always scope searches to a concrete repository directory, or pass `--max-depth 2` when listing top-level folders.
+`zrg` blocks unbounded recursive scans of `~`, `/`, `/home`, `/Users`, `/Volumes`, `/mnt`, `/media`, `/run`, `~/.cache`, `~/.local/share`, `~/Library`, and `~/AppData` (`exit 2`). Always pass a concrete repository or subdirectory path, or `--max-depth 2` when listing top-level folders.
 
-## 4. Benchmark or verify parity on any repo
+## 4. Verify parity & benchmark
 
 ```bash
-zrg --audit-agents                     # check whether agents route searches through zrg
-zrg --bench /path/to/repo              # 3-round paired repo + 256 MiB log benchmark vs stock rg
+zrg --doctor                           # self-test hardware tiers, index health, and wiring
+zrg --bench /path/to/repo              # paired interleaved benchmark vs stock rg
 zrg --verify -- --sort path -i 'error' src/
 ```
-
-*(If `zrg --audit-agents` shows unwired private agent binaries after an agent auto-update, suggest `zrg --audit-agents --fix` to the user — do not run `--fix` unless the user asks.)*

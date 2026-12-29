@@ -458,7 +458,8 @@ fn resolve_verified_worktree_dirs(
         || ignore::gitignore::has_sticky_or_world_writable_ancestor(
             &common_gitdir,
         )
-        || common_gitdir.file_name() != Some(std::ffi::OsStr::new(".git"))
+        || (common_gitdir.file_name() != Some(std::ffi::OsStr::new(".git"))
+            && !common_gitdir.join("HEAD").is_file())
         || wt_gitdir.parent()
             != Some(common_gitdir.join("worktrees").as_path())
     {
@@ -872,14 +873,6 @@ pub(super) fn resolve_linked_worktree(
         use std::os::unix::fs::MetadataExt;
         let (wt_gitdir, common_gitdir) =
             resolve_verified_worktree_dirs(canon_root)?;
-        let main_root = common_gitdir.parent()?.to_path_buf();
-        if main_root == canon_root
-            || crate::safety_guard::is_umbrella_dir(&main_root)
-            || fs::canonicalize(main_root.join(".git")).ok().as_deref()
-                != Some(common_gitdir.as_path())
-        {
-            return None;
-        }
         if let Some((cfg_txt, _, _)) = read_bounded_owner_regular_string(
             &common_gitdir.join("config"),
             64 * 1024,
@@ -889,9 +882,75 @@ pub(super) fn resolve_linked_worktree(
                 return None;
             }
         }
-        let (main_git_index, wt_git_index) =
-            (common_gitdir.join("index"), wt_gitdir.join("index"));
         let euid = unsafe { libc::geteuid() };
+        let candidate_main = common_gitdir.parent().and_then(|mr| {
+            let mr_pb = mr.to_path_buf();
+            (mr_pb != canon_root
+                && !crate::safety_guard::is_umbrella_dir(&mr_pb)
+                && common_gitdir.join("index").is_file()
+                && fs::canonicalize(mr_pb.join(".git")).ok().as_deref()
+                    == Some(common_gitdir.as_path()))
+            .then(|| (mr_pb, common_gitdir.join("index")))
+        });
+        let (main_root, main_git_index) = match candidate_main {
+            Some(pair) => pair,
+            None => {
+                // Bare-hub worktrees (`hub.git/worktrees/<name>`): seed from any sibling worktree
+                // under `common_gitdir/worktrees` that already has a warm `.zidx` on disk!
+                let wts_dir = common_gitdir.join("worktrees");
+                let rd = fs::read_dir(&wts_dir).ok()?;
+                let mut found = None;
+                for ent in rd.flatten().take(64) {
+                    let Ok(sib_gd) = fs::canonicalize(ent.path()) else {
+                        continue;
+                    };
+                    if sib_gd == wt_gitdir {
+                        continue;
+                    }
+                    let Ok(sib_meta) = fs::symlink_metadata(&sib_gd) else {
+                        continue;
+                    };
+                    if !sib_meta.is_dir()
+                        || sib_meta.uid() != euid
+                        || (sib_meta.mode() & 0o1022) != 0
+                    {
+                        continue;
+                    }
+                    let Some((gd_txt, _, _)) =
+                        read_bounded_owner_regular_string(
+                            &sib_gd.join("gitdir"),
+                            4096,
+                        )
+                    else {
+                        continue;
+                    };
+                    let sib_dot_git =
+                        resolve_rel_or_abs(&sib_gd, Path::new(gd_txt.trim()));
+                    let Some(sib_root_raw) = sib_dot_git.parent() else {
+                        continue;
+                    };
+                    let Ok(sib_root) = fs::canonicalize(sib_root_raw) else {
+                        continue;
+                    };
+                    if sib_root == canon_root
+                        || crate::safety_guard::is_umbrella_dir(&sib_root)
+                    {
+                        continue;
+                    }
+                    if resolve_verified_worktree_dirs(&sib_root)
+                        != Some((sib_gd.clone(), common_gitdir.clone()))
+                    {
+                        continue;
+                    }
+                    if super::index_file_path(&sib_root).is_file() {
+                        found = Some((sib_root, sib_gd.join("index")));
+                        break;
+                    }
+                }
+                found?
+            }
+        };
+        let wt_git_index = wt_gitdir.join("index");
         for p in [&main_git_index, &wt_git_index] {
             let m = fs::symlink_metadata(p).ok()?;
             if m.file_type().is_symlink()
