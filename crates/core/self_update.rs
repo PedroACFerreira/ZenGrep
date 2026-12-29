@@ -53,17 +53,22 @@ fn zrg_config_dir() -> Option<PathBuf> {
 
 fn zrg_cache_root() -> Option<PathBuf> {
     if let Some(ov) = crate::proc_shared::env_non_empty_path("ZRG_CACHE_DIR")
-        .filter(|p| p.is_absolute())
+        .filter(|p| {
+            p.is_absolute() && !crate::proc_shared::is_ram_tmpfs_path(p)
+        })
     {
         return Some(ov);
     }
     #[cfg(windows)]
     if let Some(ld) = crate::proc_shared::env_non_empty_path("LOCALAPPDATA")
-        .filter(|p| p.is_absolute())
+        .filter(|p| {
+            p.is_absolute() && !crate::proc_shared::is_ram_tmpfs_path(p)
+        })
     {
         return Some(ld.join("zrg"));
     }
     crate::proc_shared::xdg_or_home_dir("XDG_CACHE_HOME", ".cache")
+        .filter(|p| !crate::proc_shared::is_ram_tmpfs_path(p))
         .map(|d| d.join("zrg"))
 }
 
@@ -259,12 +264,7 @@ pub(crate) fn maybe_spawn_background_autoupdate() {
     if is_package_managed_binary(&canon) {
         return;
     }
-    let s = canon.to_string_lossy();
-    if s.contains("/target/debug/")
-        || s.contains("/target/release/")
-        || s.contains("\\target\\debug\\")
-        || s.contains("\\target\\release\\")
-    {
+    if crate::agent_tools::is_ephemeral_build_path(&canon) {
         return;
     }
     let (Some(stamp), Some(lock)) =

@@ -63,8 +63,8 @@ fn detect_prog_and_argv0() -> (&'static str, OsString) {
 }
 
 fn is_telemetry_enabled() -> bool {
-    if let Some(v) = env::var_os("ZRG_TELEMETRY") {
-        return v == "1" || v.eq_ignore_ascii_case("true");
+    if let Some(on) = proc_shared::env_bool_flag("ZRG_TELEMETRY") {
+        return on;
     }
     static FILE_OPT_IN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
     match FILE_OPT_IN.load(std::sync::atomic::Ordering::Relaxed) {
@@ -281,6 +281,29 @@ mod win_stdio {
 }
 
 #[cfg(unix)]
+fn stdout_open_path() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        let mut buf = [0u8; libc::PATH_MAX as usize];
+        if libc::fcntl(libc::STDOUT_FILENO, libc::F_GETPATH, buf.as_mut_ptr()) == 0 {
+            let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            if len > 0 {
+                use std::os::unix::ffi::OsStrExt;
+                let p = PathBuf::from(OsStr::from_bytes(&buf[..len]));
+                return p.is_absolute().then_some(p);
+            }
+        }
+        None
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        fs::read_link("/proc/self/fd/1").ok().filter(|op| {
+            op.is_absolute() && !op.as_os_str().as_encoded_bytes().ends_with(b" (deleted)")
+        })
+    }
+}
+
+#[cfg(unix)]
 fn check_stdout_collision(
     paths: &[String],
     cached_mds: &[Option<Result<fs::Metadata, ()>>],
@@ -321,12 +344,8 @@ fn check_stdout_collision(
             if recursive && md.is_dir() && (follow_symlinks || md.dev() == out_dev) {
                 let proven_outside = !follow_symlinks
                     && out_st.st_nlink == 1
-                    && fs::read_link("/proc/self/fd/1")
-                        .ok()
-                        .filter(|op| {
-                            op.is_absolute()
-                                && !op.as_os_str().as_encoded_bytes().ends_with(b" (deleted)")
-                        })
+                    && stdout_open_path()
+                        .and_then(|op| fs::canonicalize(op).ok())
                         .zip(fs::canonicalize(p).ok())
                         .is_some_and(|(op, dc)| !op.starts_with(&dc));
                 if !proven_outside {
@@ -664,7 +683,7 @@ impl GrepOpts {
             OptAction::ExcludeDir => {
                 let trimmed = v.trim_matches('/');
                 if v.starts_with('/')
-                    || v.contains(['{', '}', '!'])
+                    || v.contains(['{', '}', '!', '\\'])
                     || regex_xlate::has_unclosed_glob_bracket(v)
                     || trimmed.contains('/')
                 {
@@ -830,10 +849,7 @@ fn translate_to_zrg_with(
             opts.files_without_match && opts.max_count.as_deref() == Some("0"),
             "files_without_match_m0",
         ),
-        (
-            opts.files_without_match && opts.null_data && !opts.null_path,
-            "files_without_match_null_data",
-        ),
+        (opts.files_without_match && opts.null_data, "files_without_match_null_data"),
         (
             opts.only_matching && opts.invert_match && !opts.files_without_match,
             "only_matching_invert",
@@ -925,10 +941,9 @@ fn translate_to_zrg_with(
 
     let gnu_only_on_macos =
         cfg!(target_os = "macos") && (flavor == RegexFlavor::Pcre2 || opts.null_data);
-    if check_stdio && !opts.recursive && !force_zrg && !is_telemetry_enabled() && !gnu_only_on_macos
-    {
+    if check_stdio && !opts.recursive && !force_zrg && !gnu_only_on_macos {
         if implicit_stdin {
-            if stdin_remaining().is_some_and(|rem| rem < 262_144) {
+            if stdin_remaining().is_some_and(|rem| rem < 262_144) && !is_telemetry_enabled() {
                 return Err(Some("small_input"));
             }
         } else if (1..=8).contains(&raw_paths.len()) && !raw_paths.iter().any(|p| p == "-") {
@@ -962,7 +977,7 @@ fn translate_to_zrg_with(
                     }
                 }
             }
-            if all_reg && total_bytes > 0 && total_bytes < limit {
+            if all_reg && total_bytes > 0 && total_bytes < limit && !is_telemetry_enabled() {
                 return Err(Some("small_input"));
             }
         }
@@ -1112,15 +1127,22 @@ fn translate_to_zrg_with(
         // delegating those patterns guarantees exact parity with whichever host GNU grep is installed.
         bail_if!(
             opts.patterns.iter().any(|p| {
+                let has_inline_ascii_toggle = p.match_indices("(?").any(|(idx, _)| {
+                    let tail = &p.as_bytes()[idx + 2..];
+                    let end = tail.iter().position(|&c| matches!(c, b')' | b':')).unwrap_or(0);
+                    end > 0
+                        && tail[..end]
+                            .iter()
+                            .all(|&c| c.is_ascii_alphabetic() || c == b'-' || c == b'^')
+                        && tail[..end].contains(&b'a')
+                });
                 p.contains("(*UCP)")
                     || p.contains("(*CR)")
                     || p.contains("(*CRLF)")
                     || p.contains("(*ANYCRLF)")
                     || p.contains("(*ANY)")
                     || p.contains("(*NUL)")
-                    || p.contains("(?a")
-                    || p.contains("(?-a")
-                    || p.contains("-a)")
+                    || has_inline_ascii_toggle
                     || (!is_c_locale
                         && [
                             r"\w",
@@ -1131,6 +1153,9 @@ fn translate_to_zrg_with(
                             r"\S",
                             "[[:digit:]]",
                             "[[:xdigit:]]",
+                            "[[:<:]]",
+                            "[[:>:]]",
+                            "[[:word:]]",
                         ]
                         .iter()
                         .any(|esc| p.contains(esc)))

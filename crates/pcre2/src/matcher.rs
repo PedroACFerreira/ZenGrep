@@ -1088,8 +1088,40 @@ fn pcre2_pattern_is_single_line_safe(pat: &str) -> bool {
                     return false;
                 }
                 if b.get(i + 1) == Some(&b'?') {
-                    if b.get(i + 2) == Some(&b':') {
+                    let rest = &b[i + 2..];
+                    if rest.starts_with(b":") || rest.starts_with(b">") {
                         i += 3;
+                        continue;
+                    }
+                    if rest.starts_with(b"P<")
+                        || (rest.starts_with(b"<")
+                            && !rest.starts_with(b"<=")
+                            && !rest.starts_with(b"<!"))
+                        || rest.starts_with(b"'")
+                    {
+                        let off = if rest.starts_with(b"P<") { 2 } else { 1 };
+                        let close =
+                            if rest.starts_with(b"'") { b'\'' } else { b'>' };
+                        let Some(rel) =
+                            rest[off..].iter().position(|&c| c == close)
+                        else {
+                            return false;
+                        };
+                        i += 2 + off + rel + 1;
+                        continue;
+                    }
+                    // Inline caseless toggles `(?i)`, `(?-i)`, `(?i:...`, `(?-i:...` cannot match `\n`.
+                    let flag_end = rest
+                        .iter()
+                        .position(|&c| matches!(c, b')' | b':'))
+                        .filter(|&end| {
+                            end > 0
+                                && rest[..end]
+                                    .iter()
+                                    .all(|&c| matches!(c, b'i' | b'-'))
+                        });
+                    if let Some(end) = flag_end {
+                        i += 2 + end + 1;
                         continue;
                     }
                     return false;

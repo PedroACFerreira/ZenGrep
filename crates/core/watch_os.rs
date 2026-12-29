@@ -40,6 +40,7 @@ use std::collections::HashMap;
 
 #[cfg(target_os = "linux")]
 const DIR_MASK: u32 = libc::IN_MODIFY
+    | libc::IN_CLOSE_WRITE
     | libc::IN_ATTRIB
     | libc::IN_MOVED_FROM
     | libc::IN_MOVED_TO
@@ -48,7 +49,8 @@ const DIR_MASK: u32 = libc::IN_MODIFY
     | libc::IN_DELETE_SELF
     | libc::IN_MOVE_SELF;
 #[cfg(target_os = "linux")]
-const CACHE_MASK: u32 = DIR_MASK & !(libc::IN_MODIFY | libc::IN_ATTRIB);
+const CACHE_MASK: u32 =
+    DIR_MASK & !(libc::IN_MODIFY | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB);
 
 #[cfg(target_os = "linux")]
 #[derive(Clone, Copy)]

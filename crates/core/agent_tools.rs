@@ -1423,7 +1423,7 @@ fn repair_claude_settings(
     Ok(true)
 }
 
-fn is_ephemeral_build_path(p: &Path) -> bool {
+pub(crate) fn is_ephemeral_build_path(p: &Path) -> bool {
     let s = p.to_string_lossy();
     [
         "/target/debug/",
@@ -1701,10 +1701,16 @@ fn replace_with_backup(src_bak: &Path, dest: &Path) -> bool {
             dest,
             &format!(".zrg-old.{}", std::process::id()),
         );
-        let _ = fs::rename(dest, &old);
-        let ok = fs::rename(src_bak, dest).is_ok();
         let _ = fs::remove_file(&old);
-        return ok;
+        if fs::rename(dest, &old).is_err() {
+            return false;
+        }
+        if fs::rename(src_bak, dest).is_ok() {
+            let _ = fs::remove_file(&old);
+            return true;
+        }
+        let _ = fs::rename(&old, dest);
+        return false;
     }
     fs::rename(src_bak, dest).is_ok()
 }

@@ -2925,3 +2925,24 @@ fn worktree_and_concurrent_updates_match_no_index_oracle_across_seeded_schedules
         }
     }
 }
+
+#[cfg(feature = "pcre2")]
+#[test]
+fn pcre2_comment_unbalanced_parens_never_hides_indexed_match() {
+    let env = TestEnv::new("pcre2_comment_idx");
+    let repo = env.path("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_stub(&repo);
+    for i in 0..24 {
+        fs::write(repo.join(format!("filler_{i:02}.txt")), "unrelatedalpha\n")
+            .unwrap();
+    }
+    fs::write(repo.join("hit.txt"), "foo\n").unwrap();
+    assert!(env.run_in(&repo, &["--zrg-warm", "."]).status.success());
+    let pat = "(?#[)foo|(bar])bazqux";
+    let got = env.run_in(&repo, &["--no-watch", "-P", "-l", pat]);
+    let exp =
+        env.run_in(&repo, &["--no-index", "--no-watch", "-P", "-l", pat]);
+    assert_eq!(got.status.code(), Some(0), "{got:?}");
+    assert_eq!(got.stdout, exp.stdout);
+}

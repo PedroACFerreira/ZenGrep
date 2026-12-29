@@ -40,14 +40,16 @@ pub(crate) fn which_all_in(
     let with_exe = (cfg!(windows) && !bin_name.ends_with(".exe"))
         .then(|| format!("{bin_name}.exe"));
     for dir in env::split_paths(path_os).filter(|d| d.is_absolute()) {
-        let cand = dir.join(bin_name);
-        if is_executable_file(&cand) {
-            out.push(cand);
-        } else if let Some(ref exe_name) = with_exe {
+        if let Some(ref exe_name) = with_exe {
             let cand_exe = dir.join(exe_name);
             if is_executable_file(&cand_exe) {
                 out.push(cand_exe);
+                continue;
             }
+        }
+        let cand = dir.join(bin_name);
+        if is_executable_file(&cand) {
+            out.push(cand);
         }
     }
     out

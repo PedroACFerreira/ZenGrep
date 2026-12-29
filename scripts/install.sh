@@ -429,14 +429,17 @@ PY
 # Appends to the caller's `cands` the private `rg` of every npm-installed Codex CLI: for each `codex` on PATH,
 # whatever sits in a `node_modules` above its real location.
 add_npm_codex_rgs() {
-  local cli link dir
+  local cli link dir _hops
   while IFS= read -r cli; do
     [[ "$cli" == /* ]] || continue
-    while [[ -L "$cli" ]]; do
+    _hops=0
+    while [[ -L "$cli" && "$_hops" -lt 40 ]]; do
       link="$(readlink "$cli")" || break
       [[ "$link" == /* ]] || link="$(dirname "$cli")/$link"
       cli="$link"
+      _hops=$((_hops + 1))
     done
+    [[ ! -L "$cli" ]] || continue
     dir="$(cd "$(dirname "$cli")" 2>/dev/null && pwd -P)" || continue
     while [[ "$dir" == /?* ]]; do
       cands+=("$dir/node_modules/@openai"/codex-*/vendor/*/codex-path/"rg${EXE_EXT}"); dir="${dir%/*}"
@@ -850,13 +853,13 @@ select_release_archive() {
   for tgt in "$@"; do
     [[ -n "$tgt" ]] || continue
     name="$(awk -v tgt="$tgt" '
-      { n = $2; sub(/\r$/, "", n); if (n ~ ("^zengrep-[^-]*-" tgt "\\.(tar\\.gz|zip)$")) { print n; exit } }
+      { n = $2; sub(/\r$/, "", n); sub(/^\*/, "", n); if (n ~ ("^zengrep-[0-9A-Za-z.+-]+-" tgt "\\.(tar\\.gz|zip)$")) { print n; exit } }
     ' "$sums" 2>/dev/null || true)"
     [[ -z "$name" ]] || { printf '%s' "$name"; return 0; }
   done
 }
 sha256_line_for() {
-  awk -v f="$2" '{ n = $2; sub(/\r$/, "", n); if (n == f) { sub(/\r$/, ""); print; exit } }' "$1"
+  awk -v f="$2" '{ n = $2; sub(/\r$/, "", n); sub(/^\*/, "", n); if (n == f) { print $1 "  " f; exit } }' "$1"
 }
 
 if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
@@ -949,8 +952,8 @@ elif [[ -n "$ROOT_DIR" ]] && is_zengrep_cargo_toml "$ROOT_DIR/Cargo.toml"; then
     _CARGO_MSG_LOG="$SCRATCH_DIR/cargo-build-artifacts.$$.jsonl"
     (cd "$ROOT_DIR" && TMPDIR="$SCRATCH_DIR" PCRE2_SYS_STATIC="${PCRE2_SYS_STATIC:-1}" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build --target-dir "$BUILD_TARGET_DIR" --message-format=json-render-diagnostics ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --profile release-lto --bin zrg ${FEATURES_ARGS[@]+"${FEATURES_ARGS[@]}"} >"$_CARGO_MSG_LOG" && \
       TMPDIR="$SCRATCH_DIR" PCRE2_SYS_STATIC="${PCRE2_SYS_STATIC:-1}" RUSTFLAGS="$EXTRA_RUSTFLAGS" cargo build --target-dir "$BUILD_TARGET_DIR" --message-format=json-render-diagnostics ${LOCKED_ARGS[@]+"${LOCKED_ARGS[@]}"} --profile release-lto -p zrg-grep-shim --bin zrg-grep-shim ${SHIM_FEATURES_ARGS[@]+"${SHIM_FEATURES_ARGS[@]}"} >>"$_CARGO_MSG_LOG")
-    ZRG_SRC_BIN="$(grep '"reason":"compiler-artifact"' "$_CARGO_MSG_LOG" 2>/dev/null | grep '"kind":\["bin"\]' | grep '"name":"zrg"' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1 || true)"
-    SHIM_SRC_BIN="$(grep '"reason":"compiler-artifact"' "$_CARGO_MSG_LOG" 2>/dev/null | grep '"kind":\["bin"\]' | grep '"name":"zrg-grep-shim"' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1 || true)"
+    ZRG_SRC_BIN="$("$SYS_GREP" '"reason":"compiler-artifact"' "$_CARGO_MSG_LOG" 2>/dev/null | "$SYS_GREP" '"kind":\["bin"\]' | "$SYS_GREP" '"name":"zrg"' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1 || true)"
+    SHIM_SRC_BIN="$("$SYS_GREP" '"reason":"compiler-artifact"' "$_CARGO_MSG_LOG" 2>/dev/null | "$SYS_GREP" '"kind":\["bin"\]' | "$SYS_GREP" '"name":"zrg-grep-shim"' | sed -n 's/.*"executable":"\([^"]*\)".*/\1/p' | tail -n 1 || true)"
     rm -f "$_CARGO_MSG_LOG"
     [[ -n "$ZRG_SRC_BIN" ]] || ZRG_SRC_BIN="$BUILD_PROFILE_DIR/zrg${EXE_EXT}"
     [[ -n "$SHIM_SRC_BIN" ]] || SHIM_SRC_BIN="$BUILD_PROFILE_DIR/zrg-grep-shim${EXE_EXT}"
@@ -1093,7 +1096,11 @@ if [[ "$AGENTS" != "none" && ( "$MODE" == "rg-alias" || "$MODE" == "full" ) && -
     if [[ "$DRY_RUN" -eq 1 ]]; then
       echo "  -> [dry-run] install $_sdir/SKILL.md"
     else
-      mkdir -p "$_sdir" 2>/dev/null && write_safe_file 0644 "$_sdir/SKILL.md" < "$ROOT_DIR/skills/zengrep/SKILL.md" || true
+      mkdir -p "$_sdir" 2>/dev/null || true
+      if [[ -f "$_sdir/SKILL.md" && ! -L "$_sdir/SKILL.md" && ! -e "$_sdir/SKILL.md.zrg-bak" ]] && ! cmp -s "$_sdir/SKILL.md" "$ROOT_DIR/skills/zengrep/SKILL.md"; then
+        cp -p "$_sdir/SKILL.md" "$_sdir/SKILL.md.zrg-bak" 2>/dev/null || true
+      fi
+      write_safe_file 0644 "$_sdir/SKILL.md" < "$ROOT_DIR/skills/zengrep/SKILL.md" || true
     fi
   done
 fi

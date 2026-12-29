@@ -130,7 +130,11 @@ fn run_piped(prog: &Path, path: &str, args: &[&str], input: &[u8]) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
-    child.stdin.take().unwrap().write_all(input).unwrap();
+    if let Err(e) = child.stdin.take().unwrap().write_all(input)
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        panic!("stdin write failed: {e}");
+    }
     child.wait_with_output().unwrap()
 }
 
@@ -1862,6 +1866,8 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
     {
         for (args, input, force) in [
             (&["-Po", "[[:>:]]"][..], &b"alpha beta\n"[..], false),
+            (&["-Po", r"\Q\E"][..], &b"foo\n"[..], false),
+            (&["-L", "-z", "-Z", "alpha"][..], &b"beta\0"[..], false),
             (&["-Pw", "(?x) alpha # trailing"][..], &b"alpha\n"[..], true),
             (&["-Pw", r"\Qalpha+"][..], &b"alpha+\n"[..], true),
             (&["-P", "(*ANYCRLF)hit$"][..], &b"hit\r\n"[..], false),
@@ -1879,7 +1885,11 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
                     cmd.env("ZRG_FORCE_SHIM_ZRG", "1");
                 }
                 let mut ch = cmd.spawn().unwrap();
-                ch.stdin.take().unwrap().write_all(input).unwrap();
+                if let Err(e) = ch.stdin.take().unwrap().write_all(input)
+                    && e.kind() != std::io::ErrorKind::BrokenPipe
+                {
+                    panic!("stdin write failed: {e}");
+                }
                 ch.wait_with_output().unwrap()
             };
             let got = run_p(&lay.grep, force);
@@ -1894,4 +1904,29 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
             }
         }
     }
+
+    // `--exclude-dir='a\/'` must not strip `/` and `\` to exclude directory `a`.
+    let sub_a = dir.path().join("esc_dir_case/a");
+    fs::create_dir_all(&sub_a).unwrap();
+    fs::write(sub_a.join("f.txt"), b"hit\n").unwrap();
+    assert_same(
+        &run_prog_lc(
+            &lay.grep,
+            Some(dir.path()),
+            &lay.path,
+            "C.UTF-8",
+            false,
+            &["-r", r"--exclude-dir=a\/", "hit", "esc_dir_case"],
+        ),
+        &run_prog_lc(
+            &lay.sys,
+            Some(dir.path()),
+            &lay.path,
+            "C.UTF-8",
+            false,
+            &["-r", r"--exclude-dir=a\/", "hit", "esc_dir_case"],
+        ),
+        true,
+        "--exclude-dir=a\\/",
+    );
 }

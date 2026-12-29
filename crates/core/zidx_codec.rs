@@ -1618,8 +1618,8 @@ mod pcre2_plan {
                         continue;
                     }
                     let rest = &pat[i + 2..];
-                    if rest.starts_with('#') {
-                        i = find_group_close(pat, i + 2)? + 1;
+                    if let Some(after_hash) = rest.strip_prefix('#') {
+                        i += 3 + after_hash.find(')')? + 1;
                     } else if rest.starts_with(['>', '|', ':']) {
                         ci_stack.push(cur_ci);
                         out.push_str("(?:");

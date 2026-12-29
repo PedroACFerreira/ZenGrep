@@ -608,8 +608,8 @@ pub(crate) fn posix_to_rust_regex(
 pub(crate) fn pattern_may_match_empty(pat: &str) -> bool {
     const EMPTY_TOKENS: &[&str] = &[
         "{0", "{,", r"\{0", r"\{,", "()", r"\(\)", r"\b", r"\B", r"\<", r"\>", "[[:<:]]",
-        "[[:>:]]", r"\`", r"\'", r"\A", r"\Z", r"\z", r"\G", r"\K", "(?=", "(?!", "(?<=", "(?<!",
-        r"\|", "(|", "|)", "||",
+        "[[:>:]]", r"\`", r"\'", r"\A", r"\Z", r"\z", r"\G", r"\K", r"\Q", "(?=", "(?!", "(?<=",
+        "(?<!", r"\|", "(|", "|)", "||",
     ];
     pat.is_empty()
         || pat.starts_with('|')

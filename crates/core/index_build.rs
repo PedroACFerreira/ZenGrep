@@ -371,14 +371,18 @@ impl ExtractWorkerState {
         if self.file_buf.len() < target_len {
             self.file_buf.resize(target_len, 0);
         }
+        let now_before = current_vfs_coarse_time();
         let file_buf = &mut self.file_buf[..target_len];
         let n_read = read_at_full(&f, file_buf, 0).ok();
         let post_ok = StatStamp::from_file(&f) == Some(item.stamp);
         drop(f);
+        let coarse_fs_stamp = item.stamp.mtime_nsec % 10_000_000 == 0
+            && item.stamp.ctime_nsec % 10_000_000 == 0;
         let ts_racy = |sec: i64, nsec: i64, now_s: i64, now_ns: i64| {
-            (sec, nsec) >= (now_s, now_ns) || (nsec == 0 && sec >= now_s)
+            (sec, nsec) >= (now_s, now_ns)
+                || (coarse_fs_stamp && sec >= now_s.saturating_sub(1))
         };
-        let racy = current_vfs_coarse_time().is_some_and(|(now_s, now_ns)| {
+        let racy = now_before.is_some_and(|(now_s, now_ns)| {
             ts_racy(item.stamp.mtime_sec, item.stamp.mtime_nsec, now_s, now_ns)
                 || ts_racy(
                     item.stamp.ctime_sec,
