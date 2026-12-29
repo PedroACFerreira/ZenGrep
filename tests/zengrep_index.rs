@@ -2374,7 +2374,10 @@ fn non_utf8_filename_telemetry_parity_and_heal() {
         ],
     );
     let bad_path = repo.join(OsStr::from_bytes(b"nonutf8_\xff.txt"));
-    fs::write(&bad_path, b"NONUTF8_PARITY_TOK in raw path\n").unwrap();
+    if fs::write(&bad_path, b"NONUTF8_PARITY_TOK in raw path\n").is_err() {
+        // APFS on macOS rejects non-UTF-8 directory entries with `EILSEQ`.
+        return;
+    }
 
     assert!(
         env.run_in(&repo, &["--no-watch", "--zrg-warm", "."]).status.success()

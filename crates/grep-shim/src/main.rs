@@ -1090,6 +1090,10 @@ fn translate_to_zrg_with(
             opts.patterns.len() > 1 || opts.patterns.iter().any(|p| p.contains('\n')),
             Some("pcre2_multi_pattern")
         );
+        // GNU grep 3.11 (compiled without default `PCRE2_UCP`) and GNU grep 3.12 (compiled with
+        // `PCRE2_UCP | PCRE2_EXTRA_ASCII_BSD`) disagree on whether `(*UCP)\d` matches non-ASCII
+        // digits; delegating `(*UCP)` matches whichever host GNU grep is installed.
+        bail_if!(opts.patterns.iter().any(|p| p.contains("(*UCP)")), Some("pcre2_ucp_verb"));
     } else if opts.patterns.iter().any(|p| p.contains('\n')) {
         opts.patterns =
             opts.patterns.iter().flat_map(|p| p.split('\n').map(str::to_owned)).collect();
@@ -1343,12 +1347,12 @@ fn translate_to_zrg_with(
     })
 }
 
-fn run_files_without_match(
+fn run_files_without_match<R>(
     mut cmd: Command,
     tx: &TranslatedZrg,
     argv0: &OsStr,
-    on_fail: impl FnOnce() -> !,
-) -> ! {
+    on_fail: impl FnOnce() -> R,
+) -> R {
     let mut c_args = Vec::with_capacity(tx.args.len() + 6);
     let mut k = 0;
     while k < tx.args.len() {
@@ -1399,7 +1403,7 @@ fn run_files_without_match(
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(_) => on_fail(),
+        Err(_) => return on_fail(),
     };
     let sep = if tx.null_path { b'\0' } else { b'\n' };
     if let Some(mut rd) = child.stdout.take() {
@@ -1544,7 +1548,7 @@ fn main() {
         set_opt_env(&mut cmd, key, on.then_some("1"));
     }
     if tx.files_without_match {
-        run_files_without_match(cmd, &tx, &argv0, || delegate(Some("zrg_exec_err")))
+        return run_files_without_match(cmd, &tx, &argv0, || delegate(Some("zrg_exec_err")));
     }
     cmd.args(&tx.args);
     run_cmd_or(cmd, &zrg_bin, || delegate(Some("zrg_exec_err")))

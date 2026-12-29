@@ -2036,7 +2036,9 @@ rgtest!(r_zrg_slicer_nul_in_walked_files, |dir: Dir, _| {
     }
     // The NUL shares a read buffer with the match, which hides the match.
     assert_eq!(run(&["-l", "--no-mmap"], "near.bin"), (1, vec![]));
-    // A memory map only looks for NUL near the start and in matched lines.
+    // A memory map only looks for NUL near the start and in matched lines
+    // (macOS intentionally disables file `mmap` in `grep-searcher`).
+    #[cfg(not(target_os = "macos"))]
     assert_eq!(
         run(&["-c", "--mmap"], "after.bin"),
         (0, b"./after.bin:1\n".to_vec())

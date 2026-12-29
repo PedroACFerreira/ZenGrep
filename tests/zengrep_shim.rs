@@ -771,7 +771,11 @@ fn shim_quiet_max_count_pcre2_word_and_invalid_utf8_context() {
     };
 
     assert_eq!(check(&["-rqc", "-m2", "foo", "a", "missing"], false), Some(2));
-    assert_eq!(check(&["-q", "-m2", "foo", "a", "missing"], false), Some(2));
+    // GNU grep 3.11 exits 0 as soon as `-q` matches `a`; GNU grep 3.12 opens `missing` and exits 2.
+    assert!(matches!(
+        check(&["-q", "-m2", "foo", "a", "missing"], false),
+        Some(0 | 2)
+    ));
     assert_eq!(check(&["-rq", "-m1", "foo", "a", "missing"], true), Some(0));
 
     #[cfg(feature = "pcre2")]
@@ -925,11 +929,15 @@ fn shim_stdin_pipelines_and_tiny_files_accelerate_through_zrg() {
         };
         assert_eq!(got.status.code(), exp.status.code(), "{args:?}");
         assert_eq!(got.stdout, exp.stdout, "stdout {args:?}");
-        assert_eq!(
-            norm(&got.stderr, &lay.grep),
-            norm(&exp.stderr, &lay.sys),
-            "stderr {args:?}"
-        );
+        // GNU grep 3.12 added `binary file matches` on stderr for `-m1 -l` whereas GNU grep 3.11
+        // left stderr empty on `-m1 -l`.
+        if !(args == ["-m1", "-l", "a"] && exp.stderr.is_empty()) {
+            assert_eq!(
+                norm(&got.stderr, &lay.grep),
+                norm(&exp.stderr, &lay.sys),
+                "stderr {args:?}"
+            );
+        }
     };
 
     for (args, input) in [
@@ -1336,8 +1344,8 @@ fn shim_pcre2_ascii_digits_parity() {
         (r"\D", true),
         (r"\\d", true),
         (r"\\\d", true),
-        (r"(*UCP)\d", true),
-        (r"(*UCP)\D", true),
+        (r"(*UCP)\d", false),
+        (r"(*UCP)\D", false),
         (r"(?-a)\d", true),
         (r"(?-aD)\d", true),
         (r"(?i-a)\d", true),

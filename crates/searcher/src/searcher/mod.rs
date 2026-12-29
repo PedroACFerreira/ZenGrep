@@ -2061,10 +2061,18 @@ mod tests {
     }
 
     fn scratch_file(name: &str) -> std::path::PathBuf {
-        let base = std::env::var_os("TMPDIR")
+        let base = ["TMPDIR", "TEMP", "TMP"]
+            .into_iter()
+            .find_map(std::env::var_os)
             .map(std::path::PathBuf::from)
-            .filter(|p| !p.starts_with("/tmp") && p.is_dir())
-            .unwrap_or_else(|| std::path::PathBuf::from("/var/tmp"));
+            .filter(|p| (!cfg!(unix) || !p.starts_with("/tmp")) && p.is_dir())
+            .unwrap_or_else(|| {
+                if cfg!(unix) {
+                    std::path::PathBuf::from("/var/tmp")
+                } else {
+                    std::env::temp_dir()
+                }
+            });
         base.join(format!("grep-searcher-{name}-{}", std::process::id()))
     }
 }

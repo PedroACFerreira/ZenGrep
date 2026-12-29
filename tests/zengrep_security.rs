@@ -1336,8 +1336,13 @@ fn unwire_agents_no_python_bashrc_timeout_and_zenfind_isolation() {
     let shim = ensure_shim(&env.zrg);
     let (fake_bin, fixture) = (env.path("fake-bin-u"), env.path("fixture-u"));
     fs::create_dir_all(&fake_bin).unwrap();
+    let os_suffix = if cfg!(target_os = "macos") {
+        "apple-darwin"
+    } else {
+        "unknown-linux-musl"
+    };
     let archive =
-        format!("zengrep-1.0.0-{}-unknown-linux-musl", std::env::consts::ARCH);
+        format!("zengrep-1.0.0-{}-{os_suffix}", std::env::consts::ARCH);
     fs::create_dir_all(fixture.join(&archive)).unwrap();
     fs::copy(&env.zrg, fixture.join(&archive).join("zrg")).unwrap();
     fs::copy(&shim, fixture.join(&archive).join("zrg-grep-shim")).unwrap();
@@ -1353,7 +1358,15 @@ fn unwire_agents_no_python_bashrc_timeout_and_zenfind_isolation() {
         .arg(format!("{archive}.tar.gz"))
         .current_dir(&fixture)
         .output()
-        .unwrap()
+        .ok()
+        .filter(|o| o.status.success())
+        .unwrap_or_else(|| {
+            Command::new("shasum")
+                .args(["-a", "256", &format!("{archive}.tar.gz")])
+                .current_dir(&fixture)
+                .output()
+                .unwrap()
+        })
         .stdout;
     fs::write(fixture.join("SHA256SUMS"), sums).unwrap();
     fs::write(
@@ -1658,7 +1671,10 @@ fn npm_codex_wiring_dedup_and_stock_safe_unwire() {
         fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
     };
     let read = |p: &Path| fs::read_to_string(p).unwrap_or_default();
-    let is_wired = |p: &Path| fs::canonicalize(p).unwrap() == bin.join("zrg");
+    let is_wired = |p: &Path| {
+        fs::canonicalize(p).unwrap()
+            == fs::canonicalize(bin.join("zrg")).unwrap()
+    };
     let siblings = |p: &Path| {
         let mut names: Vec<String> = fs::read_dir(p.parent().unwrap())
             .unwrap()
