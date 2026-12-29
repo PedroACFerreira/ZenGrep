@@ -1,9 +1,9 @@
 window.ZRG_PILLARS = [
   {
     stat: "1.38 ms",
-    title: "Live Trigram Catalog",
-    desc: "3.7 MiB ZRGIDX10 cache (Unix + Windows); Linux inotify and macOS FSEvents watcher exits after 15m idle.",
-    svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="Live trigram catalog">
+    title: "Live Repo Memory",
+    desc: "3.7 MiB cache outside your repo on Linux, macOS, and Windows; stays current as you edit and rests when idle.",
+    svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="Live repo memory">
       <rect x="8" y="14" width="122" height="88" rx="6" fill="var(--accent-fill)" stroke="var(--accent)"/>
       <text x="18" y="38" fill="var(--accent)" font-weight="bold">~/.cache/zrg</text>
       <text x="18" y="59" fill="currentColor">50k files: 3.7 MiB</text>
@@ -17,34 +17,34 @@ window.ZRG_PILLARS = [
   },
   {
     stat: "Up to 50x",
-    title: "16-Word SIMD Stencil",
-    desc: "AVX-512, AVX2, and NEON scan up to 16 case-folded words plus AVX-512/AVX2 exact Teddy in one pass.",
-    svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="SIMD multi-word stencil">
+    title: "Fast Multi-Word Logs",
+    desc: "Checks up to 16 words at once across CPU cores so multi-gigabyte log searches finish in milliseconds.",
+    svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="Multi-word log scanning">
       <rect x="8" y="12" width="304" height="32" rx="6" fill="none" stroke="currentColor" opacity="0.35"/>
       <text x="18" y="33" fill="currentColor">64 bytes/step -&gt; 16 words checked at once</text>
       <rect x="8" y="56" width="96" height="48" rx="6" fill="var(--accent-fill)" stroke="var(--accent)"/>
-      <text x="20" y="85" fill="var(--accent)" font-weight="bold">Byte 0 LUT</text>
+      <text x="20" y="85" fill="var(--accent)" font-weight="bold">1st letter</text>
       <rect x="112" y="56" width="96" height="48" rx="6" fill="var(--accent-fill)" stroke="var(--accent)"/>
-      <text x="124" y="85" fill="var(--accent)" font-weight="bold">Byte 1 LUT</text>
+      <text x="124" y="85" fill="var(--accent)" font-weight="bold">2nd letter</text>
       <rect x="216" y="56" width="96" height="48" rx="6" fill="var(--accent-fill)" stroke="var(--accent)"/>
       <text x="228" y="85" fill="var(--accent)" font-weight="bold">99.9% skip</text>
     </svg>`
   },
   {
     stat: "8.4 MiB",
-    title: "L2-Cache Streaming",
-    desc: "Lean stdin and single-file startup; 256 KiB chunk-0 probe feeds reusable pread buffers instead of 1 GiB mmap.",
-    svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="256 KiB L2 streaming vs 1 GiB mmap">
-      <text x="10" y="28" fill="currentColor">ripgrep 1 GiB mmap: 1,030 MiB RAM</text>
+    title: "Small Memory Footprint",
+    desc: "Streams big files through small 256 KiB buffers instead of loading a whole 1 GiB log into memory.",
+    svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="Small streaming buffers vs 1 GiB memory load">
+      <text x="10" y="28" fill="currentColor">ripgrep 1 GiB log: 1,030 MiB RAM</text>
       <rect x="10" y="36" width="296" height="14" rx="3" fill="var(--baseline)"/>
-      <text x="10" y="74" fill="var(--accent)" font-weight="bold">zrg 256 KiB pread: 8.4 MiB RAM (35 GiB/s)</text>
+      <text x="10" y="74" fill="var(--accent)" font-weight="bold">zrg 256 KiB slices: 8.4 MiB RAM (35 GiB/s)</text>
       <rect x="10" y="82" width="12" height="14" rx="3" fill="var(--accent)"/>
     </svg>`
   },
   {
     stat: "6 Agents",
-    title: "Agent & Grep Wiring",
-    desc: "Backs up bundled agent rg, accelerates grep -rn, files, and pipes on zrg, blocks / crawls.",
+    title: "Used Even If Agents Forget",
+    desc: "Wires skill files, bundled agent rg copies, and grep underneath so agents use zrg even when they forget.",
     svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="Agent and grep routing">
       <rect x="8" y="34" width="102" height="48" rx="6" fill="none" stroke="currentColor" opacity="0.4"/>
       <text x="16" y="55" fill="currentColor" font-weight="bold">Agents + grep</text>

@@ -30,7 +30,7 @@
 
 - **Repeat searches take about a millisecond.** The first search in a repository runs at ripgrep speed and saves a small index outside your repo. Every search after that uses it, and the index stays up to date as you edit.
 - **Big log files are fast and light on memory.** Searching a 1 GiB log for eight words takes 26 ms instead of 1.3 seconds and uses 8.4 MiB of memory instead of 1,030 MiB.
-- **Your coding agents actually use it.** Claude Code, Codex, Cursor, Grok Build, Antigravity, and OpenCode lean heavily on `rg` and `grep`, and most bundle a private copy that ignores your `PATH`. Installing ZenGrep wires them all automatically and backs up every original binary.
+- **Coding agents use it automatically, even when they forget.** Claude Code, Codex, Cursor, Grok Build, Antigravity, and OpenCode lean heavily on `rg` and `grep`, and most bundle a private `rg` copy that ignores your `PATH`. Installing ZenGrep adds skill files, swaps in `zrg` for those bundled binaries (keeping backups), and routes `rg` and `grep` underneath, so agents still use ZenGrep even when they forget `zrg` exists and run plain `rg` or `grep`.
 
 ## Install
 
@@ -46,7 +46,7 @@ On **Windows** (PowerShell):
 irm https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.ps1 | iex
 ```
 
-The installer places `zrg` and the `grep` compatibility shim in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), links `rg`, `grep`, `egrep`, and `fgrep` while saving any existing copies, wires your installed coding agents and agent skill files, and sets up tab completions. Pass `--mode side-by-side --agents none` (`-Mode side-by-side` on Windows) to install `zrg` without touching `rg`, `grep`, or agent configs, `zrg --audit-agents --fix` anytime an agent update restores its bundled binary, and `--uninstall` (`-Uninstall`) to put everything back. Prebuilt binaries for Linux, macOS, and Windows are on the [Releases](https://github.com/PedroACFerreira/ZenGrep/releases) page, alongside Cargo, Nix, and Homebrew installs.
+The installer places `zrg` and the `grep` compatibility shim in `~/.local/bin` (`%USERPROFILE%\.local\bin` on Windows), links `rg`, `grep`, `egrep`, and `fgrep` while saving any existing copies, wires your installed coding agents (both their bundled binaries and skill files) so they keep using ZenGrep even when they forget and call standard `rg` or `grep`, and sets up tab completions. Pass `--mode side-by-side --agents none` (`-Mode side-by-side` on Windows) to install `zrg` without touching `rg`, `grep`, or agent configs, `zrg --audit-agents --fix` anytime an agent update restores its bundled binary, and `--uninstall` (`-Uninstall`) to put everything back. Prebuilt binaries for Linux, macOS, and Windows are on the [Releases](https://github.com/PedroACFerreira/ZenGrep/releases) page, alongside Cargo, Nix, and Homebrew installs.
 
 ## Benchmarks
 

@@ -195,7 +195,7 @@
     const pre = document.getElementById("quick-install-pre");
     if (!pre) return;
     const map = {
-      auto: `curl -fsSL ${INSTALL_SCRIPT_URL} | bash\n# Wires zrg, rg, grep & coding agents (1-line --uninstall restores originals)`,
+      auto: `curl -fsSL ${INSTALL_SCRIPT_URL} | bash\n# Wires zrg, rg, grep & coding agents so agents use it even if they forget (1-line --uninstall)`,
       windows: `irm ${INSTALL_PS1_URL} | iex\n# Installs zrg.exe, rg.exe & grep shims into %USERPROFILE%\\.local\\bin (-Uninstall undoes)`,
       zrg: `curl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --mode side-by-side --agents none\n# Installs zrg side-by-side (leaves rg, grep & coding agents untouched)`,
       brew: `brew tap pedroacferreira/zengrep https://github.com/${REPO_SLUG}\nbrew install --HEAD pedroacferreira/zengrep/zengrep`,
