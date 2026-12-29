@@ -715,12 +715,10 @@ impl<'p, 's, M: Matcher, W: WriteColor> StandardSink<'p, 's, M, W> {
             return Ok(());
         }
         // If printing requires knowing the location of each individual match,
-        // then compute and stored those right now for use later. While this
-        // adds an extra copy for storing the matches, we do amortize the
-        // allocation for it and this greatly simplifies the printing logic to
-        // the extent that it's easy to ensure that we never do more than
-        // one search to find the matches (well, for replacements, we do one
-        // additional search to perform the actual replacement).
+        // then compute and store those right now for use later. The extra copy
+        // is amortized, and it greatly simplifies the printing logic: we never
+        // do more than one search to find the matches (plus one more to
+        // perform a replacement, if any).
         let matches = &mut self.standard.matches;
         find_iter_at_in_context(
             searcher,
@@ -813,7 +811,8 @@ impl<'p, 's, M: Matcher, W: WriteColor> Sink for StandardSink<'p, 's, M, W> {
         }
         if searcher.binary_detection().convert_byte().is_some() {
             if self.binary_byte_offset.is_some() {
-                return Ok(false);
+                // Keep going: only `matched` may count a match and stop.
+                return Ok(true);
             }
         }
 
@@ -1232,7 +1231,7 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         matches: &[Match],
         bytes: &[u8],
     ) -> io::Result<()> {
-        // If we know we aren't going to emit color, then we can go faster.
+        // Without color, we can go faster.
         let spec = self.config().colors.matched();
         if !self.wtr().borrow().supports_color() || spec.is_none() {
             return self.write_line(bytes);
@@ -1240,7 +1239,7 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
 
         let mut line = Match::new(0, bytes.len());
         self.trim_ascii_prefix(bytes, &mut line);
-        if self.exceeds_max_columns(bytes) {
+        if self.exceeds_max_columns(&bytes[line]) {
             self.write_exceeded_line(bytes, line, matches, &mut 0)
         } else {
             self.write_colored_matches(bytes, line, matches, &mut 0)?;

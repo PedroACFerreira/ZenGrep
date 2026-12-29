@@ -322,6 +322,7 @@ pub(crate) fn protected_umbrella_dirs() -> Vec<String> {
     v
 }
 
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) fn check_bounded_discovery(
     paths: &[PathBuf],
     cwd: &Path,

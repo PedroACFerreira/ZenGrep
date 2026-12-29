@@ -2239,3 +2239,99 @@ rgtest!(r_zrg_icase_alternation_long_s_and_kelvin, |dir: Dir, _| {
     eqnice!(format!("{}\n", 131 * words.len()), run(&["-c"]));
     eqnice!(hay, run(&["-N"]));
 });
+
+// A context line after a NUL byte is suppressed, but must not end the search
+// before the match it belongs to is reported.
+rgtest!(r_zrg_context_lines_in_binary_data, |dir: Dir, _| {
+    dir.create_bytes("bin", b"a\0b\nctx\nneedle\nctx\n");
+    dir.create_bytes("none", b"a\0b\nctx\nctx\n");
+    let msg = "binary file matches (found \"\\0\" byte around offset 1)\n";
+    for ctx in [&[][..], &["-B1"], &["-C1"], &["-A1"], &["--passthru"]] {
+        let run = |args: &[&str]| dir.command().args(ctx).args(args).stdout();
+        eqnice!(msg, run(&["needle", "bin"]));
+        eqnice!(msg, run(&["--mmap", "needle", "bin"]));
+        eqnice!(
+            format!("bin: {msg}"),
+            run(&["--binary", "needle", "./"]).replace("./", "")
+        );
+        let mut cmd = dir.command();
+        cmd.args(ctx).args(&["needle", "-"]);
+        eqnice!(msg, cmd.pipe(b"a\0b\nctx\nneedle\nctx\n"));
+        dir.command().args(ctx).args(&["needle", "none"]).assert_exit_code(1);
+    }
+});
+
+// `-M` applies to what `--trim` leaves of a line, with and without color.
+rgtest!(r_zrg_trim_max_columns_color, |dir: Dir, mut cmd: TestCommand| {
+    dir.create("f", "          needle\n          needle and more\n");
+    let args = ["--trim", "-M10", "-N", "needle", "f"];
+    let plain = dir.command().args(&args).stdout();
+    eqnice!("needle\n[Omitted long matching line]\n", plain);
+    let color = cmd.arg("--color=always").args(&args).stdout();
+    let lines: Vec<&str> = color.lines().collect();
+    assert!(lines[0].contains("needle") && lines[1].contains("[Omitted"));
+});
+
+// A search mode never overrides `--files`, whichever comes first.
+rgtest!(r_zrg_files_with_search_mode, |dir: Dir, _| {
+    dir.create("f", "x\n");
+    for mode in ["-l", "-c", "--files-without-match", "--count-matches"] {
+        eqnice!("f\n", dir.command().args(&["--files", mode]).stdout());
+        eqnice!("f\n", dir.command().args(&[mode, "--files"]).stdout());
+    }
+});
+
+// Inverted, the line that stops the search is one that the pattern matches.
+rgtest!(r_zrg_invert_stop_on_nonmatch, |dir: Dir, _| {
+    dir.create("f", "x\na\nb\nx\nc\n");
+    let run = |args: &[&str]| {
+        let base = ["-v", "--stop-on-nonmatch", "x", "f"];
+        dir.command().args(args).args(&base).stdout()
+    };
+    eqnice!("a\nb\n", run(&[]));
+    eqnice!("a\nb\n", run(&["--mmap"]));
+    eqnice!("2\n", run(&["-c"]));
+});
+
+// The `)` of the group around each pattern must not end up in its comment.
+rgtest!(r_zrg_trailing_extended_comment, |dir: Dir, _| {
+    dir.create("f", "foo\nbar\n#z\n(?#z\n");
+    let run = |args: &[&str]| dir.command().args(args).arg("f").stdout();
+    eqnice!("foo\n", run(&["(?x)foo # comment"]));
+    eqnice!("foo\nbar\n", run(&["-e", "(?x)foo # comment", "-e", "bar"]));
+    eqnice!("foo\n", run(&["-w", "(?x) f [o] o # comment )"]));
+    // Here `#` is a literal, as `x` is off again or it is escaped.
+    eqnice!("#z\n(?#z\n", run(&["(?x: )#z"]));
+    eqnice!("#z\n(?#z\n", run(&["(?x)(?-x)#z"]));
+    eqnice!("#z\n(?#z\n", run(&[r"(?x)\#"]));
+    // An escaped `)` still leaves the group open.
+    dir.command().args(&[r"(?i)#\", "f"]).assert_err();
+});
+
+// `foo\\/` ignores a directory whose name ends with a backslash.
+#[cfg(unix)]
+rgtest!(
+    r_zrg_gitignore_escaped_backslash_dir,
+    |dir: Dir, mut cmd: TestCommand| {
+        dir.create_dir(".git");
+        dir.create(".gitignore", "foo\\\\/\n");
+        dir.create_dir("foo\\");
+        dir.create("foo\\/ignored", "");
+        dir.create("kept", "");
+        eqnice!("kept\n", cmd.arg("--files").stdout());
+    }
+);
+
+// Character classes in globs: literal hyphens and escapes.
+rgtest!(r_zrg_glob_class_hyphens, |dir: Dir, _| {
+    for name in ["-.txt", "_.txt", "b.txt", "z.txt"] {
+        dir.create(name, "");
+    }
+    let run = |glob: &str| {
+        dir.command().args(&["--files", "--sort=path", "-g", glob]).stdout()
+    };
+    eqnice!("-.txt\n_.txt\nb.txt\nz.txt\n", run("[[:alnum:]-_].txt"));
+    if !cfg!(windows) {
+        eqnice!("-.txt\nz.txt\n", run(r"[a\-z].txt"));
+    }
+});

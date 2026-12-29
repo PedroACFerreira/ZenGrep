@@ -537,13 +537,25 @@ struct FusedWorkerState {
     eligible: u64,
     pruned_searches: u64,
     pruned_bytes: u64,
+    stats: Option<grep::printer::Stats>,
     disp_buf: PathBuf,
     dir_cache: CachedIndexedDirFd,
 }
 
+/// Adds one worker's `--stats` to the total, once, as that worker exits.
+fn merge_worker_stats(
+    total: &Option<Mutex<grep::printer::Stats>>,
+    local: &Option<grep::printer::Stats>,
+) {
+    if let (Some(total), Some(local)) = (total, local) {
+        *total.lock().unwrap() += local;
+    }
+}
+
 impl FusedWorkerState {
-    fn new() -> Self {
+    fn new(stats: Option<grep::printer::Stats>) -> Self {
         Self {
+            stats,
             matched: false,
             muts: 0,
             eligible: 0,
@@ -564,7 +576,6 @@ impl FusedWorkerState {
         can_batch_writes: bool,
         bufwtr: &termcolor::BufferWriter,
         worker: &mut crate::search::SearchWorker<termcolor::Buffer>,
-        stats: &Option<Mutex<grep::printer::Stats>>,
         stop: &AtomicBool,
     ) -> bool {
         let (file, fmeta) =
@@ -610,8 +621,8 @@ impl FusedWorkerState {
             Ok(res) => {
                 self.eligible += 1;
                 self.matched |= res.has_match();
-                if let Some(locked) = stats {
-                    *locked.lock().unwrap() += res.stats().unwrap();
+                if let Some(ref mut stats) = self.stats {
+                    *stats += res.stats().unwrap();
                 }
             }
             Err(err) if err.kind() == io::ErrorKind::IsADirectory => {
@@ -656,7 +667,6 @@ impl FusedWorkerState {
         hidden_excluded_bits: Option<&[u64]>,
         bufwtr: &termcolor::BufferWriter,
         worker: &mut crate::search::SearchWorker<termcolor::Buffer>,
-        stats: &Option<Mutex<grep::printer::Stats>>,
         reported_bad_dirs: &Mutex<HashSet<u32>>,
         stop: &AtomicBool,
     ) {
@@ -746,7 +756,7 @@ impl FusedWorkerState {
                     continue;
                 }
                 if frec.matches_vfs_file(&st) {
-                    if (stats.is_some() || self.eligible == 0)
+                    if (self.stats.is_some() || self.eligible == 0)
                         && max_fs.is_none_or(|lim| frec.size <= lim)
                     {
                         self.eligible += 1;
@@ -772,7 +782,7 @@ impl FusedWorkerState {
 
             let keep_going = self.search_one_candidate(
                 name_cstr, is_sym, frec.size, max_fs, can_batch, bufwtr,
-                worker, stats, stop,
+                worker, stop,
             );
             truncate_path(&mut self.disp_buf, base_len);
             if !keep_going {
@@ -812,7 +822,7 @@ pub(super) fn execute_fused_dirfd_search(
         512 * 1024,
         &worker_template,
         |mut worker| {
-            let mut st = FusedWorkerState::new();
+            let mut st = FusedWorkerState::new(args.stats());
             loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -833,7 +843,6 @@ pub(super) fn execute_fused_dirfd_search(
                         hidden_excluded_bits,
                         &bufwtr,
                         &mut worker,
-                        &stats,
                         &reported_bad_dirs,
                         &stop,
                     );
@@ -841,6 +850,7 @@ pub(super) fn execute_fused_dirfd_search(
             }
             let _ =
                 flush_worker_buffer(&bufwtr, &mut worker, None, true, true);
+            merge_worker_stats(&stats, &st.stats);
             if st.matched {
                 matched.store(true, Ordering::Relaxed);
             }
@@ -1044,6 +1054,7 @@ pub(super) fn execute_candidate_search(
         &worker_template,
         |mut worker| {
             let mut local_matched = false;
+            let mut local_stats = args.stats();
             loop {
                 if stop.load(Ordering::Relaxed) {
                     break;
@@ -1081,8 +1092,8 @@ pub(super) fn execute_candidate_search(
                         nofollow_target,
                         is_explicit,
                         |s| {
-                            if let Some(ref locked) = stats {
-                                *locked.lock().unwrap() += s;
+                            if let Some(ref mut st) = local_stats {
+                                *st += s;
                             }
                         },
                     ) else {
@@ -1110,6 +1121,7 @@ pub(super) fn execute_candidate_search(
             }
             let _ =
                 flush_worker_buffer(&bufwtr, &mut worker, None, true, true);
+            merge_worker_stats(&stats, &local_stats);
             if local_matched {
                 matched.store(true, Ordering::Relaxed);
             }

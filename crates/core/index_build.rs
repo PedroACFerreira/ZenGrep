@@ -366,9 +366,13 @@ impl ExtractWorkerState {
         };
 
         let target_len = item.stamp.size as usize;
-        self.file_buf.resize(target_len, 0);
-        let n_read =
-            read_at_full(&f, &mut self.file_buf[..target_len], 0).ok();
+        // `file_buf` only ever grows, so bytes it already holds are never
+        // zeroed again just to be overwritten by the next read.
+        if self.file_buf.len() < target_len {
+            self.file_buf.resize(target_len, 0);
+        }
+        let file_buf = &mut self.file_buf[..target_len];
+        let n_read = read_at_full(&f, file_buf, 0).ok();
         let post_ok = StatStamp::from_file(&f) == Some(item.stamp);
         drop(f);
         let ts_racy = |sec: i64, nsec: i64, now_s: i64, now_ns: i64| {
@@ -389,18 +393,18 @@ impl ExtractWorkerState {
         }
 
         // UTF-8/UTF-16 BOM files are stripped or transcoded by `grep-searcher` at query time.
-        if self.file_buf.starts_with(&[0xFF, 0xFE])
-            || self.file_buf.starts_with(&[0xFE, 0xFF])
-            || self.file_buf.starts_with(&[0xEF, 0xBB, 0xBF])
+        if file_buf.starts_with(&[0xFF, 0xFE])
+            || file_buf.starts_with(&[0xFE, 0xFF])
+            || file_buf.starts_with(&[0xEF, 0xBB, 0xBF])
         {
             out.set_always_scan_for_content();
             return;
         }
         // A NUL inside the searcher's first full read rejects the file unseen. Its BOM probe reads
         // 3 bytes first, though, so a line ending there is searched before any NUL is noticed.
-        if let Some(nul_pos) = memchr::memchr(0, &self.file_buf) {
+        if let Some(nul_pos) = memchr::memchr(0, file_buf) {
             let line_in_bom_probe =
-                memchr::memchr(b'\n', &self.file_buf[..target_len.min(3)])
+                memchr::memchr(b'\n', &file_buf[..target_len.min(3)])
                     .is_some();
             if nul_pos < 64 * 1024 && !line_in_bom_probe {
                 out.set_empty_single_chunk(FILE_FLAG_BINARY_NUL);
@@ -410,15 +414,14 @@ impl ExtractWorkerState {
             return;
         }
 
-        ascii_lowercase_in_place(&mut self.file_buf);
+        ascii_lowercase_in_place(file_buf);
         out.include_file = true;
         let (mut start, mut chunk_count) = (0usize, 0u32);
-        while start < self.file_buf.len() {
-            let end = (start + CHUNK_WINDOW + CHUNK_OVERLAP)
-                .min(self.file_buf.len());
+        while start < target_len {
+            let end = (start + CHUNK_WINDOW + CHUNK_OVERLAP).min(target_len);
             if end - start >= 3 {
                 if !extract_window_tris_into(
-                    &self.file_buf[start..end],
+                    &file_buf[start..end],
                     &mut out.tris,
                     &mut self.seen_small,
                     &mut self.seen,
@@ -430,7 +433,7 @@ impl ExtractWorkerState {
                 out.chunk_ends
                     .push(std::array::from_fn(|s| out.tris[s].len() as u32));
             }
-            if start + CHUNK_WINDOW >= self.file_buf.len() {
+            if start + CHUNK_WINDOW >= target_len {
                 break;
             }
             start += CHUNK_WINDOW;

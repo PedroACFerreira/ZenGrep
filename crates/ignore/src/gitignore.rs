@@ -492,7 +492,10 @@ impl GitignoreBuilder {
         if line.ends_with('/') {
             glob.is_only_dir = true;
             line = &line[..line.len() - 1];
-            if line.ends_with('\\') {
+            // An odd run of backslashes escapes the slash itself, so its last
+            // one goes too. An even run is only escaped backslashes.
+            let slashes = line.bytes().rev().take_while(|&b| b == b'\\');
+            if slashes.count() % 2 == 1 {
                 line = &line[..line.len() - 1];
             }
         }
@@ -2537,6 +2540,13 @@ mod tests {
         assert!(!gi.matched("foo.htm", false).is_ignore());
         assert!(!gi.matched("foo.HTM", false).is_ignore());
     }
+
+    // `\/` is an escaped slash, but `\\/` is an escaped backslash and a slash.
+    ignored!(ig_escaped_slash, ROOT, r"foo\/", "foo", true);
+    #[cfg(unix)]
+    ignored!(ig_escaped_backslash_dir, ROOT, r"foo\\/", r"foo\", true);
+    #[cfg(unix)]
+    not_ignored!(ig_escaped_backslash_file, ROOT, r"foo\\/", r"foo\");
 
     ignored!(cs1, ROOT, "*.html", "foo.html");
     not_ignored!(cs2, ROOT, "*.html", "foo.HTML");

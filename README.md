@@ -102,8 +102,8 @@ Ryzen 9 9950X3D on Linux, median of five interleaved runs (speedups are the medi
 
 1. **An index outside your repo.** zrg keeps a trigram index in `~/.cache/zrg` (`%LOCALAPPDATA%\zrg` on Windows; about 4 MB for 50,000 files) and checks file timestamps before trusting it.
 2. **A watcher that leaves when you do.** On Linux (`inotify`) and macOS (`FSEvents`), a file watcher keeps the index current while you work and exits after 15 idle minutes.
-3. **Big files on several cores.** Large files are split across as many threads as memory bandwidth can feed, and read through small reusable buffers instead of being mapped whole into memory.
-4. **Many words in one pass.** A SIMD filter (AVX-512, AVX2 or NEON) checks up to 16 words at once, ignoring case, before the regex engine looks at a line.
+3. **Big files on several cores, lean startup on small inputs.** Pipelines (`stdin`) and single-file searches skip repository and index setup on a lean startup path, while large files split across as many threads as memory bandwidth can feed through small reusable buffers instead of being mapped whole into memory.
+4. **Many words in one pass.** Hardware SIMD prefilters check up to 16 words at once before the regex engine looks at a line, pairing AVX-512/AVX2 exact (case-sensitive) Teddy with AVX-512, AVX2 and NEON case-insensitive matching.
 
 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) goes deeper. Every flag is ripgrep's, so the [user guide](GUIDE.md) and [FAQ](FAQ.md) apply as written.
 

@@ -1,3 +1,54 @@
+ZenGrep 16.1.0 (2026-12-29)
+===========================
+Feature, performance, platform, and parity release covering Waves 2 through 12
+on top of `ZenGrep 16.0.0`.
+
+Highlights & Enhancements:
+
+* `ZRGIDX10` 64 KiB superchunks, mmap metadata, & cross-OS catalog/watcher:
+  - Upgraded the out-of-repo trigram catalog to `ZRGIDX10` with 64 KiB
+    superchunks, read-only mmap-borrowed metadata tables, on-demand 64 KiB
+    Merkle block verification, elided ubiquitous stop-trigrams, and 16-shard
+    parallel builds.
+  - Added native Windows `ZRGIDX10` catalog support (`%LOCALAPPDATA%\zrg\v2`)
+    with `FILE_SHARE_DELETE` lock-free refreshes and reparse-point safety.
+  - Added a native macOS `CoreServices` `FSEvents` file watcher with
+    `getpeereid` client authentication, matching Linux `inotify` idle auto-exit
+    (`15` minutes) and adding hardlink, swapped-ancestor, and remote/network
+    mount guards across both platforms.
+* SIMD exact Teddy, parallel/bulk `-v -c`, & lean startup:
+  - Added `AVX-512` and `AVX2` exact (case-sensitive) Teddy prefilters
+    alongside `AVX-512`, `AVX2`, and `ARM64 NEON` case-insensitive SIMD
+    prefiltering, plus cross-architecture hardening and a native Windows
+    parallel file slicer (`seek_read`).
+  - Added parallel and bulk inverted line counting (`-v -c`) and adaptive
+    `256 KiB` streaming reads.
+  - Added a lean `stdin` and single-file startup fast path that skips
+    repository, ignore-rule, and `.zidx` index initialization when searching
+    streams or standalone files.
+* Universal `grep`/`egrep`/`fgrep` & coding-agent wiring:
+  - Default `./scripts/install.sh` and `zrg --audit-agents --fix` now wire
+    `rg`, `grep`, `egrep`, `fgrep`, non-interactive shell/SSH `PATH` entries,
+    and bundled agent copies (including npm-installed Codex alongside Claude
+    Code, Cursor, Antigravity, Grok CLI, and OpenCode) with reversible `.stock`
+    backups.
+  - Added a native Windows PowerShell installer (`scripts/install.ps1`).
+  - Upgraded `zrg-grep-shim` with an 8-slot `ZRGPRB03` binary probe cache,
+    `< 256–512 KiB` (`1..=8` files or seekable `< 256 KiB` `stdin`) passthrough
+    threshold, and full GNU `grep` parity for `-P` (`(?aD)` ASCII `\d`/`\D`
+    with `(?-a)` override), explicit-file `-I`, `-L`, `-f`, BRE `\{m,n\}`
+    intervals, raw UTF-8/locale handling, and non-TTY `stdin` pipelines.
+
+Bug Fixes & Upstream `ripgrep` Parity:
+
+* Hardened PCRE2 (`-P`) `.zidx` trigram extraction for soundness across
+  lookarounds, inline flags, and character classes so candidate pruning never
+  drops matching files.
+* Fixed upstream `ripgrep` edge cases: `-B`/`-C` context handling around
+  suppressed binary matches, `globset` POSIX character-class hyphens and
+  bracket `[...]` escapes, `--files -l` behavior, `-v --stop-on-nonmatch`, and
+  `(?x)` extended-mode trailing comments.
+
 ZenGrep 16.0.0 (2026-12-21)
 ===========================
 The first release of ZenGrep (`zrg`). It is ripgrep 16.0.0 with the same flags

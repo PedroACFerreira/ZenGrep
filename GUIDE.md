@@ -1067,9 +1067,9 @@ environment variables on top of standard `ripgrep 16.0.0`:
 * `ZRG_SIMD_TIER`: Override runtime SIMD prefilter selection (`avx512`, `avx2`,
   `neon`, or `scalar`) for benchmarking or parity testing.
 * `ZRG_TELEMETRY`: Set to `1` to opt into local-only TSV latency/RSS logging.
-* `ZRG_FORCE_SHIM_ZRG`: Set to `1` in parity tests to disable `< 64 KiB`
-  single-file passthrough and fail with exit code `99` if `zrg-grep-shim`
-  delegates instead of executing `zrg`.
+* `ZRG_FORCE_SHIM_ZRG`: Set to `1` in parity tests to disable `< 256–512 KiB`
+  (`1..=8` files / seekable `< 256 KiB` `stdin`) passthrough and fail with exit
+  code `99` if `zrg-grep-shim` delegates instead of executing `zrg`.
 * `ZRG_ALLOW_UMBRELLA` / `ZRG_EXTRA_UMBRELLA_DIRS`: Bypass (`1`) or extend (colon-separated paths on Unix, `;` on Windows) the
   umbrella-directory guard against accidental unbounded crawls of `~`, `/`,
   `/home`, `/Users`, `/Volumes`, `/mnt`, `/media`, `/run`, `~/.cache`,

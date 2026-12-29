@@ -7,6 +7,7 @@
   const FILES = window.ZRG_REPO_FILES || [];
 
   const INSTALL_SCRIPT_URL = "https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.sh";
+  const INSTALL_PS1_URL = "https://raw.githubusercontent.com/PedroACFerreira/ZenGrep/main/scripts/install.ps1";
   const REPO_SLUG = "PedroACFerreira/ZenGrep";
 
   const state = {
@@ -195,6 +196,7 @@
     if (!pre) return;
     const map = {
       auto: `curl -fsSL ${INSTALL_SCRIPT_URL} | bash\n# Wires zrg, rg, grep & coding agents (1-line --uninstall restores originals)`,
+      windows: `irm ${INSTALL_PS1_URL} | iex\n# Installs zrg.exe, rg.exe & grep shims into %USERPROFILE%\\.local\\bin (-Uninstall undoes)`,
       zrg: `curl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --mode side-by-side --agents none\n# Installs zrg side-by-side (leaves rg, grep & coding agents untouched)`,
       brew: `brew tap pedroacferreira/zengrep https://github.com/${REPO_SLUG}\nbrew install --HEAD pedroacferreira/zengrep/zengrep`,
       nix: `nix profile install github:${REPO_SLUG}`
@@ -351,15 +353,13 @@
 
     let installCmd;
     if (state.method === "script") {
-      if (state.mode === "standalone" && selectedAgents.length === 0) {
+      if (state.mode === "full" && allSelected) {
         installCmd = `curl -fsSL ${INSTALL_SCRIPT_URL} | bash`;
-      } else if (state.mode === "full" && allSelected) {
-        installCmd = `curl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --auto`;
       } else {
-        const flags = state.mode === "full" ? ["--auto"] : [`--mode ${cliMode}`];
+        const flags = [`--mode ${cliMode}`];
         if (selectedAgents.length === 0) flags.push("--agents none");
-        else if (allSelected && state.mode !== "full") flags.push("--agents all");
-        else if (!allSelected) flags.push(`--agents ${selectedAgents.join(",")}`);
+        else if (allSelected) flags.push("--agents all");
+        else flags.push(`--agents ${selectedAgents.join(",")}`);
         installCmd = `curl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- ${flags.join(" ")}`;
       }
       installCmd += `\n\n# Undo anytime:\ncurl -fsSL ${INSTALL_SCRIPT_URL} | bash -s -- --uninstall`;
@@ -370,10 +370,15 @@
       installCmd = `nix profile install github:${REPO_SLUG}`;
       if (selectedAgents.length > 0) installCmd += `\nzrg --audit-agents --fix`;
     } else {
-      const flags = state.mode === "full" ? ["--auto"] : [`--mode ${cliMode}`];
-      if (selectedAgents.length === 0) flags.push("--agents none");
-      else if (!allSelected) flags.push(`--agents ${selectedAgents.join(",")}`);
-      installCmd = `git clone https://github.com/${REPO_SLUG}.git && cd ${repoDir}\n./scripts/install.sh ${flags.join(" ")}\n\n# Undo:\n./scripts/install.sh --uninstall`;
+      if (state.mode === "full" && allSelected) {
+        installCmd = `git clone https://github.com/${REPO_SLUG}.git && cd ${repoDir}\n./scripts/install.sh\n\n# Undo:\n./scripts/install.sh --uninstall`;
+      } else {
+        const flags = [`--mode ${cliMode}`];
+        if (selectedAgents.length === 0) flags.push("--agents none");
+        else if (allSelected) flags.push("--agents all");
+        else flags.push(`--agents ${selectedAgents.join(",")}`);
+        installCmd = `git clone https://github.com/${REPO_SLUG}.git && cd ${repoDir}\n./scripts/install.sh ${flags.join(" ")}\n\n# Undo:\n./scripts/install.sh --uninstall`;
+      }
     }
     outInstall.textContent = installCmd;
   }

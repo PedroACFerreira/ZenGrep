@@ -12,6 +12,10 @@ use std::process::{Command, Output, Stdio};
 
 use crate::util::{TestEnv, ensure_shim, init_git_stub, write_tree};
 
+/// Agent wiring follows `codex` on `PATH` to its npm package, so anything that wires or unwires
+/// must never see the developer's own `PATH`, or it would rewrite their real Codex install.
+const SAFE_PATH: &str = "/usr/bin:/bin";
+
 impl TestEnv {
     fn stdout_in(&self, cwd: &Path, args: &[&str]) -> String {
         String::from_utf8_lossy(&self.run_in(cwd, args).stdout).into_owned()
@@ -21,7 +25,7 @@ impl TestEnv {
     }
     fn zrg_cmd(&self, args: &[&str]) -> Command {
         let mut cmd = Command::new(&self.zrg);
-        cmd.env("HOME", &self.home).args(args);
+        cmd.env("HOME", &self.home).env("PATH", SAFE_PATH).args(args);
         cmd
     }
     fn verify_cmd(&self, args: &[&str]) -> Command {
@@ -753,6 +757,7 @@ fn installer_fix_backups_slug_and_windows_prebuilt() {
             .arg(stage.join("install.sh"))
             .env("HOME", &env.home)
             .env("TMPDIR", &env.home)
+            .env("PATH", SAFE_PATH)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
             .env_remove("XDG_CACHE_HOME")
@@ -796,6 +801,7 @@ fn installer_fix_backups_slug_and_windows_prebuilt() {
         .current_dir(&foreign_rust)
         .env("HOME", &env.home)
         .env("TMPDIR", &env.home)
+        .env("PATH", SAFE_PATH)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -879,6 +885,7 @@ fn installer_fix_backups_slug_and_windows_prebuilt() {
         Command::new(prefix.join("zrg"))
             .args(["--audit-agents", "--fix"])
             .env("HOME", &env.home)
+            .env("PATH", SAFE_PATH)
             .env_remove("XDG_CONFIG_HOME")
             .output()
             .unwrap()
@@ -1606,4 +1613,150 @@ fn shared_group_and_0777_in_tree_ignores_are_honored() {
         );
         assert_eq!(files, expected, "files mode={mode}");
     }
+}
+
+/// Codex installed through npm is wired wherever `codex` on `PATH` leads, a re-extracted `rg` never
+/// piles up backups, and unwiring (by `zrg` or `install.sh`) never replaces a newer vendor binary.
+#[test]
+fn npm_codex_wiring_dedup_and_stock_safe_unwire() {
+    let env = TestEnv::new("sec_npm_codex");
+    let script =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/install.sh");
+    let shim = ensure_shim(&env.zrg);
+    let bin = env.home.join(".local/bin");
+    fs::create_dir_all(&bin).unwrap();
+    fs::copy(&env.zrg, bin.join("zrg")).unwrap();
+    fs::copy(&shim, bin.join("zrg-grep-shim")).unwrap();
+
+    // One npm tree under `~/.local`, and one that only `codex` on `PATH` leads to, whose platform
+    // package npm hoisted beside it.
+    let vendor = "vendor/x86_64-unknown-linux-musl/codex-path/rg";
+    let home_pkg = env.home.join(".local/lib/node_modules/@openai/codex");
+    let home_rg =
+        home_pkg.join("node_modules/@openai/codex-linux-x64").join(vendor);
+    let other = env.path("nvm/v24/lib/node_modules/@openai");
+    let other_rg = other.join("codex-linux-x64").join(vendor);
+    let node_bin = env.path("nvm/v24/bin");
+    fs::create_dir_all(&node_bin).unwrap();
+    write_tree(&other, &[("codex/bin/codex.js", "#!/usr/bin/env node\n")]);
+    fs::set_permissions(
+        other.join("codex/bin/codex.js"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    symlink(
+        "../lib/node_modules/@openai/codex/bin/codex.js",
+        node_bin.join("codex"),
+    )
+    .unwrap();
+
+    let extract = |p: &Path, version: &str| {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let _ = fs::remove_file(p);
+        fs::write(p, format!("#!/bin/sh\necho 'ripgrep {version}'\n"))
+            .unwrap();
+        fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let read = |p: &Path| fs::read_to_string(p).unwrap_or_default();
+    let is_wired = |p: &Path| fs::canonicalize(p).unwrap() == bin.join("zrg");
+    let siblings = |p: &Path| {
+        let mut names: Vec<String> = fs::read_dir(p.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    let path = format!("{}:{}:{SAFE_PATH}", bin.display(), node_bin.display());
+    let run = |cmd: &mut Command| -> String {
+        let out = cmd
+            .env("HOME", &env.home)
+            .env("TMPDIR", &env.home)
+            .env("PATH", &path)
+            .env("ZRG_CACHE_DIR", &env.cache)
+            .env_remove("XDG_CONFIG_HOME")
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CACHE_HOME")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{cmd:?}\n{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+    let zrg = |args: &[&str]| run(Command::new(bin.join("zrg")).args(args));
+    let install = |args: &[&str]| {
+        let stage = env.path("stage");
+        if !stage.exists() {
+            fs::create_dir_all(&stage).unwrap();
+            fs::copy(&script, stage.join("install.sh")).unwrap();
+            symlink(&env.zrg, stage.join("zrg")).unwrap();
+            symlink(&shim, stage.join("zrg-grep-shim")).unwrap();
+        }
+        run(Command::new("bash")
+            .arg(stage.join("install.sh"))
+            .args(["--prefix", bin.to_str().unwrap()])
+            .args(args))
+    };
+    let hint = "run zrg --audit-agents --fix";
+    let wire_with_zrg = || drop(zrg(&["--audit-agents", "--fix"]));
+    let wire_with_installer = || {
+        drop(install(&["--mode", "full", "--agents", "codex"]));
+    };
+
+    for wire in [&wire_with_zrg as &dyn Fn(), &wire_with_installer] {
+        for rg in [&home_rg, &other_rg] {
+            let _ = fs::remove_dir_all(rg.parent().unwrap());
+            extract(rg, "1");
+        }
+        let doctor = zrg(&["--doctor"]);
+        assert!(doctor.contains("2/2 private rg"), "{doctor}");
+        assert!(doctor.contains(hint), "{doctor}");
+        assert!(!doctor.contains("vendor re-extracted"), "{doctor}");
+
+        wire();
+        assert!(is_wired(&home_rg) && is_wired(&other_rg));
+        let doctor = zrg(&["--doctor"]);
+        assert!(doctor.contains("2/2 bundled rg"), "{doctor}");
+        assert!(!doctor.contains(hint), "{doctor}");
+
+        // Versions 1 and 2 alternate, but each is only ever backed up once.
+        for version in ["1", "2", "1", "2", "1"] {
+            extract(&home_rg, version);
+            if version == "1" {
+                let doctor = zrg(&["--doctor"]);
+                assert!(doctor.contains("1/2 private rg"), "{doctor}");
+                assert!(doctor.contains("vendor re-extracted"), "{doctor}");
+            }
+            wire();
+            assert!(is_wired(&home_rg));
+        }
+        let names = siblings(&home_rg);
+        assert_eq!(names.len(), 3, "{names:?}");
+        assert!(names[1].starts_with("rg.bak.") && names[2] == "rg.stock");
+
+        // Unwiring restores what was replaced last, and a missing binary,
+        // but not over a newer one.
+        extract(&other_rg, "3");
+        zrg(&["--unwire-agents"]);
+        assert!(read(&home_rg).contains("ripgrep 1"));
+        assert!(read(&other_rg).contains("ripgrep 3"));
+        assert!(read(&other_rg.with_file_name("rg.stock")).contains("rep 1"));
+
+        fs::remove_file(&other_rg).unwrap();
+        zrg(&["--unwire-agents"]);
+        assert!(read(&other_rg).contains("ripgrep 1"));
+        assert_eq!(siblings(&other_rg), ["rg"]);
+    }
+
+    // `install.sh --uninstall` must be just as careful without `zrg`'s help.
+    wire_with_zrg();
+    extract(&other_rg, "3");
+    fs::remove_file(bin.join("zrg")).unwrap();
+    install(&["--uninstall"]);
+    assert!(read(&home_rg).contains("ripgrep 1"));
+    assert!(read(&other_rg).contains("ripgrep 3"));
 }

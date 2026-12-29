@@ -2355,9 +2355,20 @@ fn check_symlink_loop(
     child_depth: usize,
     max_ancestors: usize,
 ) -> Result<(), Error> {
-    let hchild = Handle::from_path(child_path).map_err(|err| {
+    // `Handle` opens the directory, which needs read permission. Identifying
+    // a directory only takes a `stat`, so that an ancestor that can be passed
+    // through but not listed doesn't stop valid links from being followed.
+    #[cfg(unix)]
+    let identify = |path: &Path| {
+        use std::os::unix::fs::MetadataExt;
+        fs::metadata(path).map(|md| (md.dev(), md.ino()))
+    };
+    #[cfg(not(unix))]
+    let identify = |path: &Path| Handle::from_path(path);
+    let mk_err = |err: io::Error| {
         Error::from(err).with_path(child_path).with_depth(child_depth)
-    })?;
+    };
+    let hchild = identify(child_path).map_err(mk_err)?;
     // Note that this deliberately does not stop at the root of the
     // traversal. A symlink resolving to a directory *above* the root is also
     // a loop, since the target contains the root, so descending into it leads
@@ -2369,10 +2380,7 @@ fn check_symlink_loop(
     for ig in
         ig_parent.parents().take_while(|ig| !ig.is_root()).take(max_ancestors)
     {
-        let h = Handle::from_path(ig.path()).map_err(|err| {
-            Error::from(err).with_path(child_path).with_depth(child_depth)
-        })?;
-        if hchild == h {
+        if hchild == identify(ig.path()).map_err(mk_err)? {
             return Err(Error::Loop {
                 ancestor: ig.path().to_path_buf(),
                 child: child_path.to_path_buf(),
@@ -2987,6 +2995,31 @@ mod tests {
         let mut builder = WalkBuilder::new(td.path());
         assert_paths(td.path(), &builder, &["a", "a/b", "a/b/c"]);
         assert_paths(td.path(), &builder.follow_links(true), &["a", "a/b"]);
+    }
+
+    // Looking for loops must not require listing the directories above.
+    #[cfg(unix)] // because symlinks on windows are weird
+    #[test]
+    fn symlink_below_unreadable_parent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let td = tmpdir();
+        let parent = td.path().join("parent");
+        mkdirp(parent.join("root"));
+        mkdirp(td.path().join("target"));
+        wfile(td.path().join("target/foo"), "");
+        symlink(td.path().join("target"), parent.join("root/link"));
+        let chmod = |mode| {
+            fs::set_permissions(&parent, fs::Permissions::from_mode(mode))
+        };
+        chmod(0o311).unwrap();
+        let root = parent.join("root");
+        let got = walk_collect_parallel(
+            &root,
+            WalkBuilder::new(&root).follow_links(true),
+        );
+        chmod(0o755).unwrap();
+        assert_eq!(got, mkpaths(&["link", "link/foo"]));
     }
 
     // A symlink resolving to a directory above the root of the walk is also a

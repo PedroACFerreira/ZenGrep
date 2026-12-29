@@ -377,7 +377,9 @@ pub(crate) fn render_doctor_report() -> anyhow::Result<String> {
             ),
         }
     };
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
+    let cache_perm_str = "unavailable (Unix/Windows-only catalog)".to_owned();
+    #[cfg(windows)]
     let cache_perm_str = {
         let cdir = crate::trigram_index::cache_dir();
         let disp = sp(&cdir);

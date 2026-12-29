@@ -40,8 +40,8 @@ use super::CompletionType;
 ///
 /// The order of these flags matter. It determines the order of the flags in
 /// the generated documentation (`-h`, `--help` and the man page) within each
-/// category. (This is why the deprecated flags are last.)
-pub(super) const FLAGS: &[&dyn Flag] = &[
+/// category. (This is why deprecated flags are last.)
+pub(super) static FLAGS: &[&dyn Flag] = &[
     // -e/--regexp and -f/--file should come before anything else in the
     // same category.
     &Regexp,
@@ -2507,13 +2507,12 @@ fn test_generate() {
     assert_eq!(Mode::Generate(GenerateMode::Man), args.mode);
 
     let args = parse_low_raw(["--generate", "man", "-l"]).unwrap();
-    assert_eq!(Mode::Search(SearchMode::FilesWithMatches), args.mode);
+    assert_eq!(Mode::Generate(GenerateMode::Man), args.mode);
 
-    // An interesting quirk of how the modes override each other that lets
-    // you get back to the "default" mode of searching.
+    // Search modes never override other modes, in either order.
     let args =
         parse_low_raw(["--generate", "man", "--json", "--no-json"]).unwrap();
-    assert_eq!(Mode::Search(SearchMode::Standard), args.mode);
+    assert_eq!(Mode::Generate(GenerateMode::Man), args.mode);
 }
 
 /// -g/--glob

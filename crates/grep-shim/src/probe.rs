@@ -1,6 +1,7 @@
 use std::env;
 use std::fs;
 use std::hint::black_box;
+#[cfg(unix)]
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;

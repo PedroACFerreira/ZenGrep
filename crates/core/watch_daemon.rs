@@ -1154,6 +1154,7 @@ mod imp {
     pub(super) struct VerifiedTree<W> {
         pub root_fd: RootDirHandle,
         pub root_dev_ino: (u64, u64),
+        #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
         pub watches: Vec<W>,
         pub dirty: Vec<u32>,
         pub new_dirs: Vec<(u32, PathBuf)>,

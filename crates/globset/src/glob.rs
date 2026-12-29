@@ -1049,8 +1049,17 @@ impl<'a> Parser<'a> {
         };
         let mut first = true;
         let mut in_range = false;
+        // Whether a `-` seen now would make a range out of the last item. That
+        // is only so right after a single literal character: a `-` that comes
+        // first, after `[:class:]` or after a finished `a-b` is a literal.
+        let mut can_start_range = false;
         loop {
-            let Some(c) = self.bump() else {
+            let mut next = self.bump();
+            let escaped = next == Some('\\') && self.opts.backslash_escape;
+            if escaped {
+                next = self.bump();
+            }
+            let Some(c) = next else {
                 return if self.opts.allow_unclosed_class == true {
                     self.chars = saved_chars;
                     self.cur = saved_cur;
@@ -1063,38 +1072,23 @@ impl<'a> Parser<'a> {
                 };
             };
             match c {
-                ']' => {
-                    if first {
-                        ranges.push((']', ']'));
-                    } else {
-                        break;
-                    }
-                }
-                '-' => {
-                    if first {
-                        ranges.push(('-', '-'));
-                    } else if in_range {
-                        // invariant: in_range is only set when there is
-                        // already at least one character seen.
-                        let r = ranges.last_mut().unwrap();
-                        add_to_last_range(&self.glob, r, '-')?;
-                        in_range = false;
-                    } else {
-                        assert!(!ranges.is_empty());
-                        in_range = true;
-                    }
+                ']' if !escaped && !first => break,
+                '-' if !escaped && can_start_range => {
+                    assert!(!ranges.is_empty());
+                    in_range = true;
+                    can_start_range = false;
                 }
                 // Check for POSIX character class syntax: [[:name:]]
                 // We expand these directly into char ranges at parse
                 // time so that Token::Class remains unchanged.
-                '[' if !in_range && self.peek() == Some(':') => {
+                '[' if !escaped && !in_range && self.peek() == Some(':') => {
                     if let Some(class_ranges) = self.try_parse_posix_class() {
                         ranges.extend(class_ranges);
-                        in_range = false;
+                        can_start_range = false;
                     } else {
                         // Not a valid POSIX class, treat '[' as literal
                         ranges.push(('[', '['));
-                        in_range = false;
+                        can_start_range = true;
                     }
                 }
                 c => {
@@ -1109,6 +1103,7 @@ impl<'a> Parser<'a> {
                     } else {
                         ranges.push((c, c));
                     }
+                    can_start_range = !in_range;
                     in_range = false;
                 }
             }
@@ -1416,6 +1411,35 @@ mod tests {
     // Invalid POSIX class name: consumed up to ':]', '[' pushed as
     // literal in the bracket expression, the bracket closes at next ']'.
     syntax!(posix7, "[[:bogus:]]", vec![rclass(&[('[', '[')])]);
+
+    // A `-` only makes a range right after a single literal character, and an
+    // escaped character is always a literal.
+    #[test]
+    fn class_hyphens_and_escapes() {
+        let digit = ('0', '9');
+        let lit = |c: char| (c, c);
+        for (pat, want) in [
+            ("[[:digit:]-_]", vec![digit, lit('-'), lit('_')]),
+            ("[[:digit:]-z]", vec![digit, lit('-'), lit('z')]),
+            ("[a-z-0]", vec![('a', 'z'), lit('-'), lit('0')]),
+            ("[a-c--9]", vec![('a', 'c'), ('-', '9')]),
+            (r"[a\-z]", vec![lit('a'), lit('-'), lit('z')]),
+            (r"[\a-\z]", vec![('a', 'z')]),
+            (r"[\]a]", vec![lit(']'), lit('a')]),
+            (r"[a\]-_]", vec![lit('a'), (']', '_')]),
+            (r"[\\]", vec![lit('\\')]),
+            (r"[\[:digit:]", "[:digit:".chars().map(lit).collect()),
+        ] {
+            let glob =
+                GlobBuilder::new(pat).backslash_escape(true).build().unwrap();
+            assert_eq!(glob.tokens[0], rclass(&want), "{pat}");
+        }
+        // Without escapes, a backslash is an ordinary endpoint of a range.
+        let glob = GlobBuilder::new(r"[\-a]").backslash_escape(false).build();
+        assert_eq!(glob.unwrap().tokens[0], class('\\', 'a'));
+        let glob = GlobBuilder::new(r"[a\").backslash_escape(true).build();
+        assert_eq!(*glob.unwrap_err().kind(), ErrorKind::UnclosedClass);
+    }
 
     syntaxerr!(err_unclosed1, "[", ErrorKind::UnclosedClass);
     syntaxerr!(err_unclosed2, "[]", ErrorKind::UnclosedClass);

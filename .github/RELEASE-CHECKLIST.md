@@ -1,4 +1,4 @@
-# Monday Launch & Release Runbook (`v16.0.0`)
+# Release Runbook (`v16.1.0`)
 
 All repository URLs, crates, docs, benchmarks, and standalone site artifacts are already synced to `PedroACFerreira/ZenGrep` (`./scripts/set-repo-url.sh --check`).
 
@@ -28,27 +28,27 @@ In GitHub repository settings (or via `gh api`):
 1. Enable **Private Vulnerability Reporting** (`Settings -> Code security -> Private vulnerability reporting`) so the link in `SECURITY.md` accepts private reports.
 2. Enable **Discussions** (`Settings -> General -> Features -> Discussions`).
 
-## 3. Cut & Push `v16.0.0` Release Tag
+## 3. Cut & Push `v16.1.0` Release Tag
 
-Wait for `ci.yml` on `main` to turn green, then tag and push `v16.0.0`:
+Wait for `ci.yml` on `main` to turn green, then tag and push `v16.1.0`:
 
 ```bash
-git tag -a v16.0.0 -m "ZenGrep 16.0.0"
-git push origin v16.0.0
+git tag -a v16.1.0 -m "ZenGrep 16.1.0"
+git push origin v16.1.0
 ```
 
 `.github/workflows/release.yml` will automatically:
-1. Re-verify slug sync, site parity, benchmark audit, and the full test suite.
+1. Re-verify tag-vs-`Cargo.toml` version match, slug sync, site parity, benchmark audit, and the full test suite.
 2. Build 8 self-contained LTO archives (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`) with static PCRE2 (`PCRE2_SYS_STATIC=1`; JIT enabled on 7 targets and interpreter fallback on `aarch64-unknown-linux-musl`), ad-hoc Apple Silicon codesigning, man pages, completions, and `install.sh` (plus `install.ps1` in the Windows archives). (You can also dry-run the full 8-target build matrix before tagging via **Actions -> release -> Run workflow**.)
 3. Verify zero `libpcre2` dynamic dependencies (`otool -L` / `ldd`) and static `musl` linkage.
-4. Generate normalized `SHA256SUMS`, extract the `16.0.0` notes from `CHANGELOG.md`, and publish the GitHub Release.
+4. Generate normalized `SHA256SUMS`, extract the `16.1.0` notes from `CHANGELOG.md`, and publish the GitHub Release.
 
 ## 4. Stamp `HomebrewFormula/zengrep.rb` Stable Tarball SHA-256 & Sync Site
 
-Once the `v16.0.0` GitHub Release is published, compute the source tarball SHA-256, uncomment `url` / `sha256` / `version` in `HomebrewFormula/zengrep.rb` so `brew install pedroacferreira/zengrep/zengrep` works without `--HEAD`, and rebuild `site/index.html` so `ci.yml`'s site-sync gate stays green on `main`:
+Once the `v16.1.0` GitHub Release is published, compute the source tarball SHA-256, uncomment `url` / `sha256` / `version` in `HomebrewFormula/zengrep.rb` so `brew install pedroacferreira/zengrep/zengrep` works without `--HEAD`, and rebuild `site/index.html` so `ci.yml`'s site-sync gate stays green on `main`:
 
 ```bash
-curl -fsSL https://github.com/PedroACFerreira/ZenGrep/archive/refs/tags/v16.0.0.tar.gz | sha256sum
+curl -fsSL https://github.com/PedroACFerreira/ZenGrep/archive/refs/tags/v16.1.0.tar.gz | sha256sum
 # Update HomebrewFormula/zengrep.rb, then sync embedded site artifact:
 python3 -B site/build_singlefile.py
 python3 -B site/build_singlefile.py --check

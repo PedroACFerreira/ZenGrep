@@ -110,6 +110,33 @@ impl Config {
             !patterns.iter().any(|p| has_line_terminator(lt, p.as_ref()))
         })
     }
+
+    fn ast_parser(&self) -> ast::parse::Parser {
+        ast::parse::ParserBuilder::new()
+            .nest_limit(self.nest_limit)
+            .octal(self.octal)
+            .ignore_whitespace(self.ignore_whitespace && !self.fixed_strings)
+            .build()
+    }
+
+    /// Whether `pattern` ends inside a `(?x)` comment, which would swallow the
+    /// `)` of a group wrapped around it unless a newline ends the comment.
+    ///
+    /// Only the parser knows whether a `#` starts a comment, but it is asked
+    /// solely about patterns that could have one on their last line.
+    fn ends_in_comment(&self, pattern: &str) -> bool {
+        let last_line = pattern.rsplit('\n').next().unwrap_or(pattern);
+        if !last_line.contains('#')
+            || !(self.ignore_whitespace || pattern.contains("(?"))
+        {
+            return false;
+        }
+        let probe = format!("(?:{pattern}\n)");
+        self.ast_parser().parse_with_comments(&probe).is_ok_and(|parsed| {
+            let end = probe.len() - 1;
+            parsed.comments.iter().any(|c| c.span.end.offset == end)
+        })
+    }
 }
 
 /// A "configured" HIR expression, which is aware of the configuration which
@@ -163,18 +190,14 @@ impl ConfiguredHIR {
                 regex_syntax::escape_into(p.as_ref(), &mut pattern);
             } else {
                 pattern.push_str(p.as_ref());
+                if config.ends_in_comment(p.as_ref()) {
+                    pattern.push('\n');
+                }
             }
             pattern.push(')');
         }
-        let ast = ast::parse::ParserBuilder::new()
-            .nest_limit(config.nest_limit)
-            .octal(config.octal)
-            .ignore_whitespace(
-                config.ignore_whitespace && !config.fixed_strings,
-            )
-            .build()
-            .parse(&pattern)
-            .map_err(Error::generic)?;
+        let ast =
+            config.ast_parser().parse(&pattern).map_err(Error::generic)?;
         let analysis = AstAnalysis::from_ast(&ast);
         config.case_insensitive = config.is_case_insensitive(&analysis);
         let mut hir = hir::translate::TranslatorBuilder::new()

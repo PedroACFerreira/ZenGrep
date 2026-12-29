@@ -13,9 +13,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(target_os = "linux")]
+use super::imp::is_missing;
 use super::imp::{
     MAX_DIRTY_DIRS, MAX_NEW_DIRS, external_ignore_paths, is_ignore_or_git,
-    is_missing, verify_and_compare_dirs, walk_unindexed_tree,
+    verify_and_compare_dirs, walk_unindexed_tree,
 };
 use crate::trigram_index::{LoadedIndex, ignore_stamps_match};
 
@@ -420,7 +422,12 @@ unsafe extern "C" {
         a: CfRef,
         p: *const c_char,
     ) -> CfRef;
-    fn CFArrayCreate(a: CfRef, v: *const CfRef, n: isize, cb: CfRef) -> CfRef;
+    fn CFArrayCreate(
+        a: CfRef,
+        v: *const CfRef,
+        n: isize,
+        cb: *const c_void,
+    ) -> CfRef;
     fn CFRelease(o: CfRef);
 }
 #[cfg(target_os = "macos")]

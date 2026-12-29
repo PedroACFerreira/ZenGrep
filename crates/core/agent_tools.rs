@@ -209,10 +209,18 @@ const AGENT_ADAPTERS: &[AgentSpec] = &[
             globs: &[
                 (RootKind::Home, ".codex/bin/rg"),
                 (RootKind::Home, ".codex/packages/*/releases/*/codex-path/rg"),
+                (
+                    RootKind::Home,
+                    ".local/lib/node_modules/@openai/codex/node_modules/@openai/codex-*/vendor/*/codex-path/rg",
+                ),
+                (
+                    RootKind::AppData,
+                    "npm/node_modules/@openai/codex/node_modules/@openai/codex-*/vendor/*/codex-path/rg",
+                ),
             ],
             marker_dirs: &[(RootKind::Home, ".codex")],
             cli_names: &["codex"],
-            override_hint: "~/.codex/.../codex-path/rg",
+            override_hint: ".../codex-path/rg",
         },
     },
     AgentSpec {
@@ -325,32 +333,68 @@ fn is_non_binary_sidecar_name(name: &str) -> bool {
     SIDECAR_SUFFIXES.iter().any(|sfx| lower.ends_with(sfx))
 }
 
-fn is_candidate_agent_binary(p: &Path, name: &str) -> bool {
+/// Whether `name` could be an agent's own search binary, as opposed to a
+/// sidecar file or something that wiring left behind.
+fn is_agent_binary_name(name: &str) -> bool {
     !is_non_binary_sidecar_name(name)
         && !name.ends_with(".stock")
         && !name.contains(".bak.")
         && !name.contains(".zrg-link.")
         && !name.contains(".zrg-bin.")
         && !name.contains(".tmp.")
-        && (p.is_file() || p.is_symlink())
-        && !p.is_dir()
 }
 
-fn expand_agent_globs(
+/// Private `rg` paths of npm-installed Codex CLIs, wherever npm put them: for
+/// each `codex` on `PATH`, every `node_modules` above its real location.
+fn push_npm_codex_rgs(raw: &mut Vec<PathBuf>) {
+    const SEGS: [&str; 7] = [
+        "node_modules",
+        "@openai",
+        "codex-*",
+        "vendor",
+        "*",
+        "codex-path",
+        "rg",
+    ];
+    for cli in crate::doctor::which_all("codex") {
+        let Ok(real) = fs::canonicalize(&cli) else { continue };
+        for dir in real.ancestors().skip(1) {
+            expand_rel_glob(dir, &SEGS, raw);
+        }
+    }
+}
+
+fn raw_agent_paths(
     roots: &AgentEnvRoots,
     globs: &[(RootKind, &'static str)],
+    cli_names: &[&str],
 ) -> Vec<PathBuf> {
     let mut raw = Vec::new();
     for &(rk, pat) in globs {
         let segs: Vec<&str> = pat.split('/').collect();
         expand_rel_glob(roots.root(rk), &segs, &mut raw);
     }
+    if cli_names.contains(&"codex") {
+        push_npm_codex_rgs(&mut raw);
+    }
+    raw
+}
+
+fn expand_agent_globs(
+    roots: &AgentEnvRoots,
+    globs: &[(RootKind, &'static str)],
+    cli_names: &[&str],
+) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    for p in raw {
+    for p in raw_agent_paths(roots, globs, cli_names) {
         let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if is_candidate_agent_binary(&p, name) && !out.contains(&p) {
+        if is_agent_binary_name(name)
+            && (p.is_file() || p.is_symlink())
+            && !p.is_dir()
+            && !out.contains(&p)
+        {
             out.push(p);
         }
     }
@@ -360,14 +404,10 @@ fn expand_agent_globs(
 fn expand_agent_restore_targets(
     roots: &AgentEnvRoots,
     globs: &[(RootKind, &'static str)],
+    cli_names: &[&str],
 ) -> Vec<PathBuf> {
-    let mut raw = Vec::new();
-    for &(rk, pat) in globs {
-        let segs: Vec<&str> = pat.split('/').collect();
-        expand_rel_glob(roots.root(rk), &segs, &mut raw);
-    }
     let mut out = Vec::new();
-    for p in raw {
+    for p in raw_agent_paths(roots, globs, cli_names) {
         let cand = match p
             .file_name()
             .and_then(|n| n.to_str())
@@ -379,14 +419,7 @@ fn expand_agent_restore_targets(
         let Some(name) = cand.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if is_non_binary_sidecar_name(name)
-            || name.ends_with(".stock")
-            || name.contains(".bak.")
-            || name.contains(".zrg-link.")
-            || name.contains(".zrg-bin.")
-            || name.contains(".tmp.")
-            || cand.is_dir()
-        {
+        if !is_agent_binary_name(name) || cand.is_dir() {
             continue;
         }
         let stock = path_with_suffix(&cand, ".stock");
@@ -480,6 +513,27 @@ fn same_agent_backup(
     }
 }
 
+/// The existing `.stock` or `.bak.*` backup beside `target` that holds exactly
+/// what `target` holds now, which means it was put back by its vendor.
+fn matching_agent_backup(
+    target: &Path,
+    meta: &fs::Metadata,
+) -> Option<PathBuf> {
+    let stock = path_with_suffix(target, ".stock");
+    if same_agent_backup(target, meta, &stock) {
+        return Some(stock);
+    }
+    let prefix = format!("{}.bak.", target.file_name()?.to_str()?);
+    fs::read_dir(target.parent()?).ok()?.flatten().map(|e| e.path()).find(
+        |p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&prefix))
+                && same_agent_backup(target, meta, p)
+        },
+    )
+}
+
 fn record_backup_manifest(dest: &Path, btarget: &Path) {
     let (Some(d_str), Some(b_str)) = (dest.to_str(), btarget.to_str()) else {
         return;
@@ -509,17 +563,21 @@ fn record_backup_manifest(dest: &Path, btarget: &Path) {
 
 /// Save `target` without ever clobbering an existing `*.stock` backup.
 /// A missing `.stock` is filled atomically (regular file via `.stock.tmp.<pid>`,
-/// or a recreated symlink). When `.stock` is already there, an identical
-/// re-extracted stock binary/symlink reuses `.stock` directly, while a distinct
-/// target is copied to `*.bak.<epoch>` and recorded in `backup_manifest.tsv`.
+/// or a recreated symlink). A target identical to a backup that is already
+/// there reuses it, while a distinct one is copied to `*.bak.<epoch>`. Either
+/// way, `backup_manifest.tsv` records which backup unwiring should restore.
 fn backup_unwired_agent_target(
     target: &Path,
     meta: &fs::Metadata,
 ) -> anyhow::Result<()> {
+    if let Some(existing) = matching_agent_backup(target, meta) {
+        record_backup_manifest(target, &existing);
+        return Ok(());
+    }
     let stock = path_with_suffix(target, ".stock");
     let dest = if fs::symlink_metadata(&stock).is_err() {
-        Some(stock)
-    } else if !same_agent_backup(target, meta, &stock) {
+        stock
+    } else {
         let epoch = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
@@ -532,11 +590,8 @@ fn backup_unwired_agent_target(
             bak = path_with_suffix(target, &format!(".bak.{epoch}.{n}"));
             n += 1;
         }
-        Some(bak)
-    } else {
-        None
+        bak
     };
-    let Some(dest) = dest else { return Ok(()) };
     if meta.file_type().is_symlink() {
         preserve_agent_symlink(target, &dest)?;
     } else {
@@ -1382,8 +1437,8 @@ pub(crate) fn repair_agent_wiring() -> anyhow::Result<usize> {
                     .unwrap_or(false),
                 );
             }
-            AdapterKind::Bundled { globs, .. } => {
-                for bin in expand_agent_globs(&roots, globs) {
+            AdapterKind::Bundled { globs, cli_names, .. } => {
+                for bin in expand_agent_globs(&roots, globs, cli_names) {
                     fixed += usize::from(
                         wire_one_agent_binary(&bin, &target_zrg)
                             .unwrap_or(false),
@@ -1470,30 +1525,18 @@ fn replace_with_backup(src_bak: &Path, dest: &Path) -> bool {
     fs::rename(src_bak, dest).is_ok()
 }
 
-fn restore_or_unwire_binary(
+/// Whether `dest` is something wiring put there: zrg, its grep shim, or a
+/// (possibly dangling) symlink to either.
+fn is_wired_target(
     dest: &Path,
-    manifest: &mut std::collections::BTreeMap<PathBuf, PathBuf>,
+    meta: &fs::Metadata,
     self_exe: &Path,
     shim_opt: Option<&Path>,
-    remove_managed_if_no_stock: bool,
 ) -> bool {
-    if let Some(rec) = manifest.get(dest).cloned()
-        && replace_with_backup(&rec, dest)
-    {
-        manifest.remove(dest);
-        return true;
-    }
-    let stock = path_with_suffix(dest, ".stock");
-    if replace_with_backup(&stock, dest) {
-        manifest.remove(dest);
-        return true;
-    }
-    if remove_managed_if_no_stock
-        && let Ok(lmd) = fs::symlink_metadata(dest)
-        && !lmd.is_dir()
+    !meta.is_dir()
         && (is_zrg_binary(dest, self_exe)
             || is_shim_binary(dest, shim_opt)
-            || (lmd.file_type().is_symlink()
+            || (meta.file_type().is_symlink()
                 && fs::read_link(dest).ok().is_some_and(|t| {
                     t.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
                         matches!(
@@ -1505,7 +1548,36 @@ fn restore_or_unwire_binary(
                         )
                     })
                 })))
+}
+
+fn restore_or_unwire_binary(
+    dest: &Path,
+    manifest: &mut std::collections::BTreeMap<PathBuf, PathBuf>,
+    self_exe: &Path,
+    shim_opt: Option<&Path>,
+    remove_managed_if_no_stock: bool,
+) -> bool {
+    let dest_meta = fs::symlink_metadata(dest).ok();
+    if let Some(ref meta) = dest_meta
+        && !is_wired_target(dest, meta, self_exe, shim_opt)
     {
+        // Something else owns this path again, such as a newer binary that a
+        // vendor's updater extracted. Any backup of ours is older than that.
+        manifest.remove(dest);
+        return false;
+    }
+    if let Some(rec) = manifest.get(dest).cloned()
+        && replace_with_backup(&rec, dest)
+    {
+        manifest.remove(dest);
+        return true;
+    }
+    let stock = path_with_suffix(dest, ".stock");
+    if replace_with_backup(&stock, dest) {
+        manifest.remove(dest);
+        return true;
+    }
+    if remove_managed_if_no_stock && dest_meta.is_some() {
         manifest.remove(dest);
         if fs::remove_file(dest).is_ok() {
             return true;
@@ -1822,8 +1894,9 @@ pub(crate) fn unwire_agent_wiring() -> anyhow::Result<usize> {
     }
 
     for spec in AGENT_ADAPTERS {
-        if let AdapterKind::Bundled { globs, .. } = spec.kind {
-            for cand in expand_agent_restore_targets(&roots, globs) {
+        if let AdapterKind::Bundled { globs, cli_names, .. } = spec.kind {
+            for cand in expand_agent_restore_targets(&roots, globs, cli_names)
+            {
                 unwired += usize::from(restore_or_unwire_binary(
                     &cand,
                     &mut manifest,
@@ -1985,27 +2058,31 @@ fn eval_agent_spec(
             let Some(r) = roots else {
                 return (AgentState::Absent, "not detected".to_owned());
             };
-            let bins = expand_agent_globs(r, globs);
+            let bins = expand_agent_globs(r, globs, cli_names);
             if !bins.is_empty() {
-                let (total, wired) = (
-                    bins.len(),
-                    bins.iter().filter(|b| is_zrg_binary(b, exe)).count(),
-                );
-                return if wired == total {
-                    (
+                let total = bins.len();
+                let unwired: Vec<&PathBuf> =
+                    bins.iter().filter(|b| !is_zrg_binary(b, exe)).collect();
+                if unwired.is_empty() {
+                    return (
                         AgentState::Wired,
-                        format!("{wired}/{total} bundled rg -> zrg"),
-                    )
-                } else {
-                    (
-                        AgentState::BypassingPrivate,
-                        format!(
-                            "{}/{} private rg ({override_hint})",
-                            total - wired,
-                            total
-                        ),
-                    )
-                };
+                        format!("{total}/{total} bundled rg -> zrg"),
+                    );
+                }
+                // A backup of these very bytes means the path was wired before.
+                let reextracted = unwired.iter().any(|b| {
+                    fs::symlink_metadata(b)
+                        .is_ok_and(|m| matching_agent_backup(b, &m).is_some())
+                });
+                let note =
+                    if reextracted { ", vendor re-extracted" } else { "" };
+                return (
+                    AgentState::BypassingPrivate,
+                    format!(
+                        "{}/{total} private rg ({override_hint}{note})",
+                        unwired.len(),
+                    ),
+                );
             }
             let installed = marker_dirs
                 .iter()
@@ -2188,8 +2265,17 @@ pub(crate) fn render_audit_agents_report(compact_for_doctor: bool) -> String {
             gst.status_badge(badge_tty)
         );
     }
-    if any_fixable && !compact_for_doctor {
-        out.push_str("\nRe-wire detected agents in place (backs up originals as .stock):\n  zrg --audit-agents --fix\n");
+    if !compact_for_doctor {
+        if any_fixable {
+            out.push_str("\nRe-wire detected agents in place (backs up originals as .stock):\n  zrg --audit-agents --fix\n");
+        }
+    } else if rows
+        .iter()
+        .any(|(_, _, st, _)| *st == AgentState::BypassingPrivate)
+    {
+        out.push_str(
+            "  PRIVATE RG bypasses zrg: run zrg --audit-agents --fix\n",
+        );
     }
     push_paste_footer(&mut out, tty_stdout, &paste_line);
     out

@@ -213,23 +213,22 @@ manifest_op() {
   done
 }
 
+same_file_or_link() {
+  if [[ -L "$1" || -L "$2" ]]; then [[ -L "$1" && -L "$2" && "$(readlink "$1")" == "$(readlink "$2")" ]]
+  else [[ -f "$1" && -f "$2" ]] && cmp -s "$1" "$2"; fi
+}
+
 backup_if_foreign() {
-  local dest="$1" btarget suffix=1 ts recorded_bak
+  local dest="$1" btarget suffix=1 ts
   [[ -L "$dest" || -f "$dest" ]] && ! is_zrg_managed_binary "$dest" || return 0
-  btarget="${dest}.stock"
-  if [[ -f "$dest" && ! -L "$dest" && -f "$btarget" && ! -L "$btarget" ]] && cmp -s "$dest" "$btarget"; then
-    echo "  -> existing $dest matches $btarget; reusing stock backup"
-    recorded_bak="$(manifest_op peek "$dest")"
-    if [[ "$DRY_RUN" -eq 1 ]]; then
-      echo "[dry-run] rm -f $dest"
-    else
-      rm -f "$dest"
-      if [[ -z "$recorded_bak" ]] || ! is_valid_backup_for_dest "$dest" "$recorded_bak" || [[ ! -e "$recorded_bak" && ! -L "$recorded_bak" ]]; then
-        manifest_op record "$dest" "$btarget"
-      fi
-    fi
+  # A vendor re-extracting what is already backed up must not add another copy.
+  for btarget in "${dest}.stock" "${dest}.bak."[0-9]*; do
+    same_file_or_link "$dest" "$btarget" || continue
+    echo "  -> existing $dest matches $btarget; reusing that backup"
+    if [[ "$DRY_RUN" -eq 1 ]]; then echo "[dry-run] rm -f $dest"; else rm -f "$dest"; manifest_op record "$dest" "$btarget"; fi
     return 0
-  fi
+  done
+  btarget="${dest}.stock"
   if [[ -e "$btarget" || -L "$btarget" ]]; then
     ts="$(date +%Y%m%d%H%M%S)"; btarget="${dest}.bak.${ts}"
     while [[ -e "$btarget" || -L "$btarget" ]]; do btarget="${dest}.bak.${ts}.${suffix}"; suffix=$((suffix + 1)); done
@@ -240,7 +239,8 @@ backup_if_foreign() {
 
 restore_or_remove() {
   local dest="$1" recorded_bak
-  if [[ -e "$dest" || -L "$dest" ]] && ! is_zrg_managed_binary "$dest"; then echo "  -> note: leaving non-ZenGrep file $dest untouched"; return 0; fi
+  # Below here $dest is missing or ours, so a backup never replaces a newer binary that a vendor's updater extracted.
+  if [[ -e "$dest" || -L "$dest" ]] && ! is_zrg_managed_binary "$dest"; then echo "  -> note: leaving non-ZenGrep file $dest untouched"; manifest_op drop "$dest"; return 0; fi
   recorded_bak="$(manifest_op peek "$dest")"
   if [[ -n "$recorded_bak" ]] && ! is_valid_backup_for_dest "$dest" "$recorded_bak"; then
     echo "  -> warn: ignoring untrusted backup manifest path '$recorded_bak' for $dest" >&2; recorded_bak=""
@@ -423,9 +423,31 @@ else:
 PY
 }
 
+# Appends to the caller's `cands` the private `rg` of every npm-installed Codex CLI: for each `codex` on PATH,
+# whatever sits in a `node_modules` above its real location.
+add_npm_codex_rgs() {
+  local cli link dir
+  while IFS= read -r cli; do
+    [[ "$cli" == /* ]] || continue
+    while [[ -L "$cli" ]]; do
+      link="$(readlink "$cli")" || break
+      [[ "$link" == /* ]] || link="$(dirname "$cli")/$link"
+      cli="$link"
+    done
+    dir="$(cd "$(dirname "$cli")" 2>/dev/null && pwd -P)" || continue
+    while [[ "$dir" == /?* ]]; do
+      cands+=("$dir/node_modules/@openai"/codex-*/vendor/*/codex-path/"rg${EXE_EXT}"); dir="${dir%/*}"
+    done
+  done < <(type -aP codex 2>/dev/null || true)
+}
+
 sync_agent_rgs() {
   local action="$1" target_agent="$2" _seen=":" cand db cb _base; local -a cands=()
-  [[ "$target_agent" != "codex" && "$target_agent" != "all" ]] || cands+=("$HOME/.codex/bin/rg${EXE_EXT}" "$HOME/.codex/packages"/*/releases/*/codex-path/"rg${EXE_EXT}")
+  if [[ "$target_agent" == "codex" || "$target_agent" == "all" ]]; then
+    cands+=("$HOME/.codex/bin/rg${EXE_EXT}" "$HOME/.codex/packages"/*/releases/*/codex-path/"rg${EXE_EXT}")
+    cands+=("$HOME/.local/lib/node_modules/@openai/codex/node_modules/@openai"/codex-*/vendor/*/codex-path/"rg${EXE_EXT}")
+    add_npm_codex_rgs
+  fi
   if [[ "$target_agent" == "cursor" || "$target_agent" == "all" ]]; then
     data_bases; for db in "${_UNIQ_DIRS[@]}"; do cands+=("$db/cursor-agent/versions"/*/"rg${EXE_EXT}"); done
     cfg_bases;  for cb in "${_UNIQ_DIRS[@]}"; do cands+=("$cb/Cursor/User/globalStorage/anysphere.cursor-agent-worker/agent-cli/.local/share/cursor-agent/versions"/*/"rg${EXE_EXT}"); done
@@ -444,6 +466,11 @@ sync_agent_rgs() {
     case "$_base" in *.sha256|*.SHA256|*.sha512|*.SHA512|*.sig|*.asc|*.json|*.JSON|*.txt|*.TXT|*.md|*.MD|*.toml|*.yaml|*.yml|*.tar|*.gz|*.tgz|*.xz|*.zst|*.zip|*.ZIP|*.bz2|*.old|*.orig|*.pdb|*.PDB|*.dwp) continue ;; esac
     [[ -n "$cand" && "$_base" != *.stock && "$_base" != *.bak.* && "$_base" != *.zrg-link.* && "$_base" != *.zrg-bin.* && "$_base" != *.tmp.* && "$cand" != *'*'* && "$_seen" != *":$cand:"* ]] || continue
     _seen="${_seen}${cand}:"
+    if [[ ! -w "${cand%/*}" ]]; then
+      # A system-wide npm install belongs to root: skip it rather than abort halfway through.
+      [[ "$action" != "wire" || ! -e "$cand" ]] || echo "  -> note: ${cand%/*} is not writable; leaving $cand untouched"
+      continue
+    fi
     if [[ "$action" == "wire" ]]; then
       [[ ( -f "$cand" || -L "$cand" ) && ! -d "$cand" ]] || continue
       link_or_copy_shim "$PREFIX/zrg${EXE_EXT}" "$cand" 0

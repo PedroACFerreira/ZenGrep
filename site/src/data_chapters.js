@@ -18,7 +18,7 @@ window.ZRG_PILLARS = [
   {
     stat: "Up to 50x",
     title: "16-Word SIMD Stencil",
-    desc: "AVX-512, AVX2, and NEON scan up to 16 case-folded words in one pass.",
+    desc: "AVX-512, AVX2, and NEON scan up to 16 case-folded words plus AVX-512/AVX2 exact Teddy in one pass.",
     svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="SIMD multi-word stencil">
       <rect x="8" y="12" width="304" height="32" rx="6" fill="none" stroke="currentColor" opacity="0.35"/>
       <text x="18" y="33" fill="currentColor">64 bytes/step -&gt; 16 words checked at once</text>
@@ -33,7 +33,7 @@ window.ZRG_PILLARS = [
   {
     stat: "8.4 MiB",
     title: "L2-Cache Streaming",
-    desc: "256 KiB chunk-0 probe feeds reusable 256 KiB pread buffers instead of 1 GiB mmap.",
+    desc: "Lean stdin and single-file startup; 256 KiB chunk-0 probe feeds reusable pread buffers instead of 1 GiB mmap.",
     svg: `<svg viewBox="0 0 320 116" role="img" font-family="sans-serif" font-size="12" aria-label="256 KiB L2 streaming vs 1 GiB mmap">
       <text x="10" y="28" fill="currentColor">ripgrep 1 GiB mmap: 1,030 MiB RAM</text>
       <rect x="10" y="36" width="296" height="14" rx="3" fill="var(--baseline)"/>

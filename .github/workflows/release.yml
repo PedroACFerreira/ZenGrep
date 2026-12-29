@@ -29,6 +29,16 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Verify Cargo.toml version matches git tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+          if [ "$TAG_VER" != "$CARGO_VER" ]; then
+            echo "error: tag version ($TAG_VER) != Cargo.toml version ($CARGO_VER)" >&2
+            exit 1
+          fi
       - name: Verify repository slug, docs sync, & test suite
         shell: bash
         run: |
@@ -109,7 +119,7 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            VERSION="16.0.0-dryrun"
+            VERSION="16.1.0-dryrun"
           fi
           STAGE="zengrep-${VERSION}-${{ matrix.target }}"
           mkdir -p "$STAGE/doc" "$STAGE/complete"
@@ -250,12 +260,25 @@ jobs:
           if [[ "$GITHUB_REF_NAME" == *-* ]]; then
             PRERELEASE_ARGS=(--prerelease)
           fi
-          gh release create "$GITHUB_REF_NAME" \
-            --repo "$GITHUB_REPOSITORY" \
-            --title "ZenGrep $GITHUB_REF_NAME" \
-            --notes-file RELEASE_NOTES.md \
-            --verify-tag \
-            "${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}" \
-            artifacts/zengrep-*.tar.gz \
-            artifacts/zengrep-*.zip \
-            artifacts/SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release edit "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ZenGrep $GITHUB_REF_NAME" \
+              --notes-file RELEASE_NOTES.md
+            gh release upload "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --clobber \
+              artifacts/zengrep-*.tar.gz \
+              artifacts/zengrep-*.zip \
+              artifacts/SHA256SUMS
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ZenGrep $GITHUB_REF_NAME" \
+              --notes-file RELEASE_NOTES.md \
+              --verify-tag \
+              "${PRERELEASE_ARGS[@]+"${PRERELEASE_ARGS[@]}"}" \
+              artifacts/zengrep-*.tar.gz \
+              artifacts/zengrep-*.zip \
+              artifacts/SHA256SUMS
+          fi

@@ -904,8 +904,11 @@ impl<'s, M: Matcher, S: Sink> Core<'s, M, S> {
 
     fn is_line_by_line_fast(&self) -> bool {
         debug_assert!(!self.searcher.multi_line_with_matcher(&self.matcher));
+        // The fast inverted search sinks whole spans of lines at once, so it
+        // would skip past the matching line that `stop_on_nonmatch` stops at.
         !self.config.passthru
-            && !(self.config.stop_on_nonmatch && self.has_matched)
+            && !(self.config.stop_on_nonmatch
+                && (self.has_matched || self.config.invert_match))
             && self.searcher.matcher_is_single_line(&self.matcher)
     }
 
