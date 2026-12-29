@@ -292,7 +292,26 @@ impl ExtractWorkerState {
         out: &mut PerFileExtracted,
     ) {
         out.clear();
+        let drel = &ectx.dirs[item.dir_idx as usize].0;
+        let follow_only = (ectx.dir_flags[item.dir_idx as usize]
+            & DIR_LEN_FLAG_FOLLOW_ONLY)
+            != 0;
         if item.stamp.size == 0 {
+            if (item.extra_flags & FILE_FLAG_SYMLINK) != 0 || follow_only {
+                let bname = item.basename(ectx.raw_names);
+                let full = if drel.is_empty() {
+                    ectx.canon_root.join(bname)
+                } else {
+                    zidx_vfs::join_rel(ectx.canon_root, drel).join(bname)
+                };
+                if zidx_vfs::zero_size_symlink_needs_always_scan(
+                    &full,
+                    ectx.canon_root,
+                ) {
+                    out.set_always_scan();
+                    return;
+                }
+            }
             out.set_empty_single_chunk(0);
             return;
         }
@@ -300,7 +319,6 @@ impl ExtractWorkerState {
             out.set_always_scan();
             return;
         }
-        let drel = &ectx.dirs[item.dir_idx as usize].0;
         self.cstr_scratch.clear();
         self.cstr_scratch.extend_from_slice(if drel.is_empty() {
             b"."
@@ -313,9 +331,6 @@ impl ExtractWorkerState {
             out.set_always_scan();
             return;
         };
-        let follow_only = (ectx.dir_flags[item.dir_idx as usize]
-            & DIR_LEN_FLAG_FOLLOW_ONLY)
-            != 0;
         if self
             .dir_cache
             .open_dir(root_raw, item.dir_idx, dir_cstr, drel, follow_only)
@@ -1615,7 +1630,7 @@ pub(crate) fn build_index_for_root_opts(
 ) -> anyhow::Result<()> {
     let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
     let canon_root = canon_root_cow.as_ref();
-    if !canon_root.is_dir() {
+    if !canon_root.is_dir() || zidx_vfs::is_pseudo_fs_root(canon_root) {
         return Ok(());
     }
     let dir = cache_dir();

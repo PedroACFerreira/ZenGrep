@@ -18,9 +18,9 @@ use std::{
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(crate) use crate::flags::hiargs::WatcherFilterSpec;
+pub(crate) use crate::flags::hiargs_index::WatcherFilterSpec;
 #[cfg(any(unix, windows))]
-pub(crate) use crate::flags::hiargs::{
+pub(crate) use crate::flags::hiargs_index::{
     PosDirSpec, expand_clean_rel_dir_prefixes,
 };
 pub(crate) use crate::flags::{
@@ -43,10 +43,8 @@ pub(crate) use crate::flags::{
             generate_short as generate_version_short,
         },
     },
-    hiargs::{
-        HiArgs, IndexTarget, cmp_optional_time, cmp_ts_only,
-        extract_sort_timestamp,
-    },
+    hiargs::{HiArgs, cmp_optional_time, cmp_ts_only, extract_sort_timestamp},
+    hiargs_index::IndexTarget,
     lowargs::{
         GenerateMode, IndexMode, InputSource, Mode, PatternSource, SearchMode,
         SortModeKind, SpecialMode,
@@ -59,6 +57,7 @@ mod config;
 mod defs;
 mod doc;
 mod hiargs;
+mod hiargs_index;
 mod lowargs;
 mod parse;
 mod zrg_flags;

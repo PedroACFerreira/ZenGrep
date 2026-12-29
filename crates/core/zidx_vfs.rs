@@ -200,6 +200,84 @@ pub(super) fn is_scratch_path(p: &Path) -> bool {
         })
 }
 
+#[cfg(target_os = "linux")]
+#[inline]
+fn is_pseudo_fs_magic(magic: u32) -> bool {
+    matches!(
+        magic,
+        0x0000_9FA0 // PROC_SUPER_MAGIC
+            | 0x6265_6572 // SYSFS_MAGIC
+            | 0x6462_6720 // DEBUGFS_MAGIC
+            | 0x7472_6163 // TRACEFS_MAGIC
+            | 0x7363_6673 // SECURITYFS_MAGIC
+            | 0x0027_E0EB // CGROUP_SUPER_MAGIC
+            | 0x6367_7270 // CGROUP2_SUPER_MAGIC
+            | 0x0000_1CD1 // DEVPTS_SUPER_MAGIC
+            | 0x6165_676C // PSTOREFS_MAGIC
+            | 0xDE5E_81E4 // EFIVARFS_MAGIC
+            | 0x6E73_6673 // NSFS_MAGIC
+            | 0x4249_4E4D // BINFMTFS_MAGIC
+            | 0x6265_6570 // CONFIGFS_MAGIC
+            | 0x6573_5543 // FUSE_CTL_SUPER_MAGIC
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn path_has_pseudo_fs_magic(p: &Path) -> bool {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(cpath) = std::ffi::CString::new(p.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    // SAFETY: `cpath` is NUL-terminated and `st` is only read if `statfs` returns 0.
+    unsafe {
+        libc::statfs(cpath.as_ptr(), st.as_mut_ptr()) == 0
+            && is_pseudo_fs_magic(st.assume_init_ref().f_type as u32)
+    }
+}
+
+/// True when `p` lies on a kernel pseudo-filesystem (`procfs`, `sysfs`, `devfs`, `tracefs`, `cgroup`, etc.).
+pub(crate) fn is_pseudo_fs_root(p: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        if p.starts_with("/proc")
+            || p.starts_with("/sys")
+            || p.starts_with("/dev")
+        {
+            return true;
+        }
+        #[cfg(target_os = "linux")]
+        if path_has_pseudo_fs_magic(p) {
+            return true;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = p;
+    false
+}
+
+/// True when a `size == 0` `-L` symlink entry cannot be assumed genuinely 0-byte empty
+/// (points to a pseudo-FS file with `st_blocks == 0`, or points outside `canon_root`).
+pub(super) fn zero_size_symlink_needs_always_scan(
+    full_path: &Path,
+    canon_root: &Path,
+) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(md) = fs::metadata(full_path) else {
+            return true;
+        };
+        if md.blocks() == 0 && is_pseudo_fs_root(full_path) {
+            return true;
+        }
+    }
+    let Ok(canon_target) = canonicalize_clean(full_path) else {
+        return true;
+    };
+    is_pseudo_fs_root(&canon_target) || !canon_target.starts_with(canon_root)
+}
+
 #[inline]
 pub(super) fn is_valid_basename(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains('/')
@@ -650,9 +728,9 @@ impl ParentDirFd {
     pub(crate) fn new(base_fd: libc::c_int) -> Self {
         Self {
             base_fd,
-            parent_bytes: Vec::with_capacity(192),
+            parent_bytes: Vec::new(),
             dir_fd: OwnedDirFd::empty(),
-            cstr_buf: Vec::with_capacity(192),
+            cstr_buf: Vec::new(),
         }
     }
 
@@ -1077,7 +1155,7 @@ pub(super) fn hash_root(canon_root: &Path) -> HashStem {
 const WATCH_ROOT_DIGITS: usize = 24;
 const ENGINE_FP: &str = env!("ZRG_ENGINE_FP");
 /// Everything a watcher leaves in the cache.
-const WATCH_EXTS: [&str; 3] = ["wsock", "wfail", "wlock"];
+const WATCH_EXTS: [&str; 4] = ["wsock", "wfail", "wlock", "wbackoff"];
 
 /// `hash_root` with its last 8 digits replaced by this build's engine fingerprint. It names the
 /// watcher's `.wsock` and `.wlock`, so a new `zrg` neither queries a watcher left running by an
@@ -1134,9 +1212,17 @@ pub(super) fn has_hex32_ext(name: &str, suffix: &str) -> bool {
 }
 
 pub(super) fn is_zrg_cache_artifact_name(name: &str) -> bool {
-    if [".zidx", ".lock", ".wlock", ".wsock", ".wfail", ".err_dirs"]
-        .into_iter()
-        .any(|ext| has_hex32_ext(name, ext))
+    if [
+        ".zidx",
+        ".lock",
+        ".wlock",
+        ".wsock",
+        ".wfail",
+        ".wbackoff",
+        ".err_dirs",
+    ]
+    .into_iter()
+    .any(|ext| has_hex32_ext(name, ext))
     {
         return true;
     }
@@ -2267,11 +2353,11 @@ pub(super) fn finalize_published_index(
     }
     sync_walk_error_stamp_file(dir, canon_root, saw_walk_errors, err_paths);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
-    let _ = fs::remove_file(cache_artifact_path(
-        dir,
-        &watch_stem(canon_root),
-        "wfail",
-    ));
+    {
+        let wstem = watch_stem(canon_root);
+        let _ = fs::remove_file(cache_artifact_path(dir, &wstem, "wfail"));
+        let _ = fs::remove_file(cache_artifact_path(dir, &wstem, "wbackoff"));
+    }
     prune_cache(dir, canon_root);
     Ok(())
 }

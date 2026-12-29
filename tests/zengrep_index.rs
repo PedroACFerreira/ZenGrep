@@ -2529,3 +2529,273 @@ fn scratch_git_skip_orphan_lock_sweep_and_bom_no_encoding_parity() {
         (seq.status.code(), &seq.stdout)
     );
 }
+
+#[cfg(feature = "pcre2")]
+#[test]
+fn pcre2_settled_index_trigram_planner_regressions() {
+    let env = TestEnv::new("pcre2_settled_trigram_planner");
+    let repo = env.path("repo");
+    init_git_stub(&repo);
+    let fixtures: &[(&str, &[u8])] = &[
+        ("src/c1_multiline_class.txt", b"header line\ngamma\ndelta\nfooter\n"),
+        ("src/c1_crlf_end.txt", b"begin;\r\nend;\r\n"),
+        ("src/c2_shorthand_zero.txt", b"abdef\n"),
+        ("src/c2_spaced_brace.txt", b"abbc\n"),
+        ("src/c2_lookahead_quant.txt", b"abd\n"),
+        ("src/c3_lone_end_quote.txt", b"abcxyz\n"),
+        ("src/c3_quoted_then_lone.txt", b"a+bcxyz\n"),
+        (
+            "src/h1_inline_caseless_lookahead.txt",
+            "xx ta\u{017f}K foo\n".as_bytes(),
+        ),
+        (
+            "src/decoy.txt",
+            b"decoy filler content without matching trigram sequences\n",
+        ),
+    ];
+    fs::create_dir_all(repo.join("src")).unwrap();
+    for &(rel, body) in fixtures {
+        let p = repo.join(rel);
+        fs::write(&p, body).unwrap();
+        set_mtime(&p, 1_700_000_000);
+    }
+
+    #[cfg(unix)]
+    {
+        let raw = warm(&env, &repo);
+        assert_eq!(
+            raw.files_flagged(RawZidx::FILE_ALWAYS_SCAN),
+            0,
+            "settled fixtures must not be masked by ALWAYS_SCAN racy fallback"
+        );
+    }
+    #[cfg(not(unix))]
+    assert!(
+        env.run_in(&repo, &["--no-watch", "--zrg-warm", "."]).status.success()
+    );
+
+    let cases: &[(&[&str], &str)] = &[
+        // C1: multiline / CRLF classes containing \r or \n must not strip \r/\n from HIR classes.
+        (
+            &["-PU", "-l", "--sort", "path", "gamma(\\n| )delta"],
+            "src/c1_multiline_class.txt\n",
+        ),
+        (
+            &["-P", "--no-unicode", "-l", "--sort", "path", "end;\\s"],
+            "src/c1_crlf_end.txt\n",
+        ),
+        (
+            &["-PU", "--no-unicode", "-l", "--sort", "path", "gamma\\sdelta"],
+            "src/c1_multiline_class.txt\n",
+        ),
+        (
+            &["-PU", "-l", "--sort", "path", "(?-s)gamma[ \\n]delta"],
+            "src/c1_multiline_class.txt\n",
+        ),
+        // C2: {,n} and whitespace { m, n } quantifiers (including quantified lookarounds).
+        (
+            &["-P", "-l", "--sort", "path", "abc{,3}def"],
+            "src/c2_shorthand_zero.txt\n",
+        ),
+        (
+            &["-P", "-l", "--sort", "path", "ab{ 1, 3 }c"],
+            "src/c2_spaced_brace.txt\nsrc/c3_lone_end_quote.txt\n",
+        ),
+        (
+            &["-P", "-l", "--sort", "path", "ab{ 2 }c"],
+            "src/c2_spaced_brace.txt\n",
+        ),
+        (
+            &["-P", "-l", "--sort", "path", "ab{ 1 , }c"],
+            "src/c2_spaced_brace.txt\nsrc/c3_lone_end_quote.txt\n",
+        ),
+        (
+            &["-P", "-l", "--sort", "path", "abd(?=ef){,2}"],
+            "src/c2_lookahead_quant.txt\nsrc/c2_shorthand_zero.txt\n",
+        ),
+        (
+            &["-P", "-l", "--sort", "path", "abd(?=ef){ 0, 2 }"],
+            "src/c2_lookahead_quant.txt\nsrc/c2_shorthand_zero.txt\n",
+        ),
+        // C3: lone \E outside \Q...\E is ignored before quantifiers (d\E? == d?).
+        (
+            &["-P", "-l", "--sort", "path", "abcd\\E?xyz"],
+            "src/c3_lone_end_quote.txt\n",
+        ),
+        (
+            &["-P", "-l", "--sort", "path", "\\Qa+b\\Ecd\\E?xyz"],
+            "src/c3_quoted_then_lone.txt\n",
+        ),
+        (
+            &["-P", "-l", "--sort", "path", "abc(?=def)\\E?xyz"],
+            "src/c3_lone_end_quote.txt\n",
+        ),
+        (
+            &["-P", "-l", "--sort", "path", "abc(?=def)(?#noop)?xyz"],
+            "src/c3_lone_end_quote.txt\n",
+        ),
+        // H1: inline (?i) inherited by saved lookaround clauses.
+        (
+            &["-P", "-l", "--sort", "path", "(?i)(?=.*task) *xx.*foo"],
+            "src/h1_inline_caseless_lookahead.txt\n",
+        ),
+        (
+            &["-P", "-l", "--sort", "path", "(?mi)(?=.*task) *xx.*foo"],
+            "src/h1_inline_caseless_lookahead.txt\n",
+        ),
+        (
+            &["-P", "-l", "--sort", "path", "(?=(?i).*task) *xx.*foo"],
+            "src/h1_inline_caseless_lookahead.txt\n",
+        ),
+        (
+            &["-P", "-l", "--sort", "path", "(?i)zzz|(?=.*task) *xx.*foo"],
+            "src/h1_inline_caseless_lookahead.txt\n",
+        ),
+    ];
+
+    for &(args, expected) in cases {
+        let got = env.index_parity_in(&repo, args);
+        assert_eq!(got, expected, "mismatch on {args:?}");
+    }
+
+    #[cfg(unix)]
+    for selective_args in [
+        &["--index", "-PU", "-l", "gamma(\\n| )delta"][..],
+        &["--index", "-P", "-l", "abc{,3}def"][..],
+        &["--index", "-P", "-l", "abcd\\E?xyz"][..],
+        &["--index", "-P", "-l", "(?i)(?=.*task) *xx.*foo"][..],
+    ] {
+        let _ = assert_indexed(&env, &repo, selective_args);
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn pseudo_fs_symlink_and_stuck_watcher_backoff() {
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let env = TestEnv::new("pseudo_fs_and_watch_backoff");
+    let repo = env.path("repo");
+    init_git_stub(&repo);
+    write_tree(
+        &repo,
+        &[(
+            "src/normal.rs",
+            "pub const NORMAL_REPO_TOK: &str = \"steady\";\n",
+        )],
+    );
+    set_mtime(&repo.join("src/normal.rs"), 1_700_000_000);
+    symlink("/proc/version", repo.join("proc_version")).unwrap();
+
+    let _ = warm(&env, &repo);
+
+    // `-L` on a 0-byte pseudo-FS symlink (`/proc/version`) matches `--no-index`, while default
+    // non-follow excludes it.
+    let follow_hits =
+        env.index_parity_in(&repo, &["-L", "-l", "--sort", "path", "Linux"]);
+    assert_eq!(follow_hits, "proc_version\n");
+    let nofollow_hits =
+        env.index_parity_in(&repo, &["-l", "--sort", "path", "Linux"]);
+    assert!(nofollow_hits.is_empty(), "{nofollow_hits}");
+
+    // Pseudo-FS roots themselves are never indexed.
+    let proc_cache = env.path("proc_cache");
+    fs::create_dir_all(&proc_cache).unwrap();
+    let _ = env
+        .cmd_in(Path::new("/proc"))
+        .env("ZRG_CACHE_DIR", &proc_cache)
+        .args(["--no-watch", "--zrg-warm", "/proc/sys"])
+        .output()
+        .unwrap();
+    assert!(zidx_files(&proc_cache).is_empty());
+
+    // Discover this build's watch stem, stop the live daemon, and replace `.wsock` with a
+    // frozen listener that accepts connections without ever replying.
+    assert!(
+        env.cmd_in(&repo)
+            .env("ZRG_WATCH", "1")
+            .args(["--zrg-warm", "."])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    let mut watch_stem = None;
+    for _ in 0..100 {
+        std::thread::sleep(Duration::from_millis(20));
+        if let Some(stem) = fs::read_dir(&env.cache)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "wsock"))
+            .and_then(|p| {
+                p.file_stem().map(|s| s.to_str().unwrap().to_owned())
+            })
+        {
+            watch_stem = Some(stem);
+            break;
+        }
+    }
+    let watch_stem = watch_stem.expect("watcher socket did not appear");
+    let _ = env
+        .cmd_in(&repo)
+        .args(["--zrg-watch-internal", "--stop-all"])
+        .output();
+
+    let cache_fd = File::open(&env.cache).unwrap();
+    let via_fd = format!(
+        "/dev/fd/{}/{watch_stem}.wsock",
+        std::os::fd::AsRawFd::as_raw_fd(&cache_fd)
+    );
+    let listener = UnixListener::bind(via_fd).unwrap();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let accepted_bg = Arc::clone(&accepted);
+    let parked = Arc::new(Mutex::new(Vec::new()));
+    let parked_bg = Arc::clone(&parked);
+    std::thread::spawn(move || {
+        while let Ok((conn, _)) = listener.accept() {
+            accepted_bg.fetch_add(1, Ordering::SeqCst);
+            parked_bg.lock().unwrap().push(conn);
+        }
+    });
+
+    // Query #1 times out once, writes `.wbackoff`, and still returns exact results.
+    let q1 = env
+        .cmd_in(&repo)
+        .env("ZRG_WATCH", "1")
+        .args(["-l", "NORMAL_REPO_TOK"])
+        .output()
+        .unwrap();
+    assert!(q1.status.success());
+    assert_eq!(q1.stdout, b"src/normal.rs\n");
+    assert!(
+        env.cache.join(format!("{watch_stem}.wbackoff")).exists(),
+        "expected .wbackoff after stuck watcher timeout"
+    );
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "first query should hit frozen .wsock once and skip status retry"
+    );
+
+    // Back-to-back queries within the 5s backoff window completely skip `.wsock`.
+    for args in [&["-l", "NORMAL_REPO_TOK"][..], &["--files"][..]] {
+        let q = env
+            .cmd_in(&repo)
+            .env("ZRG_WATCH", "1")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(q.status.success());
+    }
+    assert_eq!(
+        accepted.load(Ordering::SeqCst),
+        1,
+        "subsequent queries during active .wbackoff must not connect to frozen .wsock"
+    );
+}

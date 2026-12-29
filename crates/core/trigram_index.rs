@@ -483,7 +483,9 @@ use self::zidx_vfs::{
     pread_pod_vec, read_exact_at_file, root_dir_stat_is_rx,
     run_scoped_workers, should_retry_walk_error_index, stat_root_dir,
 };
-pub(crate) use self::zidx_vfs::{cache_dir, canonicalize_clean, read_at_full};
+pub(crate) use self::zidx_vfs::{
+    cache_dir, canonicalize_clean, is_pseudo_fs_root, read_at_full,
+};
 #[cfg(all(test, unix))]
 use self::zidx_vfs::{dir_stat_is_rx, fstatat_dir};
 
@@ -1255,7 +1257,8 @@ pub(crate) fn promote_to_enclosing_git_root(canon_root: &Path) -> PathBuf {
 }
 
 fn is_hard_daemon_or_tmp_path(p: &Path) -> bool {
-    crate::proc_shared::is_ram_tmpfs_path(p)
+    zidx_vfs::is_pseudo_fs_root(p)
+        || crate::proc_shared::is_ram_tmpfs_path(p)
         || p.starts_with("/var/tmp")
         || zidx_vfs::to_slash_rel(p).is_some_and(|s| {
             [

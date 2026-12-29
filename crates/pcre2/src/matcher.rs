@@ -45,6 +45,162 @@ pub struct RegexMatcherBuilder {
     gnu_record_term: u8,
 }
 
+/// Ensure `body` can be safely wrapped inside `(?:...)` without an unclosed
+/// `\Q` or a trailing `(?x)` `# ...` comment swallowing the closing `)`.
+fn close_pcre2_subpattern_for_group(
+    body: &str,
+    initial_extended: bool,
+) -> std::borrow::Cow<'_, str> {
+    use std::borrow::Cow;
+    if !initial_extended && !body.contains("(?") && !body.contains(r"\Q") {
+        return Cow::Borrowed(body);
+    }
+    let b = body.as_bytes();
+    let mut ext = initial_extended;
+    let mut stack: Vec<bool> = Vec::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                if b.get(i + 1) == Some(&b'Q') {
+                    let Some(rel) = body[i + 2..].find(r"\E") else {
+                        return Cow::Owned(format!(r"{body}\E"));
+                    };
+                    i += 4 + rel;
+                } else if b.get(i + 1) == Some(&b'c') && i + 2 < b.len() {
+                    i += 3;
+                } else if i + 1 < b.len() {
+                    i += 1 + body[i + 1..]
+                        .chars()
+                        .next()
+                        .map_or(1, char::len_utf8);
+                } else {
+                    return Cow::Borrowed(body);
+                }
+            }
+            b'[' => {
+                i += 1 + usize::from(b.get(i + 1) == Some(&b'^'));
+                if b.get(i) == Some(&b']') {
+                    i += 1;
+                }
+                while i < b.len() {
+                    if b[i] == b'\\' {
+                        if b.get(i + 1) == Some(&b'Q') {
+                            let Some(rel) = body[i + 2..].find(r"\E") else {
+                                return Cow::Owned(format!(r"{body}\E"));
+                            };
+                            i += 4 + rel;
+                        } else if i + 1 < b.len() {
+                            i += 1 + body[i + 1..]
+                                .chars()
+                                .next()
+                                .map_or(1, char::len_utf8);
+                        } else {
+                            return Cow::Borrowed(body);
+                        }
+                    } else if b[i] == b'['
+                        && matches!(b.get(i + 1), Some(b':' | b'.' | b'='))
+                    {
+                        let d = b[i + 1];
+                        i += 2;
+                        while i + 1 < b.len()
+                            && !(b[i] == d && b[i + 1] == b']')
+                        {
+                            i += 1;
+                        }
+                        i = (i + 2).min(b.len());
+                    } else if b[i] == b']' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b'#' if ext => {
+                let Some(rel_nl) = memchr::memchr(b'\n', &b[i + 1..]) else {
+                    return Cow::Owned(format!("{body}\n"));
+                };
+                i += 1 + rel_nl + 1;
+            }
+            b'(' => {
+                if b.get(i + 1) == Some(&b'*') {
+                    let Some(rel) = memchr::memchr(b')', &b[i + 2..]) else {
+                        return Cow::Borrowed(body);
+                    };
+                    i += 3 + rel;
+                } else if b.get(i + 1) == Some(&b'?') {
+                    let rest = &body[i + 2..];
+                    if rest.starts_with('#') {
+                        let Some(rel) = memchr::memchr(b')', &b[i + 3..])
+                        else {
+                            return Cow::Borrowed(body);
+                        };
+                        i += 4 + rel;
+                    } else if rest.starts_with("P<")
+                        || (rest.starts_with('<')
+                            && !rest.starts_with("<=")
+                            && !rest.starts_with("<!"))
+                        || rest.starts_with('\'')
+                    {
+                        let off = if rest.starts_with("P<") { 2 } else { 1 };
+                        let close =
+                            if rest.starts_with('\'') { b'\'' } else { b'>' };
+                        let Some(rel) =
+                            memchr::memchr(close, &rest.as_bytes()[off..])
+                        else {
+                            return Cow::Borrowed(body);
+                        };
+                        stack.push(ext);
+                        i += 2 + off + rel + 1;
+                    } else if let Some(end_opt) = rest.find([')', ':'])
+                        && rest.as_bytes()[..end_opt].iter().all(|&c| {
+                            c == b'^' || c == b'-' || c.is_ascii_alphabetic()
+                        })
+                        && !(rest.starts_with('R') && end_opt == 1)
+                    {
+                        let opts = &rest.as_bytes()[..end_opt];
+                        let mut new_ext = ext;
+                        let mut neg = false;
+                        for &c in opts {
+                            match c {
+                                b'^' => {
+                                    new_ext = false;
+                                    neg = false;
+                                }
+                                b'-' => neg = true,
+                                b'x' => new_ext = !neg,
+                                _ => {}
+                            }
+                        }
+                        if rest.as_bytes()[end_opt] == b')' {
+                            ext = new_ext;
+                        } else {
+                            stack.push(ext);
+                            ext = new_ext;
+                        }
+                        i += 3 + end_opt;
+                    } else {
+                        stack.push(ext);
+                        i += 2;
+                    }
+                } else {
+                    stack.push(ext);
+                    i += 1;
+                }
+            }
+            b')' => {
+                if let Some(prev) = stack.pop() {
+                    ext = prev;
+                }
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Cow::Borrowed(body)
+}
+
 /// Peel leading PCRE2 start-of-pattern option verbs (`(*UTF)`, `(*UCP)`,
 /// `(*LIMIT_MATCH=...)`, etc.) that PCRE2 requires to remain at offset 0.
 fn split_leading_pcre2_option_verbs(pat: &str) -> (&str, &str) {
@@ -188,16 +344,23 @@ impl RegexMatcherBuilder {
             {
                 let (verbs, body) = split_leading_pcre2_option_verbs(s);
                 hoisted_verbs.push_str(verbs);
+                let safe_body =
+                    close_pcre2_subpattern_for_group(body, self.extended);
                 if gnu_word && patterns.len() == 1 {
-                    pats.push(body.to_string());
+                    pats.push(safe_body.into_owned());
                 } else {
-                    pats.push(format!("(?:{body})"));
+                    pats.push(format!("(?:{safe_body})"));
                 }
             } else if gnu_word && patterns.len() == 1 {
                 // `assemble_alt` supplies the only group GNU puts around it.
-                pats.push(s.to_string());
+                pats.push(
+                    close_pcre2_subpattern_for_group(s, self.extended)
+                        .into_owned(),
+                );
             } else {
-                pats.push(format!("(?:{s})"));
+                let safe_s =
+                    close_pcre2_subpattern_for_group(s, self.extended);
+                pats.push(format!("(?:{safe_s})"));
             }
         }
         let singlepat = self.assemble_alt(&hoisted_verbs, prefix, pats);
@@ -1133,5 +1296,22 @@ mod tests {
             .build(r"\w+")
             .unwrap();
         assert!(m_word.is_match("café".as_bytes()).unwrap());
+
+        let m_ext_comment = RegexMatcherBuilder::new()
+            .utf(true)
+            .ucp(true)
+            .ascii_bsd(true)
+            .build(r"(?x)\d # \d")
+            .unwrap();
+        assert!(m_ext_comment.is_match(b"7").unwrap());
+        assert!(!m_ext_comment.is_match("\u{0662}".as_bytes()).unwrap());
+
+        let m_unclosed_q = RegexMatcherBuilder::new()
+            .utf(true)
+            .ucp(true)
+            .ascii_bsd(true)
+            .build(r"\Qa+b")
+            .unwrap();
+        assert!(m_unclosed_q.is_match(b"a+b").unwrap());
     }
 }

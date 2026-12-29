@@ -1,0 +1,749 @@
+/// The character starting at byte offset `i` of `s`, plus its UTF-8 length.
+#[inline]
+fn char_at(s: &str, i: usize) -> Option<(char, usize)> {
+    let c = s.get(i..)?.chars().next()?;
+    Some((c, c.len_utf8()))
+}
+
+/// Byte offset just past the character at `i`, i.e. past an escape's operand.
+#[inline]
+fn after_char(s: &str, i: usize) -> Option<usize> {
+    char_at(s, i).map(|(_, len)| i + len)
+}
+
+fn find_bracket_close(s: &str, start: usize, is_glob: bool) -> Option<usize> {
+    let (b, n) = (s.as_bytes(), s.len());
+    let mut i = start
+        + 1
+        + usize::from(start + 1 < n && (b[start + 1] == b'^' || (is_glob && b[start + 1] == b'!')));
+    i += usize::from(b.get(i) == Some(&b']'));
+    while i < n {
+        if is_glob && b[i] == b'\\' {
+            i = after_char(s, i + 1)?;
+        } else if !is_glob
+            && b[i] == b'['
+            && let Some(&d @ (b':' | b'.' | b'=')) = b.get(i + 1)
+        {
+            i += 4 + b.get(i + 2..)?.windows(2).position(|w| w == [d, b']'])?;
+        } else if b[i] == b']' {
+            return Some(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// What glibc also decodes as one character in UTF-8 locales: the sequences for code points past
+/// U+10FFFF that UTF-8 once had. A negated bracket expression matches those; for `.`, see
+/// `Rendering`.
+const PAST_UNICODE: &str = r"(?-u:\xF4[\x90-\xBF][\x80-\xBF]{2}|[\xF5-\xF7][\x80-\xBF]{3}|\xF8[\x88-\xBF][\x80-\xBF]{3}|[\xF9-\xFB][\x80-\xBF]{4}|\xFC[\x84-\xBF][\x80-\xBF]{4}|\xFD[\x80-\xBF]{5})";
+
+/// Surrogates, which glibc's matcher takes for a `.` if it can work on bytes.
+const SURROGATE: &str = r"(?-u:\xED[\xA0-\xBF][\x80-\xBF])";
+
+// Marks in a translated pattern, for `render`. No argument can contain a NUL byte.
+/// An unescaped `.`.
+pub(crate) const DOT: &str = "\0d";
+/// Before and after a negated bracket expression. Not used in the C locale, nor are those below.
+pub(crate) const NEGATED: &str = "\0n";
+const NEGATED_END: &str = "\0m";
+/// Before and after a bracket expression with a range other than of digits.
+pub(crate) const RANGE: &str = "\0r";
+const RANGE_END: &str = "\0q";
+/// A bracket expression that glibc cannot match bytewise, for another reason than the above.
+pub(crate) const WIDE: &str = "\0w";
+
+/// How to spell what `.` and some bracket expressions match.
+///
+/// In UTF-8 locales GNU grep has two matchers, which disagree on invalid UTF-8. Its DFA only takes
+/// valid characters for a `.`, and leaves negated bracket expressions, ranges and `-w` to glibc's
+/// matcher, which also finds the spans for `-o` and takes whatever glibc decodes for a `.`. But the
+/// DFA has a say in all of that: it first rules out the lines that do not match the pattern with
+/// each bracket expression it does not support replaced by "anything".
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Rendering {
+    Dfa,
+    DfaSuperset,
+    Glibc { bytewise: bool },
+}
+
+/// Replaces the marks in `marked`, the translation of one pattern.
+pub(crate) fn render(marked: &str, how: Rendering) -> String {
+    let superset = how == Rendering::DfaSuperset;
+    let mut out = String::with_capacity(marked.len());
+    let mut parts = marked.split('\0');
+    out.push_str(parts.next().unwrap_or(""));
+    for part in parts {
+        let (mark, rest) = part.split_at(1);
+        let skip = superset && matches!(mark, "n" | "r");
+        match (mark, how) {
+            ("d", Rendering::Glibc { bytewise: true }) => {
+                out.extend(["(?:.|", PAST_UNICODE, "|", SURROGATE, ")"]);
+            }
+            ("d", Rendering::Glibc { .. }) => out.extend(["(?:.|", PAST_UNICODE, ")"]),
+            ("d", _) => out.push('.'),
+            ("n" | "r", Rendering::DfaSuperset) => out.push_str("(?:(?-u:.)*)"),
+            ("n", _) => out.push_str("(?:"),
+            ("m", Rendering::Dfa | Rendering::Glibc { .. }) => {
+                out.extend(["|", PAST_UNICODE, ")"]);
+            }
+            _ => {}
+        }
+        if !skip {
+            out.push_str(rest);
+        }
+    }
+    out
+}
+
+/// Copies the bracket expression at `start`, returning where it ends. `allow_classes` is only set
+/// in the C locale, where characters are bytes.
+fn copy_bracket_expr(
+    pat: &str,
+    start: usize,
+    out: &mut String,
+    allow_classes: bool,
+    allow_ranges: bool,
+    icase: bool,
+) -> Option<usize> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Start,
+        Single(char),
+        Dash(char),
+        Atom,
+    }
+    const CLASSES: &[&str] = &[
+        "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space",
+        "upper", "xdigit",
+    ];
+
+    if matches!(pat.as_bytes().get(start + 1), Some(b':' | b'.' | b'=')) {
+        return None;
+    }
+    let end = find_bracket_close(pat, start, false)?;
+    let (mut body, mut state) = (&pat[start + 1..end - 1], State::Start);
+    let negated = body.starts_with('^');
+    let non_ascii = !body.is_ascii();
+    let (from, mut has_range, mut only_digit_ranges) = (out.len(), false, true);
+    out.push('[');
+    if let Some(r) = body.strip_prefix('^') {
+        out.push('^');
+        body = r;
+    }
+    if let Some(r) = body.strip_prefix(']') {
+        out.push_str(r"\]");
+        state = State::Single(']');
+        body = r;
+    }
+    while !body.is_empty() {
+        if body.starts_with("[.") || body.starts_with("[=") {
+            return None;
+        }
+        if let Some(after) = body.strip_prefix("[:") {
+            let (cls, rest) = after.split_once(":]")?;
+            if !allow_classes || matches!(state, State::Dash(_)) || !CLASSES.contains(&cls) {
+                return None;
+            }
+            out.push_str("[:");
+            out.push_str(cls);
+            out.push_str(":]");
+            (state, body) = (State::Atom, rest);
+            continue;
+        }
+        if ["&&", "~~", "--"].iter().any(|op| body.starts_with(op))
+            || (icase && allow_classes && body.starts_with(r"\-"))
+        {
+            return None;
+        }
+        let mut chars = body.chars();
+        let c = chars.next()?;
+        body = chars.as_str();
+        if c == '-' {
+            match state {
+                _ if state == State::Start || body.is_empty() => {
+                    out.push_str(r"\-");
+                    state = State::Atom;
+                }
+                State::Single(s) if allow_ranges => {
+                    out.push('-');
+                    state = State::Dash(s);
+                    has_range = true;
+                }
+                _ => return None,
+            }
+        } else {
+            if let State::Dash(s) = state {
+                if !s.is_ascii()
+                    || !c.is_ascii()
+                    || s > c
+                    || (icase && s.to_ascii_uppercase() > c.to_ascii_uppercase())
+                {
+                    return None;
+                }
+                only_digit_ranges &= s.is_ascii_digit() && c.is_ascii_digit();
+                state = State::Atom;
+            } else {
+                state = State::Single(c);
+            }
+            if matches!(c, '[' | '\\') {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+    }
+    out.push(']');
+    if !allow_classes {
+        let (before, after) = if negated {
+            (NEGATED, NEGATED_END)
+        } else if !only_digit_ranges {
+            (RANGE, RANGE_END)
+        } else if has_range || non_ascii {
+            (WIDE, "")
+        } else {
+            ("", "")
+        };
+        out.insert_str(from, before);
+        out.push_str(after);
+    }
+    Some(end)
+}
+
+fn scan_outside_brackets(s: &str, is_glob: bool, mut on_outside: impl FnMut(u8) -> bool) -> bool {
+    let (b, mut i) = (s.as_bytes(), 0);
+    while i < b.len() {
+        match b[i] {
+            b'\\' => {
+                let Some(next) = after_char(s, i + 1) else {
+                    return is_glob;
+                };
+                i = next;
+            }
+            b'[' => {
+                let Some(next) = find_bracket_close(s, i, is_glob) else {
+                    return is_glob;
+                };
+                i = next;
+            }
+            ch if on_outside(ch) => return true,
+            _ => i += 1,
+        }
+    }
+    false
+}
+
+/// Whether shell glob `glob` could match all of `text` in `O(glob.len() * text.len())` time.
+/// Errs towards `true`: a bracket expression or escape can match any suffix, and `?` advances
+/// one or more bytes (conservative for multi-byte UTF-8 characters).
+pub(crate) fn glob_may_match(glob: &[u8], text: &[u8]) -> bool {
+    let n = text.len();
+    let mut cur = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    cur[0] = true;
+    for &g in glob {
+        match g {
+            b'[' | b'\\' => return cur.iter().any(|&ok| ok),
+            b'*' => {
+                let mut seen = false;
+                for i in 0..=n {
+                    seen |= cur[i];
+                    next[i] = seen;
+                }
+            }
+            b'?' => {
+                next[0] = false;
+                let mut seen = false;
+                for i in 1..=n {
+                    seen |= cur[i - 1];
+                    next[i] = seen;
+                }
+            }
+            _ => {
+                next[0] = false;
+                for i in 0..n {
+                    next[i + 1] = cur[i]
+                        && (g == text[i] || (cfg!(windows) && g.eq_ignore_ascii_case(&text[i])));
+                }
+            }
+        }
+        std::mem::swap(&mut cur, &mut next);
+        if !cur.iter().any(|&ok| ok) {
+            return false;
+        }
+    }
+    cur[n]
+}
+
+pub(crate) fn has_unescaped_ere_alt(pat: &str) -> bool {
+    scan_outside_brackets(pat, false, |c| c == b'|')
+}
+
+pub(crate) fn has_unclosed_glob_bracket(g: &str) -> bool {
+    scan_outside_brackets(g, true, |_| false)
+}
+
+fn parse_bounded_interval(pat: &str, start: usize, close: &[u8]) -> Option<(usize, usize)> {
+    let (b, n) = (pat.as_bytes(), pat.len());
+    let bound = |idx: &mut usize| -> Option<u32> {
+        let st = *idx;
+        while *idx < n && b[*idx].is_ascii_digit() {
+            *idx += 1;
+        }
+        pat[st..*idx].parse::<u32>().ok().filter(|&v| v <= 255)
+    };
+    let mut j = start;
+    let d1 = bound(&mut j)?;
+    if b.get(j) == Some(&b',') {
+        j += 1;
+        if b.get(j).is_some_and(u8::is_ascii_digit) && d1 > bound(&mut j)? {
+            return None;
+        }
+    }
+    (b.get(j..j + close.len()) == Some(close)).then_some((j, j + close.len()))
+}
+
+/// Fallback PCRE2 `\d` -> `[0-9]` / `\D` -> `[^0-9]` rewriter used only when paired with an older
+/// `zrg` binary lacking `ZRG_PCRE2_ASCII_BSD_V01`. Bails (`None` -> delegate) on inline `(?...-a`
+/// modifiers so `(?-a)\d` / `(?-aD)\d` never produce wrong answers.
+pub(crate) fn rewrite_pcre2_ascii_digits(pat: &str) -> Option<String> {
+    if !pat.contains(r"\d") && !pat.contains(r"\D") {
+        return Some(pat.to_owned());
+    }
+    if pat.contains("(?") {
+        let pb = pat.as_bytes();
+        let has_hash = pat.contains('#');
+        let mut k = 0;
+        while let Some(rel) = pat[k..].find("(?") {
+            let p = k + rel + 2;
+            if pb.get(p) != Some(&b'#') {
+                let end = pat[p..].find([')', ':']).map_or(pb.len(), |r| p + r);
+                let opts = &pat[p..end];
+                if (has_hash && opts.contains('x'))
+                    || opts.split_once('-').is_some_and(|(_, neg)| neg.contains('a'))
+                {
+                    return None;
+                }
+            }
+            k = p;
+        }
+    }
+    if pat.contains('#') && pat.contains("(*EXTENDED") {
+        return None;
+    }
+    let (b, n, mut i) = (pat.as_bytes(), pat.len(), 0usize);
+    let mut out = String::with_capacity(n + 8);
+    while i < n {
+        match b[i] {
+            b'\\' => {
+                let &esc = b.get(i + 1)?;
+                match esc {
+                    b'Q' => match pat[i + 2..].find(r"\E") {
+                        Some(rel) => {
+                            let end = i + 2 + rel + 2;
+                            out.push_str(&pat[i..end]);
+                            i = end;
+                        }
+                        None => {
+                            out.push_str(&pat[i..]);
+                            break;
+                        }
+                    },
+                    b'd' => {
+                        out.push_str("[0-9]");
+                        i += 2;
+                    }
+                    b'D' => {
+                        out.push_str("[^0-9]");
+                        i += 2;
+                    }
+                    b'c' => {
+                        let &ctrl = b.get(i + 2)?;
+                        if !ctrl.is_ascii() {
+                            return None;
+                        }
+                        out.push_str(&pat[i..i + 3]);
+                        i += 3;
+                    }
+                    _ => {
+                        let end = after_char(pat, i + 1)?;
+                        out.push_str(&pat[i..end]);
+                        i = end;
+                    }
+                }
+            }
+            b'(' if b.get(i + 1..i + 3) == Some(b"?#") => {
+                let rel = pat[i + 3..].find(')')?;
+                let end = i + 3 + rel + 1;
+                out.push_str(&pat[i..end]);
+                i = end;
+            }
+            b'[' => {
+                out.push('[');
+                i += 1;
+                if b.get(i) == Some(&b'^') {
+                    out.push('^');
+                    i += 1;
+                }
+                let (mut at_start, mut prev_dash, mut closed) = (true, false, false);
+                while i < n {
+                    if b[i] == b']' && !at_start {
+                        out.push(']');
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    if b[i] == b'['
+                        && let Some(&d @ (b':' | b'.' | b'=')) = b.get(i + 1)
+                        && let Some(rel) =
+                            b.get(i + 2..).and_then(|s| s.windows(2).position(|w| w == [d, b']']))
+                    {
+                        let end = i + 4 + rel;
+                        out.push_str(&pat[i..end]);
+                        i = end;
+                        (at_start, prev_dash) = (false, false);
+                        continue;
+                    }
+                    if b[i] == b'\\' {
+                        let &esc = b.get(i + 1)?;
+                        match esc {
+                            b'Q' | b'D' | b'c' => return None,
+                            b'd' => {
+                                if prev_dash
+                                    || (b.get(i + 2) == Some(&b'-') && b.get(i + 3) != Some(&b']'))
+                                {
+                                    return None;
+                                }
+                                out.push_str("0-9");
+                                i += 2;
+                                (at_start, prev_dash) = (false, false);
+                            }
+                            _ => {
+                                let end = after_char(pat, i + 1)?;
+                                out.push_str(&pat[i..end]);
+                                i = end;
+                                (at_start, prev_dash) = (false, false);
+                            }
+                        }
+                    } else if b[i] == b'-' {
+                        prev_dash = !at_start && !prev_dash && b.get(i + 1) != Some(&b']');
+                        out.push('-');
+                        i += 1;
+                        at_start = false;
+                    } else {
+                        let end = after_char(pat, i)?;
+                        out.push_str(&pat[i..end]);
+                        i = end;
+                        (at_start, prev_dash) = (false, false);
+                    }
+                }
+                if !closed {
+                    return None;
+                }
+            }
+            _ => {
+                let end = after_char(pat, i)?;
+                out.push_str(&pat[i..end]);
+                i = end;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// Translates a pattern, leaving marks in it that `render` has to replace.
+pub(crate) fn posix_to_rust_regex(
+    pat: &str,
+    is_bre: bool,
+    allow_classes: bool,
+    allow_ranges: bool,
+    icase: bool,
+    word_regexp: bool,
+) -> Option<String> {
+    let (b, n, mut out) = (pat.as_bytes(), pat.len(), String::with_capacity(pat.len() + 8));
+    let (mut i, mut has_atom, mut bre_anchor_ok, mut groups) =
+        (0usize, false, true, Vec::<bool>::new());
+    let mark = |atom: &mut bool, stk: &mut [bool]| {
+        *atom = true;
+        if let Some(t) = stk.last_mut() {
+            *t = true;
+        }
+    };
+
+    while i < n {
+        let at_bre_start = bre_anchor_ok;
+        bre_anchor_ok = false;
+        let (esc, ch, step) = if b[i] == b'\\' {
+            let (nxt, len) = char_at(pat, i + 1)?;
+            (true, nxt, 1 + len)
+        } else {
+            let (cur, len) = char_at(pat, i)?;
+            (false, cur, len)
+        };
+        match (esc, ch) {
+            (false, '[') => {
+                i = copy_bracket_expr(pat, i, &mut out, allow_classes, allow_ranges, icase)?;
+                mark(&mut has_atom, &mut groups);
+                continue;
+            }
+            (e, '(') if e == is_bre => {
+                groups.push(false);
+                (has_atom, bre_anchor_ok) = (false, true);
+                out.push('(');
+            }
+            (e, ')') if e == is_bre => {
+                if !groups.pop()? {
+                    return None;
+                }
+                mark(&mut has_atom, &mut groups);
+                out.push(')');
+            }
+            (e, '|') if e == is_bre => {
+                (has_atom, bre_anchor_ok) = (false, true);
+                out.push('|');
+            }
+            (false, '*') => {
+                if !has_atom {
+                    return None;
+                }
+                has_atom = false;
+                out.push('*');
+            }
+            (e, '+' | '?') if e == is_bre => {
+                if !has_atom {
+                    return None;
+                }
+                has_atom = false;
+                out.push(ch);
+            }
+            (true, '{') if is_bre => {
+                if !has_atom || !b.get(i + 2).is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+                let (body_end, next_i) = parse_bounded_interval(pat, i + 2, br"\}")?;
+                out.push('{');
+                out.push_str(&pat[i + 2..body_end]);
+                out.push('}');
+                (has_atom, i) = (false, next_i);
+                continue;
+            }
+            (false, '{') if !is_bre => {
+                let &nxt = b.get(i + 1)?;
+                // GNU's DFA and regex engines disagree on `{[`, so only it knows the answer.
+                if matches!(nxt, b',' | b'[') || (has_atom && nxt == b'}') {
+                    return None;
+                }
+                if nxt.is_ascii_digit() {
+                    if !has_atom {
+                        return None;
+                    }
+                    let (_, next_i) = parse_bounded_interval(pat, i + 1, b"}")?;
+                    out.push_str(&pat[i..next_i]);
+                    (has_atom, i) = (false, next_i);
+                    continue;
+                }
+                if word_regexp {
+                    return None;
+                }
+                mark(&mut has_atom, &mut groups);
+                out.push_str(r"\{");
+            }
+            (false, '^') if !is_bre || at_bre_start => {
+                has_atom = false;
+                out.push('^');
+            }
+            (false, '$')
+                if !is_bre
+                    || i + 1 == n
+                    || matches!(b.get(i + 1..i + 3), Some(br"\)" | br"\|")) =>
+            {
+                has_atom = false;
+                out.push('$');
+            }
+            (true, _) => {
+                let ok = if is_bre {
+                    matches!(ch, '^' | '.' | '[' | '$' | '*' | '\\')
+                } else {
+                    matches!(
+                        ch,
+                        '^' | '.'
+                            | '['
+                            | ']'
+                            | '$'
+                            | '('
+                            | ')'
+                            | '|'
+                            | '*'
+                            | '+'
+                            | '?'
+                            | '{'
+                            | '}'
+                            | '\\'
+                    )
+                };
+                if !ok {
+                    return None;
+                }
+                mark(&mut has_atom, &mut groups);
+                out.push('\\');
+                out.push(ch);
+            }
+            (false, '.') => {
+                mark(&mut has_atom, &mut groups);
+                out.push_str(DOT);
+            }
+            (false, _) => {
+                mark(&mut has_atom, &mut groups);
+                if matches!(ch, '(' | ')' | '{' | '}' | '+' | '?' | '|' | '^' | '$') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+        }
+        i += step;
+    }
+    groups.is_empty().then_some(out)
+}
+
+pub(crate) fn pattern_may_match_empty(pat: &str) -> bool {
+    const EMPTY_TOKENS: &[&str] = &[
+        "{0", "{,", r"\{0", r"\{,", "()", r"\(\)", r"\b", r"\B", r"\<", r"\>", r"\`", r"\'", r"\A",
+        r"\Z", r"\z", r"\G", r"\K", "(?=", "(?!", "(?<=", "(?<!", r"\|", "(|", "|)", "||",
+    ];
+    pat.is_empty()
+        || pat.starts_with('|')
+        || pat.ends_with('|')
+        || pat.contains(['*', '?', '^', '$'])
+        || EMPTY_TOKENS.iter().any(|tok| pat.contains(tok))
+}
+
+pub(crate) fn fold_gnu_utf8_icase(s: &str, is_fixed: bool) -> Option<String> {
+    let (mut out, mut chars) = (String::with_capacity(s.len() + 16), s.chars());
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if !is_fixed => {
+                out.push('\\');
+                out.push(chars.next()?);
+            }
+            '[' if !is_fixed => return None,
+            'i' | 'I' => out.push_str(r"(?-i:[iI\u{0131}])"),
+            'k' | 'K' => out.push_str("(?-i:[kK])"),
+            _ => {
+                if is_fixed
+                    && matches!(
+                        c,
+                        '\\' | '.'
+                            | '+'
+                            | '*'
+                            | '?'
+                            | '('
+                            | ')'
+                            | '|'
+                            | '['
+                            | ']'
+                            | '{'
+                            | '}'
+                            | '^'
+                            | '$'
+                    )
+                {
+                    out.push('\\');
+                }
+                out.push(c);
+            }
+        }
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bre_to_rust_regex(pat: &str) -> Option<String> {
+        posix_to_rust_regex(pat, true, true, true, false, false)
+    }
+    fn ere_to_rust_regex(pat: &str) -> Option<String> {
+        posix_to_rust_regex(pat, false, true, true, false, false)
+    }
+
+    #[test]
+    fn bre_ere_and_pcre2_digit_translation() {
+        assert_eq!(bre_to_rust_regex("fn foo(x: i32)").as_deref(), Some(r"fn foo\(x: i32\)"));
+        assert_eq!(bre_to_rust_regex(r"\(ab\)\1"), None);
+        assert_eq!(bre_to_rust_regex(r"\d+"), None);
+        assert_eq!(bre_to_rust_regex("a^b$c").as_deref(), Some(r"a\^b\$c"));
+        assert_eq!(bre_to_rust_regex("^head$").as_deref(), Some("^head$"));
+        assert_eq!(bre_to_rust_regex(r"a\{2\}").as_deref(), Some("a{2}"));
+        assert_eq!(bre_to_rust_regex(r"a\{2,\}").as_deref(), Some("a{2,}"));
+        assert_eq!(bre_to_rust_regex(r"a\{2,5\}").as_deref(), Some("a{2,5}"));
+        assert_eq!(bre_to_rust_regex(r"\(ab\)\{0,3\}").as_deref(), Some("(ab){0,3}"));
+        for bad_bre_iv in [r"\{2\}", r"a\{3,2\}", r"a\{256\}", r"a\{,2\}", r"a\{\}", r"a\{2"] {
+            assert_eq!(bre_to_rust_regex(bad_bre_iv), None, "{bad_bre_iv}");
+        }
+        assert_eq!(bre_to_rust_regex("[[:alpha:]]").as_deref(), Some("[[:alpha:]]"));
+        for bad in ["[[:bogus:]]", "[[:ALPHA:]]", "[[:word:]]", "[[:ascii:]]"] {
+            assert_eq!(bre_to_rust_regex(bad), None);
+        }
+        assert_eq!(
+            ere_to_rust_regex(r#"{"status": [0-9]{3}}"#).as_deref(),
+            Some(r#"\{"status": [0-9]{3}\}"#)
+        );
+        assert_eq!(ere_to_rust_regex(r"\t"), None);
+        assert_eq!(rewrite_pcre2_ascii_digits(r"\d+").as_deref(), Some("[0-9]+"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"\D+").as_deref(), Some("[^0-9]+"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"\\d\\\d").as_deref(), Some(r"\\d\\[0-9]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"(*UCP)\d").as_deref(), Some("(*UCP)[0-9]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"(?a-i)\d").as_deref(), Some("(?a-i)[0-9]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"[\d_a-f]").as_deref(), Some("[0-9_a-f]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"[^\d]").as_deref(), Some("[^0-9]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"\Q\d\E\d").as_deref(), Some(r"\Q\d\E[0-9]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"\Q\\E\d").as_deref(), Some(r"\Q\\E[0-9]"));
+        assert_eq!(rewrite_pcre2_ascii_digits(r"(?#\d)\d").as_deref(), Some(r"(?#\d)[0-9]"));
+        for pcre2_del in [
+            r"[\D]",
+            r"[^\D]",
+            r"[a-\d]",
+            r"[\d-z]",
+            r"[\Q\d\E]",
+            r"(?-a)\d",
+            r"(?-aD)\d",
+            r"(?i-a)\d",
+            r"(?-ia)\d",
+            r"(?-a:\d)",
+        ] {
+            assert_eq!(rewrite_pcre2_ascii_digits(pcre2_del), None, "{pcre2_del}");
+        }
+        assert!(!has_unclosed_glob_bracket("*.[ch]"));
+        assert!(has_unclosed_glob_bracket("[") && has_unclosed_glob_bracket("foo[bar"));
+        assert_eq!(
+            posix_to_rust_regex(r"\(^a\)", true, true, true, false, false).as_deref(),
+            Some("(^a)")
+        );
+        assert_eq!(
+            posix_to_rust_regex(r"\(a\|^b\)", true, true, true, false, false).as_deref(),
+            Some("(a|^b)")
+        );
+        assert_eq!(
+            posix_to_rust_regex(r"\\(^a", true, true, true, false, false).as_deref(),
+            Some(r"\\\(\^a")
+        );
+        assert_eq!(posix_to_rust_regex("{x", false, true, true, false, true), None);
+    }
+
+    #[test]
+    fn glob_may_match_polynomial_on_pathological_wildcards() {
+        let a40 = vec![b'a'; 40];
+        let stars = b"*a*a*a*a*a*a*a*a*a*aX";
+        let qmarks = b"??????????X";
+        let t0 = std::time::Instant::now();
+        assert!(!glob_may_match(stars, &a40));
+        assert!(!glob_may_match(qmarks, &a40));
+        assert!(t0.elapsed() < std::time::Duration::from_millis(50));
+        assert!(glob_may_match(b"*a*a*", &a40));
+        assert!(glob_may_match(b"src", b"src"));
+        assert!(glob_may_match(b"s?c", b"src"));
+        assert!(glob_may_match(b"s[a-z]c", b"src"));
+        assert!(!glob_may_match(b"foo", b"bar"));
+    }
+}

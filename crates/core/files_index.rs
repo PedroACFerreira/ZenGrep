@@ -137,13 +137,6 @@ impl BufferedPathEmitter {
         }
         Ok(())
     }
-
-    fn flush_best_effort(&mut self) {
-        if !self.printer.get_mut().as_slice().is_empty() {
-            let _ = self.bufwtr.print(self.printer.get_mut());
-            self.printer.get_mut().clear();
-        }
-    }
 }
 
 #[inline]
@@ -1104,10 +1097,6 @@ fn execute_verified_files_root(
                             continue;
                         }
                         Err(_) => {
-                            if !collect_vec {
-                                emitter.flush_best_effort();
-                                return Ok(Some(emitter.matched));
-                            }
                             return Ok(bail_stale_files_zidx(
                                 &vr.scoped.idx_root,
                             ));

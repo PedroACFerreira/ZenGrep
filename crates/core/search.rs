@@ -31,6 +31,7 @@ struct Config {
     preprocessor: Option<std::path::PathBuf>,
     preprocessor_globs: ignore::overrides::Override,
     search_zip: bool,
+    explicit_files_only: bool,
     binary_implicit: grep::searcher::BinaryDetection,
     binary_explicit: grep::searcher::BinaryDetection,
 }
@@ -41,6 +42,7 @@ impl Default for Config {
             preprocessor: None,
             preprocessor_globs: ignore::overrides::Override::empty(),
             search_zip: false,
+            explicit_files_only: false,
             binary_implicit: grep::searcher::BinaryDetection::none(),
             binary_explicit: grep::searcher::BinaryDetection::none(),
         }
@@ -115,6 +117,14 @@ impl SearchWorkerBuilder {
         yes: bool,
     ) -> &mut SearchWorkerBuilder {
         self.config.search_zip = yes;
+        self
+    }
+
+    pub(crate) fn explicit_files_only(
+        &mut self,
+        yes: bool,
+    ) -> &mut SearchWorkerBuilder {
+        self.config.explicit_files_only = yes;
         self
     }
 
@@ -274,7 +284,9 @@ impl<W: WriteColor> SearchWorker<W> {
         &mut self,
         path: &Path,
     ) -> io::Result<std::fs::File> {
-        if let Some(file) = self.dir_fd_cache.open_child(path) {
+        if !self.config.explicit_files_only
+            && let Some(file) = self.dir_fd_cache.open_child(path)
+        {
             return Ok(file);
         }
         std::fs::File::open(path)
@@ -444,7 +456,9 @@ impl<W: WriteColor> SearchWorker<W> {
         known_len: Option<u64>,
     ) -> io::Result<SearchResult> {
         #[cfg(unix)]
-        if let Some(file) = self.dir_fd_cache.open_child(path) {
+        if !self.config.explicit_files_only
+            && let Some(file) = self.dir_fd_cache.open_child(path)
+        {
             return self
                 .run_sink_source(path, OpenFileSource(&file, known_len));
         }
@@ -745,8 +759,12 @@ fn search_with_sink_runner<M: Matcher, W: WriteColor, R: SinkRunner>(
                 (wrapped.saw_binary_match, wrapped.printed_any_text);
             let emit_bin_notice = wrapped.gnu_compat_convert && bin_matched;
             drop(wrapped);
-            let (has_m, stats) =
-                (bin_matched || sink.has_match(), sink.stats().cloned());
+            let gnu_without_match = crate::messages::is_gnu_grep_compat()
+                && searcher.binary_detection().quit_byte().is_some()
+                && sink.binary_byte_offset().is_some();
+            let has_m =
+                !gnu_without_match && (bin_matched || sink.has_match());
+            let stats = sink.stats().cloned();
             drop(sink);
             if emit_bin_notice {
                 let _ = io::Write::flush(p.get_mut());

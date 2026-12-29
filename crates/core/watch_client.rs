@@ -120,11 +120,64 @@ mod rpc {
         })
     }
 
+    const WATCH_BACKOFF_MS: u64 = 5_000;
+
+    #[inline]
+    fn now_epoch_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis() as u64)
+    }
+
+    #[inline]
+    fn is_io_timeout(err: &std::io::Error) -> bool {
+        matches!(
+            err.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+        )
+    }
+
+    #[inline]
+    fn watch_backoff_path(cdir: &Path, canon_root: &Path) -> PathBuf {
+        zidx_vfs::cache_artifact_path(
+            cdir,
+            &zidx_vfs::watch_stem(canon_root),
+            "wbackoff",
+        )
+    }
+
+    fn record_watch_backoff(cdir: &Path, canon_root: &Path) {
+        let until_ms = now_epoch_ms().saturating_add(WATCH_BACKOFF_MS);
+        if let Ok(mut f) = zidx_vfs::open_private_rw_file(
+            &watch_backoff_path(cdir, canon_root),
+            true,
+        ) {
+            let _ = f.write_all(&until_ms.to_le_bytes());
+        }
+    }
+
+    fn has_active_watch_backoff(cdir: &Path, canon_root: &Path) -> bool {
+        let p = watch_backoff_path(cdir, canon_root);
+        let Some((mut f, len)) = zidx_vfs::open_verified_zidx_file(&p) else {
+            return false;
+        };
+        let mut buf = [0u8; 8];
+        if len == 8
+            && f.read_exact(&mut buf).is_ok()
+            && now_epoch_ms() < u64::from_le_bytes(buf)
+        {
+            return true;
+        }
+        let _ = fs::remove_file(&p);
+        false
+    }
+
     pub(in crate::trigram_index) fn clear_watch_fail(
         cdir: &Path,
         canon_root: &Path,
     ) {
         let _ = fs::remove_file(watch_fail_path(cdir, canon_root));
+        let _ = fs::remove_file(watch_backoff_path(cdir, canon_root));
     }
 
     /// Asks the watcher whether `idx` is still current. A verified-clean reply (the daemon fully
@@ -163,6 +216,9 @@ mod rpc {
         expected_header_csum: u64,
         stamp: Option<FileIdStamp>,
     ) -> (WatchStatus, bool) {
+        if has_active_watch_backoff(cdir, canon_root) {
+            return (WatchStatus::Fallback { should_spawn: false }, false);
+        }
         let respawn = || WatchStatus::Fallback {
             should_spawn: read_watch_fail(cdir, canon_root)
                 .map(|(csum, _)| csum)
@@ -183,9 +239,13 @@ mod rpc {
             req[9..].copy_from_slice(&st.to_le_bytes());
         }
         let mut tag = [0u8; 1];
-        if stream.write_all(&req).is_err()
-            || stream.read_exact(&mut tag).is_err()
+        if let Err(err) =
+            stream.write_all(&req).and_then(|()| stream.read_exact(&mut tag))
         {
+            if is_io_timeout(&err) {
+                record_watch_backoff(cdir, canon_root);
+                return (WatchStatus::Fallback { should_spawn: false }, false);
+            }
             return (respawn(), false);
         }
         let status = match tag[0] {
@@ -195,14 +255,22 @@ mod rpc {
             STATUS_CLEAN => WatchStatus::Clean,
             STATUS_DIRTY_DIRS => {
                 let mut cnt_buf = [0u8; 2];
-                let cnt = stream
-                    .read_exact(&mut cnt_buf)
-                    .map_or(0, |()| usize::from(u16::from_le_bytes(cnt_buf)));
+                let cnt = match stream.read_exact(&mut cnt_buf) {
+                    Ok(()) => usize::from(u16::from_le_bytes(cnt_buf)),
+                    Err(err) => {
+                        if is_io_timeout(&err) {
+                            record_watch_backoff(cdir, canon_root);
+                        }
+                        0
+                    }
+                };
                 let mut raw = vec![0u8; cnt.min(MAX_DIRTY_DIRS) * 4];
-                if cnt == 0
-                    || cnt > MAX_DIRTY_DIRS
-                    || stream.read_exact(&mut raw).is_err()
-                {
+                if cnt == 0 || cnt > MAX_DIRTY_DIRS {
+                    WatchStatus::Fallback { should_spawn: false }
+                } else if let Err(err) = stream.read_exact(&mut raw) {
+                    if is_io_timeout(&err) {
+                        record_watch_backoff(cdir, canon_root);
+                    }
                     WatchStatus::Fallback { should_spawn: false }
                 } else {
                     let (dis, _) = raw.as_chunks::<4>();
@@ -265,6 +333,11 @@ mod rpc {
                 let _ = stream.read(&mut [0u8; 1]);
             }
             let _ = fs::remove_file(ent.path());
+            if let Some(stem) = s.strip_suffix(".wsock") {
+                let _ = fs::remove_file(zidx_vfs::cache_artifact_path(
+                    dir, stem, "wbackoff",
+                ));
+            }
         });
     }
 
@@ -444,6 +517,9 @@ mod rpc {
     ) -> Option<(UnixStream, PathBuf, String)> {
         let cdir = cache_dir();
         let connect = |root: &Path| {
+            if has_active_watch_backoff(&cdir, root) {
+                return None;
+            }
             connect_sock_in_dir(&cdir, &watch_sock_name(root)).filter(
                 |stream| prepare_authenticated_stream(stream, timeout_ms),
             )
@@ -499,7 +575,8 @@ mod rpc {
                 disp.push('/');
             }
         }
-        let (mut stream, _, sub) = connect_covering_watcher(canon_root, 200)?;
+        let (mut stream, watch_root, sub) =
+            connect_covering_watcher(canon_root, 200)?;
         let (req, is_exact) = encode_request(
             b'F',
             order,
@@ -512,9 +589,23 @@ mod rpc {
         if !is_exact {
             return None;
         }
-        stream.write_all(&req).ok()?;
+        if let Err(err) = stream.write_all(&req) {
+            if is_io_timeout(&err) {
+                record_watch_backoff(&cache_dir(), &watch_root);
+            }
+            return None;
+        }
         let mut head = [0u8; 9];
-        let listing = receive_with_file(&stream, &mut head)?;
+        let listing = match receive_with_file(&stream, &mut head) {
+            Ok(Some(f)) => f,
+            Ok(None) => return None,
+            Err(err) => {
+                if is_io_timeout(&err) {
+                    record_watch_backoff(&cache_dir(), &watch_root);
+                }
+                return None;
+            }
+        };
         let len = u64::from_le_bytes(head[1..].try_into().unwrap());
         (head[0] == STATUS_FILES_STREAM
             && listing.metadata().ok()?.len() == len)
@@ -557,9 +648,16 @@ mod rpc {
             &sub,
             Some(plan),
         )?;
-        stream.write_all(&req).ok()?;
         let mut reply = Vec::with_capacity(256);
-        stream.read_to_end(&mut reply).ok()?;
+        if let Err(err) = stream
+            .write_all(&req)
+            .and_then(|()| stream.read_to_end(&mut reply))
+        {
+            if is_io_timeout(&err) {
+                record_watch_backoff(&cache_dir(), &idx_root);
+            }
+            return None;
+        }
 
         let want_tag = if want_stats {
             STATUS_SPARSE_JSON

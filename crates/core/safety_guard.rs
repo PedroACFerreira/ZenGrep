@@ -289,8 +289,20 @@ fn is_umbrella_key(key: &str) -> bool {
 }
 
 #[inline]
+fn canonicalize_dir(p: &Path) -> std::io::Result<PathBuf> {
+    #[cfg(any(unix, windows))]
+    {
+        crate::trigram_index::canonicalize_clean(p)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        fs::canonicalize(p)
+    }
+}
+
+#[inline]
 fn canonical_is_umbrella(p: &Path) -> bool {
-    fs::canonicalize(p)
+    canonicalize_dir(p)
         .ok()
         .is_some_and(|c| is_umbrella_key(&lexical_dir_key(&c)))
 }
@@ -315,11 +327,22 @@ pub(crate) fn check_bounded_discovery(
     cwd: &Path,
     max_depth: Option<usize>,
 ) -> anyhow::Result<()> {
+    check_bounded_discovery_cached(paths, cwd, false, max_depth).map(|_| ())
+}
+
+pub(crate) fn check_bounded_discovery_cached(
+    paths: &[PathBuf],
+    cwd: &Path,
+    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    cwd_is_kernel_canonical: bool,
+    max_depth: Option<usize>,
+) -> anyhow::Result<Vec<(PathBuf, PathBuf)>> {
     if crate::telemetry::env_bool_flag("ZRG_ALLOW_UMBRELLA") == Some(true)
         || max_depth.is_some_and(|d| d <= 2)
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
+    let mut canon_dirs = Vec::new();
     for p in paths {
         if p == Path::new("-") {
             continue;
@@ -355,6 +378,10 @@ pub(crate) fn check_bounded_discovery(
                     if is_umbrella_key(&key) {
                         bail_umbrella(&key, &resolved)?;
                     }
+                    #[cfg(target_os = "linux")]
+                    if cwd_is_kernel_canonical {
+                        canon_dirs.push((direct.clone(), direct));
+                    }
                     continue;
                 }
                 if !ft.is_symlink() {
@@ -373,11 +400,17 @@ pub(crate) fn check_bounded_discovery(
         }
         let resolved = lexical_clean(&raw_target);
         let key = lexical_dir_key(&resolved);
-        if is_umbrella_key(&key) || canonical_is_umbrella(&raw_target) {
+        if is_umbrella_key(&key) {
             bail_umbrella(&key, &resolved)?;
         }
+        if let Ok(canon) = canonicalize_dir(&raw_target) {
+            if is_umbrella_key(&lexical_dir_key(&canon)) {
+                bail_umbrella(&key, &resolved)?;
+            }
+            canon_dirs.push((raw_target.into_owned(), canon));
+        }
     }
-    Ok(())
+    Ok(canon_dirs)
 }
 
 #[cold]

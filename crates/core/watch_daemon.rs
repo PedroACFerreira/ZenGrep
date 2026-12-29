@@ -381,11 +381,11 @@ mod imp {
         }
     }
 
-    /// Counterpart of [`send_with_file`]; `None` unless `head` was filled and a file came with it.
+    /// Counterpart of [`send_with_file`]; `Ok(None)` unless `head` was filled and a file came with it.
     pub(super) fn receive_with_file(
         stream: &UnixStream,
         head: &mut [u8],
-    ) -> Option<File> {
+    ) -> std::io::Result<Option<File>> {
         let mut iov = libc::iovec {
             iov_base: head.as_mut_ptr().cast(),
             iov_len: head.len(),
@@ -398,15 +398,17 @@ mod imp {
         let recv_flags = 0;
         unsafe {
             let n = libc::recvmsg(stream.as_raw_fd(), &mut msg, recv_flags);
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
             let cmsg = libc::CMSG_FIRSTHDR(&msg);
-            if n < 0
-                || cmsg.is_null()
+            if cmsg.is_null()
                 || ((*cmsg).cmsg_level, (*cmsg).cmsg_type)
                     != (libc::SOL_SOCKET, libc::SCM_RIGHTS)
                 || (*cmsg).cmsg_len as usize
                     != libc::CMSG_LEN(FD_BYTES) as usize
             {
-                return None;
+                return Ok(None);
             }
             let raw_fd =
                 libc::CMSG_DATA(cmsg).cast::<libc::c_int>().read_unaligned();
@@ -415,7 +417,7 @@ mod imp {
                 let _ = libc::fcntl(raw_fd, libc::F_SETFD, libc::FD_CLOEXEC);
             }
             let file = File::from_raw_fd(raw_fd);
-            (n as usize == head.len()).then_some(file)
+            Ok((n as usize == head.len()).then_some(file))
         }
     }
 
@@ -1900,6 +1902,11 @@ mod imp {
             let _ = fs::remove_file(&tmp_sock);
             return;
         }
+        let _ = fs::remove_file(zidx_vfs::cache_artifact_path(
+            &cdir,
+            &zidx_vfs::watch_stem(canon_root),
+            "wbackoff",
+        ));
 
         let (idx_path, idle_dur) =
             (index_file_path(canon_root), idle_timeout());

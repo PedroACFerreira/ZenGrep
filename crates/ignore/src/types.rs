@@ -571,6 +571,34 @@ impl TypesBuilder {
         }
         self
     }
+
+    /// Returns true if `target` is `all` or a built-in default file type name.
+    pub fn is_default_type_name(target: &str) -> bool {
+        target == "all"
+            || DEFAULT_TYPES.iter().any(|&(names, _)| names.contains(&target))
+    }
+
+    /// Validates all selected/negated file type names and custom globs without
+    /// compiling the `GlobSet` DFA or sorting definitions.
+    pub fn validate_selections(&self) -> Result<(), Error> {
+        for selection in &self.selections {
+            let Some(def) = self.types.get(selection.name()) else {
+                return Err(Error::UnrecognizedFileType(
+                    selection.name().to_string(),
+                ));
+            };
+            for glob in &def.globs {
+                GlobBuilder::new(glob)
+                    .literal_separator(true)
+                    .build()
+                    .map_err(|err| Error::Glob {
+                        glob: Some(glob.to_string()),
+                        err: err.kind().to_string(),
+                    })?;
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

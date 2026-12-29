@@ -111,6 +111,49 @@ impl DirEntry {
         self.dent.is_dir()
     }
 
+    /// Creates a synthetic entry representing standard input (`-`).
+    pub fn stdin() -> DirEntry {
+        DirEntry::new_stdin()
+    }
+
+    /// Creates a depth-0 entry for an explicit non-directory path without
+    /// constructing a `WalkBuilder` or loading git/global ignore files.
+    ///
+    /// Returns `None` if `path` resolves to a directory so the caller can
+    /// fall back to full recursive directory walking.
+    pub fn explicit_non_dir(
+        path: PathBuf,
+        cached_meta: Option<fs::Metadata>,
+        follow_links: bool,
+    ) -> Option<Result<DirEntry, Error>> {
+        if path == Path::new("-") {
+            return Some(Ok(DirEntry::new_stdin()));
+        }
+        if let Some(md) = cached_meta {
+            if md.is_dir() {
+                return None;
+            }
+            let follow = follow_links || md.is_file();
+            return Some(Ok(DirEntry::new_raw(
+                DirEntryRaw::from_metadata(0, path, follow, md),
+                None,
+            )));
+        }
+        let wd = WalkDir::new(&path)
+            .follow_links(follow_links || path.is_file())
+            .max_depth(0);
+        match wd.into_iter().next()? {
+            Ok(ent) => {
+                if walkdir_is_dir(&ent) {
+                    None
+                } else {
+                    Some(Ok(DirEntry::new_walkdir(ent, None)))
+                }
+            }
+            Err(err) => Some(Err(Error::from_walkdir(err))),
+        }
+    }
+
     fn new_stdin() -> DirEntry {
         DirEntry { dent: DirEntryInner::Stdin, err: None, known_len: None }
     }
@@ -404,6 +447,59 @@ impl DirEntryRaw {
             io::ErrorKind::Other,
             "unsupported platform",
         )))
+    }
+
+    #[cfg(windows)]
+    fn from_metadata(
+        depth: usize,
+        pb: PathBuf,
+        link: bool,
+        md: fs::Metadata,
+    ) -> DirEntryRaw {
+        DirEntryRaw {
+            path: pb,
+            ty: md.file_type(),
+            follow_link: link,
+            depth,
+            metadata: md,
+        }
+    }
+
+    #[cfg(unix)]
+    fn from_metadata(
+        depth: usize,
+        pb: PathBuf,
+        link: bool,
+        md: fs::Metadata,
+    ) -> DirEntryRaw {
+        use std::os::unix::fs::MetadataExt;
+
+        let known_len = (md.is_file() && md.len() > 0).then(|| md.len());
+        DirEntryRaw {
+            path: pb,
+            ty: md.file_type(),
+            follow_link: link,
+            depth,
+            ino: md.ino(),
+            known_len,
+        }
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn from_metadata(
+        depth: usize,
+        pb: PathBuf,
+        link: bool,
+        md: fs::Metadata,
+    ) -> DirEntryRaw {
+        let known_len = (md.is_file() && md.len() > 0).then(|| md.len());
+        DirEntryRaw {
+            path: pb,
+            ty: md.file_type(),
+            follow_link: link,
+            depth,
+            known_len,
+        }
     }
 
     #[cfg(windows)]
@@ -1192,6 +1288,14 @@ impl Walk {
             }
         }
         Ok(false)
+    }
+
+    /// Skips descending into the most recently yielded directory, or skips the
+    /// remaining entries of the directory currently being iterated.
+    pub fn skip_current_dir(&mut self) {
+        if let Some(ref mut it) = self.it {
+            it.it.skip_current_dir();
+        }
     }
 }
 

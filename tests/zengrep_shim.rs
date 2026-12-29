@@ -1131,6 +1131,33 @@ fn shim_self_appending_closed_fds_and_sigpipe_parity() {
         "exp_stderr={}",
         String::from_utf8_lossy(&exp_stderr)
     );
+
+    // `-L` with inherited SIG_IGN on SIGPIPE strips `(os error 32)` to match GNU grep.
+    let mut l_cmd = Command::new(&lay.grep);
+    l_cmd
+        .current_dir(dir.path())
+        .env("PATH", &lay.path)
+        .env("LC_ALL", "C")
+        .env("ZRG_FORCE_SHIM_ZRG", "1")
+        .args(["-L", "zzz_nomatch", "big.txt"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    unsafe {
+        l_cmd.pre_exec(|| {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut l_ch = l_cmd.spawn().unwrap();
+    drop(l_ch.stdout.take());
+    let l_out = l_ch.wait_with_output().unwrap();
+    let l_err = String::from_utf8_lossy(&l_out.stderr);
+    assert_eq!(l_out.status.code(), Some(2), "stderr={l_err}");
+    assert!(
+        l_err.contains("write error: Broken pipe")
+            && !l_err.contains("(os error"),
+        "stderr={l_err}"
+    );
 }
 
 fn run_on_pty(
@@ -1296,6 +1323,7 @@ fn shim_pcre2_ascii_digits_parity() {
         dir.path(),
         &[
             ("arab.txt", "\u{0662}\n"),
+            ("arab_inline.txt", "a\u{0661}b\n"),
             ("ascii.txt", "7\n"),
             ("lit_d.txt", "\\d\n"),
             ("lit_7.txt", "\\7\n"),
@@ -1310,19 +1338,24 @@ fn shim_pcre2_ascii_digits_parity() {
         (r"\\\d", true),
         (r"(*UCP)\d", true),
         (r"(*UCP)\D", true),
+        (r"(?-a)\d", true),
+        (r"(?-aD)\d", true),
+        (r"(?i-a)\d", true),
         (r"[\d]", true),
         (r"[^\d]", true),
+        (r"[\D]", true),
+        (r"[^\D]", true),
+        (r"[a-\d]", true),
         (r"\Q\d\E", true),
         (r"\Q\\E\d", true),
         (r"(?#\d)\d", true),
         ("[[:digit:]]", true),
         (r"\w", true),
-        (r"[\D]", false),
-        (r"[^\D]", false),
-        ("(?x)\\d # \\d", false),
+        ("(?x)\\d # \\d", true),
     ] {
         for f in [
             "arab.txt",
+            "arab_inline.txt",
             "ascii.txt",
             "lit_d.txt",
             "lit_7.txt",
@@ -1354,6 +1387,17 @@ fn shim_pcre2_ascii_digits_parity() {
             );
         }
     }
+    for pat in
+        [r"(?-a)\d", r"(?-aD)\d", r"(*UCP)\d", r"[\D]", r"[^\D]", r"[a-\d]"]
+    {
+        let input = "a\u{0661}b\n".as_bytes();
+        assert_same(
+            &run_piped(&lay.grep, &lay.path, &["-P", pat], input),
+            &run_piped(&lay.sys, &lay.path, &["-P", pat], input),
+            false,
+            &format!("piped {pat}"),
+        );
+    }
 }
 
 #[test]
@@ -1384,14 +1428,17 @@ fn shim_force_zrg_probe_cache_and_small_file_delegation() {
         String::from_utf8_lossy(&refused.stderr)
     );
 
-    // 2. Non-sibling `ZRG_BIN` and `PATH` installs populate multi-slot `ZRGPRB02` cache.
-    let (shim_only, zbin1, zbin2, pcache) = (
+    // 2. Non-sibling `ZRG_BIN` and `PATH` installs populate multi-slot `ZRGPRB03` cache,
+    // while trusted sibling `zrg` (non-`-P`) skips `.shim_zrg_probe` completely.
+    let (shim_only, sib_fast, sib_cache, zbin1, zbin2, pcache) = (
         dir.path().join("shim_only"),
+        dir.path().join("sib_fast"),
+        dir.path().join("sib_cache"),
         dir.path().join("zbin1"),
         dir.path().join("zbin2"),
         dir.path().join("probe_cache"),
     );
-    for d in [&shim_only, &zbin1, &zbin2, &pcache] {
+    for d in [&shim_only, &sib_fast, &sib_cache, &zbin1, &zbin2, &pcache] {
         fs::create_dir_all(d).unwrap();
     }
     fs::copy(&shim, shim_only.join("grep")).unwrap();
@@ -1400,14 +1447,34 @@ fn shim_force_zrg_probe_cache_and_small_file_delegation() {
         fs::Permissions::from_mode(0o755),
     )
     .unwrap();
+    for (src, dst) in
+        [(&shim, sib_fast.join("grep")), (&zrg, sib_fast.join("zrg"))]
+    {
+        fs::copy(src, &dst).unwrap();
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     for dst in [zbin1.join("zrg"), zbin2.join("zrg")] {
         fs::copy(&zrg, &dst).unwrap();
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).unwrap();
     }
     let big_txt = dir.path().join("big.txt");
-    fs::write(&big_txt, format!("{}needle\n", "filler line\n".repeat(6_000)))
+    fs::write(&big_txt, format!("{}needle\n", "filler line\n".repeat(48_000)))
         .unwrap();
-    assert!(fs::metadata(&big_txt).unwrap().len() >= 65_536);
+    assert!(fs::metadata(&big_txt).unwrap().len() >= 524_288);
+
+    let out_sib = Command::new(sib_fast.join("grep"))
+        .env("PATH", lay.sys.parent().unwrap())
+        .env("ZRG_CACHE_DIR", &sib_cache)
+        .env("ZRG_FORCE_SHIM_ZRG", "1")
+        .env("LC_ALL", "C.UTF-8")
+        .args(["-c", "needle", big_txt.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        (out_sib.status.code(), &out_sib.stdout[..]),
+        (Some(0), &b"1\n"[..])
+    );
+    assert!(!sib_cache.join(".shim_zrg_probe").exists());
 
     let out_zb = Command::new(shim_only.join("grep"))
         .env("PATH", lay.sys.parent().unwrap())
@@ -1443,7 +1510,7 @@ fn shim_force_zrg_probe_cache_and_small_file_delegation() {
     );
 
     let probe_bytes = fs::read(pcache.join(".shim_zrg_probe")).unwrap();
-    assert_eq!(&probe_bytes[..8], b"ZRGPRB02");
+    assert_eq!(&probe_bytes[..8], b"ZRGPRB03");
     assert_eq!(probe_bytes.len(), 8 + 8 * 48);
     // Both `zbin2/zrg` (slot 0) and `zbin1/zrg` (slot 1) remain present in the MRU table.
     assert_ne!(probe_bytes[8 + 40] & 1, 0);
@@ -1466,11 +1533,12 @@ fn shim_force_zrg_probe_cache_and_small_file_delegation() {
     );
     assert_eq!(
         &fs::read(xdg_cache.join("zrg/v2/.shim_zrg_probe")).unwrap()[..8],
-        b"ZRGPRB02"
+        b"ZRGPRB03"
     );
 
-    // 3. Single explicit file `< 64 KiB` delegates directly to system `grep` when not forced,
-    // while `>= 64 KiB` single file, multi-file, and `-r` route to `zrg`.
+    // 3. Small explicit files (`1..=8` files totaling `< 256 KiB`, or `< 512 KiB` when
+    // case-sensitive & non-PCRE2) and seekable `< 256 KiB` `stdin` fast-delegate via single
+    // `execvp` to system `grep`, while `>= 256–512 KiB` files, pipes, and `-r` route to `zrg`.
     let broken_zrg_dir = dir.path().join("broken_sib");
     fs::create_dir_all(&broken_zrg_dir).unwrap();
     fs::copy(&shim, broken_zrg_dir.join("grep")).unwrap();
@@ -1489,6 +1557,27 @@ fn shim_force_zrg_probe_cache_and_small_file_delegation() {
         fs::Permissions::from_mode(0o755),
     )
     .unwrap();
+    write_tree(
+        dir.path(),
+        &[
+            ("small2.txt", "abab\n"),
+            (
+                "mid300k.txt",
+                &format!("{}abab\n", "filler line\n".repeat(25_000)),
+            ),
+        ],
+    );
+    let run_broken = |args: &[&str]| {
+        Command::new(broken_zrg_dir.join("grep"))
+            .current_dir(dir.path())
+            .env("PATH", lay.sys.parent().unwrap())
+            .env("ZRG_CACHE_DIR", &pcache)
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap()
+    };
     let forced_hits_sib = Command::new(broken_zrg_dir.join("grep"))
         .current_dir(dir.path())
         .env("PATH", lay.sys.parent().unwrap())
@@ -1500,19 +1589,78 @@ fn shim_force_zrg_probe_cache_and_small_file_delegation() {
         .status()
         .unwrap();
     assert_eq!(forced_hits_sib.code(), Some(77));
-    let small_delegated = Command::new(broken_zrg_dir.join("grep"))
+    for args in [
+        &["abab", "small.txt"][..],
+        &["-h", "abab", "small.txt", "small2.txt"],
+        &["abab", "mid300k.txt"],
+    ] {
+        let out = run_broken(args);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected sys grep for {args:?}"
+        );
+    }
+    assert_eq!(
+        run_broken(&["-i", "abab", "mid300k.txt"]).status.code(),
+        Some(77)
+    );
+    assert_eq!(run_broken(&["needle", "big.txt"]).status.code(), Some(77));
+
+    let seek_in = Command::new(broken_zrg_dir.join("grep"))
         .current_dir(dir.path())
         .env("PATH", lay.sys.parent().unwrap())
         .env("ZRG_CACHE_DIR", &pcache)
         .env("ZRG_TELEMETRY", "0")
         .env("LC_ALL", "C.UTF-8")
-        .args(["abab", "small.txt"])
+        .arg("abab")
+        .stdin(Stdio::from(
+            fs::File::open(dir.path().join("small.txt")).unwrap(),
+        ))
         .output()
         .unwrap();
     assert_eq!(
-        (small_delegated.status.code(), &small_delegated.stdout[..]),
+        (seek_in.status.code(), &seek_in.stdout[..]),
         (Some(0), &b"abab\n"[..])
     );
+
+    let mut pipe_ch = Command::new(broken_zrg_dir.join("grep"))
+        .current_dir(dir.path())
+        .env("PATH", lay.sys.parent().unwrap())
+        .env("ZRG_CACHE_DIR", &pcache)
+        .env("ZRG_TELEMETRY", "0")
+        .env("LC_ALL", "C.UTF-8")
+        .arg("abab")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pipe_ch.stdin.take().unwrap().write_all(b"abab\n").unwrap();
+    assert_eq!(pipe_ch.wait().unwrap().code(), Some(77));
+
+    // 4. Explicit large-file `-I` (`--binary-files=without-match`) accelerates via `zrg`.
+    #[cfg(feature = "pcre2")]
+    {
+        let mut bin_big = b"filler line\n".repeat(48_000);
+        bin_big.extend_from_slice(b"needle\0tail\n");
+        let big_bin = dir.path().join("big_bin.dat");
+        fs::write(&big_bin, &bin_big).unwrap();
+        for f in [big_txt.to_str().unwrap(), big_bin.to_str().unwrap()] {
+            for force in [false, true] {
+                let args = ["-I", "needle", f];
+                assert_same(
+                    &run_prog_lc(
+                        &lay.grep, None, &lay.path, "C.UTF-8", force, &args,
+                    ),
+                    &run_prog_lc(
+                        &lay.sys, None, &lay.path, "C.UTF-8", false, &args,
+                    ),
+                    false,
+                    &format!("-I {f} force={force}"),
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -1645,20 +1793,49 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
         );
     }
 
-    // `-L` write error on `/dev/full` exits 2.
+    // `-I` on a large file (and piped stdin) with an early text match followed
+    // by a late NUL byte must match GNU grep exit code 1 (`without-match`).
+    let mut late_nul = b"alpha early line\n".to_vec();
+    late_nul.extend(std::iter::repeat_n(b'x', 700 * 1024));
+    late_nul.extend_from_slice(b"\n\0binary tail\n");
+    fs::write(dir.path().join("late_nul.bin"), &late_nul).unwrap();
+    let run_file = |prog: &Path, fz: bool| {
+        let mut cmd = Command::new(prog);
+        cmd.current_dir(dir.path())
+            .env("PATH", &lay.path)
+            .env("LC_ALL", "C.UTF-8")
+            .args(["-I", "alpha", "late_nul.bin"]);
+        if fz {
+            cmd.env("ZRG_FORCE_SHIM_ZRG", "1");
+        }
+        cmd.output().unwrap()
+    };
+    assert_same(
+        &run_file(&lay.grep, false),
+        &run_file(&lay.sys, false),
+        false,
+        "grep -I late_nul.bin",
+    );
+
+    // `-L` write error on `/dev/full` exits 2 without `(os error N)` suffix.
     if Path::new("/dev/full").exists() {
         let devfull =
             fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
-        let st = Command::new(&lay.grep)
+        let out = Command::new(&lay.grep)
             .current_dir(dir.path())
             .env("PATH", &lay.path)
-            .env("LC_ALL", "C.UTF-8")
+            .env("LC_ALL", "C")
             .env("ZRG_FORCE_SHIM_ZRG", "1")
             .args(["-L", "alpha", "miss.txt"])
             .stdout(Stdio::from(devfull))
             .stderr(Stdio::piped())
-            .status()
+            .output()
             .unwrap();
-        assert_eq!(st.code(), Some(2));
+        let err_s = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "stderr={err_s}");
+        assert!(
+            err_s.contains("write error:") && !err_s.contains("(os error"),
+            "stderr={err_s}"
+        );
     }
 }

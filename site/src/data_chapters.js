@@ -54,7 +54,7 @@ window.ZRG_PILLARS = [
       <rect x="138" y="12" width="174" height="42" rx="6" fill="var(--accent-fill)" stroke="var(--accent)"/>
       <text x="147" y="38" fill="var(--accent)" font-weight="bold">-rn, files, pipes -&gt; zrg</text>
       <rect x="138" y="62" width="174" height="42" rx="6" fill="none" stroke="currentColor" opacity="0.38"/>
-      <text x="147" y="88" fill="currentColor">TTY / &lt;64K -&gt; sys grep</text>
+      <text x="147" y="88" fill="currentColor">TTY / &lt;256K -&gt; sys grep</text>
     </svg>`
   }
 ];

@@ -1063,12 +1063,15 @@ mod pcre2_plan {
         caseless: bool,
         no_unicode: bool,
     ) -> TrigramPlan {
+        // Keep `.crlf(false)` here: `.crlf(true)` strips `\r` and `\n` from
+        // character classes/alternations in `grep-regex`, which would falsely
+        // narrow `(\n| )` or `\s` into non-newline whitespace and concatenate
+        // cross-line trigrams. `.dot_matches_new_line(true)` keeps `.` as `[\s\S]`.
         grep::regex::RegexMatcherBuilder::new()
             .case_insensitive(caseless)
             .multi_line(true)
             .dot_matches_new_line(true)
             .unicode(!no_unicode)
-            .crlf(true)
             .dfa_size_limit(0)
             .size_limit(1 << 20)
             .build_trigram_plan(pat)
@@ -1169,49 +1172,200 @@ mod pcre2_plan {
         None
     }
 
-    #[inline]
-    fn parse_brace_quant_end(b: &[u8], i: usize) -> Option<usize> {
-        let mut j = i + 1;
+    enum Pcre2BraceQuant {
+        Valid { end: usize, normalized: String },
+        Bail,
+        Literal,
+    }
+
+    fn parse_pcre2_brace_quant(b: &[u8], i: usize) -> Pcre2BraceQuant {
+        let skip_ws = |mut k: usize| -> usize {
+            while matches!(b.get(k), Some(b' ' | b'\t')) {
+                k += 1;
+            }
+            k
+        };
+        let parse_rep = |digits: &[u8]| -> Option<u32> {
+            std::str::from_utf8(digits)
+                .ok()?
+                .parse::<u32>()
+                .ok()
+                .filter(|&v| v <= 1000)
+        };
+
+        let mut j = skip_ws(i + 1);
         let d0 = j;
         while b.get(j).is_some_and(u8::is_ascii_digit) {
             j += 1;
         }
-        if j == d0 {
-            return None;
-        }
-        if b.get(j) == Some(&b',') {
-            j += 1;
+        let min_digits = &b[d0..j];
+        j = skip_ws(j);
+
+        if !min_digits.is_empty() {
+            if b.get(j) == Some(&b'}') {
+                let Some(min_val) = parse_rep(min_digits) else {
+                    return Pcre2BraceQuant::Bail;
+                };
+                return Pcre2BraceQuant::Valid {
+                    end: j + 1,
+                    normalized: format!("{{{min_val}}}"),
+                };
+            }
+            if b.get(j) == Some(&b',') {
+                j = skip_ws(j + 1);
+                let d1 = j;
+                while b.get(j).is_some_and(u8::is_ascii_digit) {
+                    j += 1;
+                }
+                let max_digits = &b[d1..j];
+                j = skip_ws(j);
+                if b.get(j) == Some(&b'}') {
+                    let Some(min_val) = parse_rep(min_digits) else {
+                        return Pcre2BraceQuant::Bail;
+                    };
+                    if max_digits.is_empty() {
+                        return Pcre2BraceQuant::Valid {
+                            end: j + 1,
+                            normalized: format!("{{{min_val},}}"),
+                        };
+                    }
+                    let Some(max_val) =
+                        parse_rep(max_digits).filter(|&v| v >= min_val)
+                    else {
+                        return Pcre2BraceQuant::Bail;
+                    };
+                    return Pcre2BraceQuant::Valid {
+                        end: j + 1,
+                        normalized: format!("{{{min_val},{max_val}}}"),
+                    };
+                }
+            }
+        } else if b.get(j) == Some(&b',') {
+            j = skip_ws(j + 1);
+            let d1 = j;
             while b.get(j).is_some_and(u8::is_ascii_digit) {
                 j += 1;
             }
+            let max_digits = &b[d1..j];
+            j = skip_ws(j);
+            if !max_digits.is_empty() && b.get(j) == Some(&b'}') {
+                let Some(max_val) = parse_rep(max_digits) else {
+                    return Pcre2BraceQuant::Bail;
+                };
+                return Pcre2BraceQuant::Valid {
+                    end: j + 1,
+                    normalized: format!("{{0,{max_val}}}"),
+                };
+            }
         }
-        (b.get(j) == Some(&b'}')).then_some(j + 1)
+
+        if let Some(close_rel) = b[i + 1..].iter().position(|&c| c == b'}') {
+            let inner = &b[i + 1..i + 1 + close_rel];
+            if !inner.is_empty()
+                && inner.iter().all(|c| {
+                    c.is_ascii_digit() || c.is_ascii_whitespace() || *c == b','
+                })
+            {
+                return Pcre2BraceQuant::Bail;
+            }
+        }
+        Pcre2BraceQuant::Literal
     }
 
     #[inline]
-    fn skip_trailing_quant(b: &[u8], i: usize) -> Option<usize> {
-        let mut end = match b.get(i)? {
-            b'*' | b'+' | b'?' => i + 1,
-            b'{' => parse_brace_quant_end(b, i)?,
-            _ => return None,
+    fn skip_trailing_quant(
+        b: &[u8],
+        mut i: usize,
+    ) -> Result<Option<usize>, ()> {
+        loop {
+            let rest = b.get(i..).unwrap_or_default();
+            if rest.starts_with(b"\\E") {
+                i += 2;
+            } else if rest.starts_with(b"\\Q\\E") {
+                i += 4;
+            } else if rest.starts_with(b"(?#") {
+                i += rest.iter().position(|&c| c == b')').ok_or(())? + 1;
+            } else {
+                break;
+            }
+        }
+        let mut end = match b.get(i) {
+            Some(b'*' | b'+' | b'?') => i + 1,
+            Some(b'{') => match parse_pcre2_brace_quant(b, i) {
+                Pcre2BraceQuant::Valid { end, .. } => end,
+                Pcre2BraceQuant::Bail => return Err(()),
+                Pcre2BraceQuant::Literal => return Ok(None),
+            },
+            _ => return Ok(None),
         };
         if matches!(b.get(end), Some(b'?' | b'+')) {
             end += 1;
         }
-        Some(end)
+        Ok(Some(end))
+    }
+
+    #[inline]
+    fn apply_inline_i_flag(mut ci: bool, opts: &str) -> bool {
+        let mut neg = false;
+        for b in opts.bytes() {
+            match b {
+                b'-' => neg = true,
+                b'i' => ci = !neg,
+                _ => {}
+            }
+        }
+        ci
+    }
+
+    fn filter_inline_opts_for_hir(opts: &str) -> Option<String> {
+        if opts.is_empty() {
+            return None;
+        }
+        let mut neg = false;
+        let (mut pos_out, mut neg_out) = (String::new(), String::new());
+        for c in opts.bytes() {
+            match c {
+                b'-' => neg = true,
+                b'i' | b'U' => {
+                    let dst = if neg { &mut neg_out } else { &mut pos_out };
+                    let ch = c as char;
+                    if !dst.contains(ch) {
+                        dst.push(ch);
+                    }
+                }
+                // `multi_line(true)` and `dot_matches_new_line(true)` are always kept
+                // enabled as conservative supersets; `J`/`n` do not affect matches.
+                b'm' | b's' | b'J' | b'n' => {}
+                // PCRE2 10.43+ ASCII class restrictions narrow Unicode `\d`/`\s`/`\w`;
+                // keeping Unicode classes in HIR is a conservative superset.
+                b'a' | b'D' | b'S' | b'W' | b'P' | b'T' if !neg => {}
+                _ => return None,
+            }
+        }
+        if !neg_out.is_empty() {
+            pos_out.push('-');
+            pos_out.push_str(&neg_out);
+        }
+        Some(pos_out)
     }
 
     fn sanitize_pcre2<'a>(
         pat: &'a str,
-        caseless_ucp: bool,
+        outer_caseless: bool,
+        no_unicode: bool,
         in_lookaround: bool,
-        extra_file_clauses: &mut Vec<&'a str>,
+        extra_file_clauses: &mut Vec<(&'a str, bool)>,
         saw_top_alt: &mut bool,
     ) -> Option<String> {
+        let caseless_ucp_any = !no_unicode
+            && (outer_caseless || (pat.contains("(?") && pat.contains('i')));
         let b = pat.as_bytes();
         let mut out = String::with_capacity(pat.len() + 16);
         let (mut i, mut depth, mut at_branch_start) = (0usize, 0usize, true);
+        let mut cur_ci = outer_caseless;
+        let mut ci_stack: Vec<bool> = Vec::new();
         while i < b.len() {
+            let caseless_ucp = caseless_ucp_any || (!no_unicode && cur_ci);
             match b[i] {
                 b'\\' => {
                     i += 1;
@@ -1235,9 +1389,8 @@ mod pcre2_plan {
                                 at_branch_start = false;
                             }
                         }
-                        'E' | 'A' | 'Z' | 'z' | 'G' | 'K' => {
-                            out.push_str("(?:)")
-                        }
+                        'E' => {}
+                        'A' | 'Z' | 'z' | 'G' | 'K' => out.push_str("(?:)"),
                         'b' | 'B' => {
                             if b.get(i) == Some(&b'{') {
                                 i = pat[i..].find('}').map(|p| i + p + 1)?;
@@ -1398,6 +1551,7 @@ mod pcre2_plan {
                         return None;
                     }
                     if b.get(i + 1) != Some(&b'?') {
+                        ci_stack.push(cur_ci);
                         out.push('(');
                         depth += 1;
                         i += 1;
@@ -1408,6 +1562,7 @@ mod pcre2_plan {
                     if rest.starts_with('#') {
                         i = find_group_close(pat, i + 2)? + 1;
                     } else if rest.starts_with(['>', '|', ':']) {
+                        ci_stack.push(cur_ci);
                         out.push_str("(?:");
                         depth += 1;
                         i += 3;
@@ -1422,6 +1577,7 @@ mod pcre2_plan {
                         let close =
                             if rest.starts_with('\'') { '\'' } else { '>' };
                         let rel = rest[off..].find(close)?;
+                        ci_stack.push(cur_ci);
                         out.push_str("(?:");
                         depth += 1;
                         i += 2 + off + rel + 1;
@@ -1432,7 +1588,7 @@ mod pcre2_plan {
                         let close = find_group_close(pat, i + hdr)?;
                         let inner = &pat[i + hdr..close];
                         if let Some(after_q) =
-                            skip_trailing_quant(b, close + 1)
+                            skip_trailing_quant(b, close + 1).ok()?
                         {
                             out.push_str("(?:)");
                             i = after_q;
@@ -1448,7 +1604,8 @@ mod pcre2_plan {
                                 let mut dummy_alt = false;
                                 let san = sanitize_pcre2(
                                     inner,
-                                    caseless_ucp,
+                                    cur_ci,
+                                    no_unicode,
                                     true,
                                     extra_file_clauses,
                                     &mut dummy_alt,
@@ -1459,7 +1616,10 @@ mod pcre2_plan {
                                 at_branch_start = false;
                             } else {
                                 if !in_lookaround && depth == 0 {
-                                    extra_file_clauses.push(inner);
+                                    extra_file_clauses.push((
+                                        inner,
+                                        outer_caseless || cur_ci,
+                                    ));
                                 }
                                 out.push_str("(?:)");
                             }
@@ -1470,6 +1630,7 @@ mod pcre2_plan {
                     {
                         let close = find_group_close(pat, i + 2)?;
                         i = skip_trailing_quant(b, close + 1)
+                            .ok()?
                             .unwrap_or(close + 1);
                         out.push_str("(?:)");
                     } else if rest.starts_with(['(', 'R', '0', '&', '+', '-'])
@@ -1485,27 +1646,10 @@ mod pcre2_plan {
                     } else {
                         let end_opt = rest.find([')', ':'])?;
                         let opts = &rest[..end_opt];
-                        if opts.is_empty()
-                            || !opts.bytes().all(|c| {
-                                matches!(
-                                    c,
-                                    b'i' | b'm'
-                                        | b's'
-                                        | b'U'
-                                        | b'J'
-                                        | b'n'
-                                        | b'-'
-                                )
-                            })
-                        {
-                            return None;
-                        }
+                        let clean = filter_inline_opts_for_hir(opts)?;
                         let term = rest.as_bytes()[end_opt];
-                        let clean: String = opts
-                            .chars()
-                            .filter(|&c| c != 'J' && c != 'n')
-                            .collect();
                         if term == b')' {
+                            cur_ci = apply_inline_i_flag(cur_ci, opts);
                             if !clean.is_empty() && clean != "-" {
                                 out.push_str("(?");
                                 out.push_str(&clean);
@@ -1513,6 +1657,8 @@ mod pcre2_plan {
                             }
                             i += 3 + end_opt;
                         } else {
+                            ci_stack.push(cur_ci);
+                            cur_ci = apply_inline_i_flag(cur_ci, opts);
                             out.push_str("(?");
                             if !clean.is_empty() && clean != "-" {
                                 out.push_str(&clean);
@@ -1526,6 +1672,9 @@ mod pcre2_plan {
                 }
                 b')' => {
                     depth = depth.checked_sub(1)?;
+                    if let Some(prev_cur) = ci_stack.pop() {
+                        cur_ci = prev_cur;
+                    }
                     out.push(')');
                     i += 1;
                     at_branch_start = false;
@@ -1554,18 +1703,22 @@ mod pcre2_plan {
                     at_branch_start = false;
                 }
                 b'{' => {
-                    if let Some(q_end) = parse_brace_quant_end(b, i) {
-                        out.push_str(&pat[i..q_end]);
-                        i = q_end;
-                        if b.get(i) == Some(&b'?') {
-                            out.push('?');
-                            i += 1;
-                        } else if b.get(i) == Some(&b'+') {
+                    match parse_pcre2_brace_quant(b, i) {
+                        Pcre2BraceQuant::Valid { end, normalized } => {
+                            out.push_str(&normalized);
+                            i = end;
+                            if b.get(i) == Some(&b'?') {
+                                out.push('?');
+                                i += 1;
+                            } else if b.get(i) == Some(&b'+') {
+                                i += 1;
+                            }
+                        }
+                        Pcre2BraceQuant::Bail => return None,
+                        Pcre2BraceQuant::Literal => {
+                            out.push_str(r"\{");
                             i += 1;
                         }
-                    } else {
-                        out.push_str(r"\{");
-                        i += 1;
                     }
                     at_branch_start = false;
                 }
@@ -1646,12 +1799,11 @@ mod pcre2_plan {
             pat = &rest[end + 1..];
         }
 
-        let caseless_ucp = !no_unicode
-            && (caseless || (pat.contains("(?") && pat.contains('i')));
         let (mut extra_clauses, mut saw_top_alt) = (Vec::new(), false);
         let Some(sanitized) = sanitize_pcre2(
             pat,
-            caseless_ucp,
+            caseless,
+            no_unicode,
             false,
             &mut extra_clauses,
             &mut saw_top_alt,
@@ -1664,16 +1816,17 @@ mod pcre2_plan {
             return main_plan;
         }
         let mut clauses = vec![main_plan];
-        for extra in extra_clauses {
+        for (extra, extra_ci) in extra_clauses {
             let (mut sub_extra, mut sub_alt) = (Vec::new(), false);
             if let Some(san_ex) = sanitize_pcre2(
                 extra,
-                caseless_ucp,
+                extra_ci,
+                no_unicode,
                 true,
                 &mut sub_extra,
                 &mut sub_alt,
             ) {
-                let p = build_hir_trigram_plan(&san_ex, caseless, no_unicode);
+                let p = build_hir_trigram_plan(&san_ex, extra_ci, no_unicode);
                 if p.is_selective() {
                     clauses.push(p);
                 }

@@ -27,10 +27,11 @@ Added:
   `zrg --verify`, which checks that any command gives the same output as
   ripgrep.
 * `zrg-grep-shim`, an optional `grep`/`egrep`/`fgrep` adapter that hands
-  recursive directory searches, `>= 64 KiB` and multi-file searches, and
-  non-TTY `stdin` pipelines to `zrg` while passing tiny single-file,
-  interactive TTY, and unsupported GNU edge cases directly to your system
-  `grep`.
+  recursive directory searches, `>= 256–512 KiB` and multi-file searches
+  (including `-L`, `-I`, `-f`, BRE `\{m,n\}`, and PCRE2 `(?aD)`/`(?-a)`), and
+  non-TTY `stdin` pipelines to `zrg` while passing small `< 256–512 KiB` file /
+  seekable `stdin`, interactive TTY, and unsupported GNU edge cases directly to
+  your system `grep`.
 * A safety guard that refuses recursive searches of `/`, your home folder and
   similar top-level folders unless you pass `--max-depth 2` or set
   `ZRG_ALLOW_UMBRELLA=1`.

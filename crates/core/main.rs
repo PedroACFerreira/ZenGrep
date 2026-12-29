@@ -45,6 +45,10 @@ static SAW_BROKEN_PIPE: std::sync::atomic::AtomicBool =
 static ZRG_CORE_BINARY_MARKER: &[u8; 32] =
     b"ZRG_CORE_RELEASE_BINARY_MKR_V01\0";
 
+#[cfg(feature = "pcre2")]
+#[used]
+static ZRG_PCRE2_ASCII_BSD_MARKER: &[u8; 23] = b"ZRG_PCRE2_ASCII_BSD_V01";
+
 #[inline]
 pub(crate) fn note_broken_pipe() {
     #[cfg(unix)]
@@ -295,6 +299,8 @@ fn handle_top_level_error(
 
 fn main() -> ExitCode {
     std::hint::black_box(&ZRG_CORE_BINARY_MARKER);
+    #[cfg(feature = "pcre2")]
+    std::hint::black_box(&ZRG_PCRE2_ASCII_BSD_MARKER);
     let proc_started = std::time::Instant::now();
     {
         let mut raw = std::env::args_os();
@@ -434,7 +440,9 @@ fn maybe_spawn_auto_index(
 #[cfg_attr(target_os = "linux", unsafe(link_section = ".text.hot.zrg_search"))]
 #[inline(never)]
 fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
-    if let Some(matched) = trigram_index::try_search_indexed(args, mode)? {
+    if !args.is_explicit_files_only()
+        && let Some(matched) = trigram_index::try_search_indexed(args, mode)?
+    {
         return Ok(matched);
     }
 
@@ -442,7 +450,8 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
     let haystack_builder = args.haystack_builder();
     let gnu_stream_order =
         messages::is_gnu_grep_compat() && args.sort_mode().is_none();
-    let track_auto_index = trigram_index::AUTO_INDEX_MIN_FILES < usize::MAX
+    let track_auto_index = !args.is_explicit_files_only()
+        && trigram_index::AUTO_INDEX_MIN_FILES < usize::MAX
         && args.eligible_index_targets().is_some();
 
     let (mut matched, mut searched, mut files_count, mut bytes_est) =
@@ -509,7 +518,28 @@ fn search(args: &HiArgs, mode: SearchMode) -> anyhow::Result<bool> {
         matched && args.quit_after_match()
     };
 
-    if gnu_stream_order {
+    if let Some(entries) = args
+        .can_search_explicit_direct()
+        .then(|| args.explicit_dir_entries())
+        .flatten()
+    {
+        for result in entries {
+            if gnu_stream_order
+                && result.is_err()
+                && let Err(ferr) =
+                    std::io::Write::flush(searcher.printer().get_mut())
+            {
+                let _ = searcher.printer().get_mut().take_write_error_flag();
+                handle_stdout_error(ferr, None);
+                break;
+            }
+            if let Some(haystack) = haystack_builder.build_from_result(result)
+                && search_one(&mut searcher, haystack)
+            {
+                break;
+            }
+        }
+    } else if gnu_stream_order {
         for result in args.walk_builder()?.build() {
             if result.is_err()
                 && let Err(ferr) =

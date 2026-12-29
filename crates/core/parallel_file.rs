@@ -654,7 +654,11 @@ pub(crate) fn search_haystack<W: WriteColor>(
     {
         let bin_mode = if args.binary_is_none() {
             BinMode::None
-        } else if !haystack.is_explicit() && args.implicit_quits_on_nul() {
+        } else if if haystack.is_explicit() {
+            args.explicit_quits_on_nul()
+        } else {
+            args.implicit_quits_on_nul()
+        } {
             BinMode::Quit
         } else {
             BinMode::Convert

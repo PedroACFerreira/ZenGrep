@@ -167,6 +167,11 @@ pub(super) fn inspect_repo_symlinks(
     let sym_parents_flt = Arc::clone(&sym_parents_arc);
     let saw_git = Arc::new(AtomicBool::new(false));
     let saw_git_flt = Arc::clone(&saw_git);
+    let has_aborted = Arc::new(AtomicBool::new(false));
+    let has_aborted_flt = Arc::clone(&has_aborted);
+    let aborted_syms: Arc<Mutex<HashSet<String>>> =
+        Arc::new(Mutex::new(HashSet::new()));
+    let aborted_syms_flt = Arc::clone(&aborted_syms);
 
     // Only real (non-symlink) ancestor dirs, top-level symlinks under a symlink parent, and
     // everything beneath those symlinks pass, so a parent outside `ancestor_dirs` means the
@@ -182,6 +187,15 @@ pub(super) fn inspect_repo_symlinks(
         let par = rel_s.rsplit_once('/').map_or("", |(p, _)| p);
         let is_git = dent.file_name() == OsStr::new(".git");
         if !ancestor_dirs.contains(par) {
+            if has_aborted_flt.load(Ordering::Relaxed)
+                && aborted_syms_flt
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|sr| is_rel_or_descendant(rel_s.as_ref(), sr))
+            {
+                return false;
+            }
             saw_git_flt.fetch_or(is_git, Ordering::Relaxed);
             return !is_git;
         }
@@ -222,7 +236,9 @@ pub(super) fn inspect_repo_symlinks(
         sym_parents_arc.contains("").then(String::new)
     };
 
-    for res in wb.build() {
+    let mut aborted_parents = 0usize;
+    let mut walk = wb.build();
+    while let Some(res) = walk.next() {
         let dent = match res {
             Ok(d) => d,
             Err(err) => {
@@ -239,11 +255,25 @@ pub(super) fn inspect_repo_symlinks(
                     })
                     .and_then(|rs| find_parent(&rs, &roots))
                 {
-                    per_parent.entry(ep).or_default().had_err = true;
+                    let acc = per_parent.entry(ep.clone()).or_default();
+                    if !acc.had_err && !acc.exceeded_cap {
+                        aborted_parents += 1;
+                    }
+                    acc.had_err = true;
+                    for sr in &roots {
+                        if sr.rsplit_once('/').map_or("", |(p, _)| p) == ep {
+                            aborted_syms.lock().unwrap().insert(sr.clone());
+                        }
+                    }
+                    has_aborted.store(true, Ordering::Relaxed);
+                    if aborted_parents >= sym_parents_arc.len() {
+                        break;
+                    }
                 } else {
                     outcome
                         .unsafe_parent_dirs
                         .extend(symlink_parents.iter().cloned());
+                    break;
                 }
                 continue;
             }
@@ -254,7 +284,7 @@ pub(super) fn inspect_repo_symlinks(
         let Ok(rel) = dent.path().strip_prefix(canon_root) else { continue };
         let Some(rel_cow) = to_slash_rel(rel) else {
             outcome.unsafe_parent_dirs.extend(symlink_parents.iter().cloned());
-            continue;
+            break;
         };
         let rel_s = rel_cow.as_ref();
         if dent.path_is_symlink()
@@ -265,7 +295,7 @@ pub(super) fn inspect_repo_symlinks(
             roots.push(rel_s.to_owned());
         }
         let Some(top_sym) =
-            roots.iter().find(|sr| is_rel_or_descendant(rel_s, sr))
+            roots.iter().find(|sr| is_rel_or_descendant(rel_s, sr)).cloned()
         else {
             continue;
         };
@@ -273,11 +303,19 @@ pub(super) fn inspect_repo_symlinks(
             top_sym.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
         let acc = per_parent.entry(parent_rel).or_default();
         if acc.had_err || acc.exceeded_cap {
+            walk.skip_current_dir();
             continue;
         }
         let Some(ft) = dent.file_type() else { continue };
         let Ok(stamp) = StatStamp::from_path(dent.path(), true) else {
             acc.had_err = true;
+            aborted_parents += 1;
+            aborted_syms.lock().unwrap().insert(top_sym);
+            has_aborted.store(true, Ordering::Relaxed);
+            walk.skip_current_dir();
+            if aborted_parents >= sym_parents_arc.len() {
+                break;
+            }
             continue;
         };
         if ft.is_dir() {
@@ -290,6 +328,15 @@ pub(super) fn inspect_repo_symlinks(
             acc.files.push((rel_s.to_owned(), stamp));
             acc.exceeded_cap = acc.files.len() > MAX_SYMLINK_DIR_FILES
                 || acc.total_bytes > MAX_SYMLINK_DIR_BYTES;
+            if acc.exceeded_cap {
+                aborted_parents += 1;
+                aborted_syms.lock().unwrap().insert(top_sym);
+                has_aborted.store(true, Ordering::Relaxed);
+                walk.skip_current_dir();
+                if aborted_parents >= sym_parents_arc.len() {
+                    break;
+                }
+            }
         }
     }
 
@@ -558,7 +605,7 @@ impl FusedWorkerState {
         match worker.search_open_implicit_file(
             &self.disp_buf,
             &file,
-            Some(fmeta.len()),
+            (fmeta.len() > 0).then_some(fmeta.len()),
         ) {
             Ok(res) => {
                 self.eligible += 1;
@@ -853,7 +900,11 @@ fn search_candidate_entry<W: termcolor::WriteColor + Send + 'static>(
     } else if let Some((ref root_dir_f, ref rel)) = *nofollow_target {
         open_root_regular_rel_nosym(root_dir_f.raw(), rel).and_then(
             |(file, len)| {
-                worker.search_open_implicit_file(path, &file, Some(len))
+                worker.search_open_implicit_file(
+                    path,
+                    &file,
+                    (len > 0).then_some(len),
+                )
             },
         )
     } else {
