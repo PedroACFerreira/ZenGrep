@@ -872,13 +872,14 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
     mkdir -p -m 0700 "$SCRATCH_DIR"; BOOTSTRAP_CLEANUP_DIR="$(mktemp -d "$SCRATCH_DIR/zrg-bootstrap.XXXXXX")"; _FETCHED_PREBUILT=0
     if [[ ${#_REL_TARGETS[@]} -gt 0 && "${ZRG_BUILD_FROM_SOURCE:-0}" != "1" ]] && command -v curl >/dev/null 2>&1 && { command -v tar >/dev/null 2>&1 || command -v unzip >/dev/null 2>&1; }; then
       _REL_URL="https://github.com/${REPO_SLUG}/releases/latest/download"
-      if curl -fsSL "${_REL_URL}/SHA256SUMS" -o "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" 2>/dev/null; then
+      if curl -fsSL --proto '=https' --tlsv1.2 "${_REL_URL}/SHA256SUMS" -o "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" 2>/dev/null; then
         _ARCH_NAME="$(select_release_archive "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" "${_REL_TARGETS[@]}")"
-        if [[ -n "$_ARCH_NAME" ]] && curl -fsSL "${_REL_URL}/${_ARCH_NAME}" -o "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" 2>/dev/null; then
+        if [[ -n "$_ARCH_NAME" ]] && curl -fsSL --proto '=https' --tlsv1.2 "${_REL_URL}/${_ARCH_NAME}" -o "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" 2>/dev/null; then
           if command -v sha256sum >/dev/null 2>&1; then _SHA_CMD=(sha256sum -c -); elif command -v shasum >/dev/null 2>&1; then _SHA_CMD=(shasum -a 256 -c -); else die1 "neither sha256sum nor shasum found to verify release archive"; fi
           _SHA_LINE="$(sha256_line_for "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" "$_ARCH_NAME")"
           [[ -n "$_SHA_LINE" ]] || die1 "SHA256SUMS has no entry for ${_ARCH_NAME}"
           printf '%s\n' "$_SHA_LINE" | (cd "$BOOTSTRAP_CLEANUP_DIR" && "${_SHA_CMD[@]}" >/dev/null) || die1 "SHA-256 verification failed for ${_ARCH_NAME}"
+          _ARCHIVE_VERBOSE=""
           if [[ "$_ARCH_NAME" == *.zip ]]; then
             if command -v unzip >/dev/null 2>&1; then
               _ARCHIVE_ENTRIES="$(unzip -Z -1 "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt release archive: ${_ARCH_NAME}"
@@ -887,8 +888,13 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
             fi
           else
             _ARCHIVE_ENTRIES="$(tar -tzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt release archive: ${_ARCH_NAME}"
+            _ARCHIVE_VERBOSE="$(tar -tvzf "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}")" || die1 "corrupt release archive: ${_ARCH_NAME}"
           fi
-          if printf '%s\n' "$_ARCHIVE_ENTRIES" | "$SYS_GREP" -Eq '(^/|(^|/)\.\.(/|$))'; then die1 "refusing archive with unsafe path entries: ${_ARCH_NAME}"; fi
+          if [[ -z "$_ARCHIVE_ENTRIES" ]] \
+            || printf '%s\n' "$_ARCHIVE_ENTRIES" | "$SYS_GREP" -Eq '(^/|\\|:|(^|/)\.\.(/|$))' \
+            || { [[ -n "$_ARCHIVE_VERBOSE" ]] && printf '%s\n' "$_ARCHIVE_VERBOSE" | "$SYS_GREP" -Eq '^[^-d]'; }; then
+            die1 "refusing archive with unsafe path or link entries: ${_ARCH_NAME}"
+          fi
           if [[ "$_ARCH_NAME" == *.zip ]]; then
             if command -v unzip >/dev/null 2>&1; then
               unzip -q "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" -d "$BOOTSTRAP_CLEANUP_DIR" || die1 "corrupt release archive: ${_ARCH_NAME}"

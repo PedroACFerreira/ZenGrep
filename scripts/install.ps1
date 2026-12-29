@@ -341,7 +341,12 @@ $ModeExplicit = $PSBoundParameters.ContainsKey('Mode')
         if ($edited -ceq $text) { return }
         if ($Block) { Write-Step "load completion from $Path" } else { Write-Step "stop loading completion from $Path" }
         if ($DryRun) { return }
-        if (-not $edited) { [IO.File]::Delete($Path); return }
+        $isLink = $false
+        if (Test-Path -LiteralPath $Path) {
+            $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+            if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $isLink = $true }
+        }
+        if (-not $edited -and -not $isLink) { [IO.File]::Delete($Path); return }
         $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $Path))
         # Written in place, as profiles are often links into a folder of dotfiles.
         [IO.File]::WriteAllBytes($Path, $Latin1.GetBytes($edited))
@@ -620,7 +625,7 @@ $ModeExplicit = $PSBoundParameters.ContainsKey('Mode')
             if (-not $DryRun -and -not (Test-InPath $env:Path)) { $env:Path = "$Prefix;$env:Path" }
         }
         $defaultPrefix = Resolve-Prefix (Join-Path $env:USERPROFILE '.local\bin')
-        if (-not $DryRun -and $Mode -ne 'zrg-only' -and (Get-PathKey $Prefix) -eq (Get-PathKey $defaultPrefix)) {
+        if (-not $DryRun -and $Mode -eq 'full' -and (Get-PathKey $Prefix) -eq (Get-PathKey $defaultPrefix)) {
             & (Join-Path $Prefix 'zrg.exe') --audit-agents --fix | Out-Host
         }
         if (-not $DryRun) {

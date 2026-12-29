@@ -72,6 +72,7 @@ fn scan_markers(
     max_bytes: usize,
     abort: u8,
     done_after_64k: u8,
+    done_any_after_64k: u8,
 ) -> u8 {
     crate::proc_shared::scan_file_markers(
         cand,
@@ -80,6 +81,7 @@ fn scan_markers(
         None,
         abort,
         done_after_64k,
+        done_any_after_64k,
     )
 }
 
@@ -121,7 +123,7 @@ fn is_shim_binary(cand: &Path) -> bool {
         return true;
     }
     let (shim, legacy) = shim_needles();
-    scan_markers(cand, &[&shim, &legacy], 1 << 20, 0b11, 0) != 0
+    scan_markers(cand, &[&shim, &legacy], 1 << 20, 0b11, 0, 0) != 0
 }
 
 fn is_root_owned_system_grep(cand: &Path, self_id: Option<&FileId>) -> bool {
@@ -403,8 +405,8 @@ fn probe_zrg_bin(
     }
 
     #[cfg(unix)]
-    let trusted_sib = check_pcre2
-        && sib_exe.is_some_and(|exe| is_trusted_sibling_zrg(cand, Some(&md), exe, self_id));
+    let trusted_sib =
+        sib_exe.is_some_and(|exe| is_trusted_sibling_zrg(cand, Some(&md), exe, self_id));
     #[cfg(not(unix))]
     let trusted_sib = sib_exe.is_some_and(|exe| is_trusted_sibling_zrg(cand, None, exe, self_id));
 
@@ -413,7 +415,9 @@ fn probe_zrg_bin(
         if !check_pcre2 {
             return Some(ZrgCaps::default());
         }
-        let hits = scan_markers(cand, &[PCRE2_MSG, &ascii_bsd], 16 << 20, 0, 0b11);
+        // `PCRE2_MSG` (`0b01`) and `ascii_bsd` (`0b10`) are mutually exclusive across PCRE2 vs
+        // non-PCRE2 builds, so finding either immediately settles both capability bits.
+        let hits = scan_markers(cand, &[PCRE2_MSG, &ascii_bsd], 64 << 20, 0b11, 0, 0);
         let lacks_pcre2 = (hits & 0b01) != 0;
         let has_ascii_bsd = (hits & 0b10) != 0;
         #[cfg(unix)]
@@ -433,21 +437,23 @@ fn probe_zrg_bin(
     let hits = scan_markers(
         cand,
         &[&shim, &legacy, &core, PCRE2_MSG, &ascii_bsd],
-        16 << 20,
+        64 << 20,
         0b00011,
-        0b11100,
+        0b00100,
+        0b11000,
     );
     #[cfg(not(unix))]
     let hits = if check_pcre2 {
         scan_markers(
             cand,
             &[&shim, &legacy, &core, PCRE2_MSG, &ascii_bsd],
-            16 << 20,
+            64 << 20,
             0b00011,
-            0b11100,
+            0b00100,
+            0b11000,
         )
     } else {
-        scan_markers(cand, &[&shim, &legacy, &core], 16 << 20, 0b00011, 0b00100)
+        scan_markers(cand, &[&shim, &legacy, &core], 64 << 20, 0b00011, 0b00100, 0)
     };
     let valid = (hits & 0b00011) == 0 && (hits & 0b00100) != 0;
     let lacks_pcre2 = (hits & 0b01000) != 0;
@@ -535,6 +541,16 @@ pub(crate) fn resolve_real_grep(prog: &str, self_id: Option<&FileId>) -> Option<
         {
             return Some(pb);
         }
+        // On macOS `/usr/bin/grep` is BSD grep (lacking `-P`, `-z`, etc.), so prefer GNU `ggrep`
+        // or a non-shim `grep` on `PATH` before falling back to `/usr/bin/grep`.
+        #[cfg(target_os = "macos")]
+        for cand in ["/opt/homebrew/bin/ggrep", "/usr/local/bin/ggrep"] {
+            let p = Path::new(cand);
+            if ok(p) {
+                return Some(p.to_path_buf());
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
         if let Some(sys) = SYSTEM_GREPS.iter().take(2).map(Path::new).find(|p| ok(p)) {
             return Some(sys.to_path_buf());
         }
@@ -554,9 +570,7 @@ mod tests {
 
     #[test]
     fn probe_cache_v03_and_trusted_sibling_fast_path() {
-        let scratch = crate::proc_shared::safe_non_tmp_env_dir("TMPDIR")
-            .or_else(|| crate::proc_shared::safe_non_tmp_env_dir("ZRG_CACHE_DIR"))
-            .unwrap_or_else(env::temp_dir);
+        let scratch = crate::proc_shared::safe_scratch_parent();
         let tdir = scratch.join(format!("zrg_prb_ut_{}", std::process::id()));
         let _ = fs::remove_dir_all(&tdir);
         fs::create_dir_all(&tdir).unwrap();

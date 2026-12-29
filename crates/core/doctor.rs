@@ -61,6 +61,7 @@ fn contains_any_marker(cand: &Path, needles: &[&[u8]]) -> bool {
         Some(64 << 20),
         0xff,
         0,
+        0,
     ) != 0
 }
 

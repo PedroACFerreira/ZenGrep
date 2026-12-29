@@ -1849,4 +1849,49 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
             "stderr={err_s}"
         );
     }
+
+    // GNU grep 3.12 parity edge cases (`-Po '[[:>:]]'`, `-Pw '(?x) ... # comment'`, `-Pw '\Q...'`, `(*ANYCRLF)`).
+    #[cfg(feature = "pcre2")]
+    if Command::new(&lay.sys)
+        .args(["-P", "a"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.code() != Some(2))
+    {
+        for (args, input, force) in [
+            (&["-Po", "[[:>:]]"][..], &b"alpha beta\n"[..], false),
+            (&["-Pw", "(?x) alpha # trailing"][..], &b"alpha\n"[..], true),
+            (&["-Pw", r"\Qalpha+"][..], &b"alpha+\n"[..], true),
+            (&["-P", "(*ANYCRLF)hit$"][..], &b"hit\r\n"[..], false),
+        ] {
+            let run_p = |prog: &Path, fz: bool| {
+                let mut cmd = Command::new(prog);
+                cmd.current_dir(dir.path())
+                    .env("PATH", &lay.path)
+                    .env("LC_ALL", "C.UTF-8")
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::piped());
+                if fz {
+                    cmd.env("ZRG_FORCE_SHIM_ZRG", "1");
+                }
+                let mut ch = cmd.spawn().unwrap();
+                ch.stdin.take().unwrap().write_all(input).unwrap();
+                ch.wait_with_output().unwrap()
+            };
+            let got = run_p(&lay.grep, force);
+            let want = run_p(&lay.sys, false);
+            assert_eq!(
+                got.status.code(),
+                want.status.code(),
+                "exit mismatch for {args:?}: got={got:?} want={want:?}"
+            );
+            if want.status.code() != Some(2) {
+                assert_same(&got, &want, false, &format!("pcre2 {args:?}"));
+            }
+        }
+    }
 }

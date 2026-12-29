@@ -923,7 +923,10 @@ fn translate_to_zrg_with(
         })
     };
 
-    if check_stdio && !opts.recursive && !force_zrg && !is_telemetry_enabled() {
+    let gnu_only_on_macos =
+        cfg!(target_os = "macos") && (flavor == RegexFlavor::Pcre2 || opts.null_data);
+    if check_stdio && !opts.recursive && !force_zrg && !is_telemetry_enabled() && !gnu_only_on_macos
+    {
         if implicit_stdin {
             if stdin_remaining().is_some_and(|rem| rem < 262_144) {
                 return Err(Some("small_input"));
@@ -1110,6 +1113,11 @@ fn translate_to_zrg_with(
         bail_if!(
             opts.patterns.iter().any(|p| {
                 p.contains("(*UCP)")
+                    || p.contains("(*CR)")
+                    || p.contains("(*CRLF)")
+                    || p.contains("(*ANYCRLF)")
+                    || p.contains("(*ANY)")
+                    || p.contains("(*NUL)")
                     || p.contains("(?a")
                     || p.contains("(?-a")
                     || p.contains("-a)")

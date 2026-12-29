@@ -344,19 +344,18 @@ impl RegexMatcherBuilder {
             {
                 let (verbs, body) = split_leading_pcre2_option_verbs(s);
                 hoisted_verbs.push_str(verbs);
-                let safe_body =
-                    close_pcre2_subpattern_for_group(body, self.extended);
                 if gnu_word && patterns.len() == 1 {
-                    pats.push(safe_body.into_owned());
+                    pats.push(body.to_owned());
                 } else {
+                    let safe_body =
+                        close_pcre2_subpattern_for_group(body, self.extended);
                     pats.push(format!("(?:{safe_body})"));
                 }
             } else if gnu_word && patterns.len() == 1 {
-                // `assemble_alt` supplies the only group GNU puts around it.
-                pats.push(
-                    close_pcre2_subpattern_for_group(s, self.extended)
-                        .into_owned(),
-                );
+                // `assemble_alt` supplies the only group GNU puts around it,
+                // so an unterminated `# comment` or `\Q...` inside `(?:PAT)`
+                // must reject with exit 2 just like GNU grep.
+                pats.push(s.to_owned());
             } else {
                 let safe_s =
                     close_pcre2_subpattern_for_group(s, self.extended);

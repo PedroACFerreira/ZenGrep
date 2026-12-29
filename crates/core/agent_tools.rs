@@ -240,11 +240,20 @@ const AGENT_ADAPTERS: &[AgentSpec] = &[
                     RootKind::Home,
                     ".local/opt/antigravity*/resources/app.asar.unpacked/node_modules/@vscode/ripgrep/bin/rg",
                 ),
+                (
+                    RootKind::LocalAppData,
+                    "Programs/antigravity/resources/app/node_modules/@vscode/ripgrep/bin/rg",
+                ),
+                (
+                    RootKind::LocalAppData,
+                    "Programs/antigravity/resources/app/node_modules.asar.unpacked/@vscode/ripgrep/bin/rg",
+                ),
             ],
             marker_dirs: &[
                 (RootKind::Home, ".antigravity"),
                 (RootKind::XdgCfg, "Antigravity"),
                 (RootKind::Home, "Library/Application Support/Antigravity"),
+                (RootKind::AppData, "Antigravity"),
                 (RootKind::Home, ".gemini/antigravity"),
                 (RootKind::Home, ".gemini/antigravity-cli"),
                 (RootKind::Home, ".gemini/antigravity-ide"),
@@ -271,10 +280,12 @@ const AGENT_ADAPTERS: &[AgentSpec] = &[
         paste_key: "opencode",
         kind: AdapterKind::Bundled {
             globs: &[
+                (RootKind::Home, ".opencode/bin/rg"),
                 (RootKind::Home, ".local/share/opencode/bin/rg"),
                 (RootKind::XdgData, "opencode/bin/rg"),
             ],
             marker_dirs: &[
+                (RootKind::Home, ".opencode"),
                 (RootKind::XdgCfg, "opencode"),
                 (RootKind::XdgData, "opencode"),
             ],
@@ -345,6 +356,8 @@ fn is_agent_binary_name(name: &str) -> bool {
         && !name.contains(".bak.")
         && !name.contains(".zrg-link.")
         && !name.contains(".zrg-bin.")
+        && !name.contains(".zrg-old")
+        && !name.contains(".upd.")
         && !name.contains(".tmp.")
 }
 
@@ -610,14 +623,22 @@ fn wire_or_create_bin_link(
     src_bin: &Path,
     already_wired: impl FnOnce(&Path) -> bool,
 ) -> anyhow::Result<bool> {
-    if already_wired(target) {
+    let was_wired = already_wired(target);
+    #[cfg(unix)]
+    if was_wired {
+        return Ok(false);
+    }
+    #[cfg(not(unix))]
+    if was_wired && same_regular_file_bytes(target, src_bin) {
         return Ok(false);
     }
     if let Ok(lmd) = fs::symlink_metadata(target) {
         if lmd.is_dir() {
             return Ok(false);
         }
-        backup_unwired_agent_target(target, &lmd)?;
+        if !was_wired {
+            backup_unwired_agent_target(target, &lmd)?;
+        }
     }
     let sfx = if cfg!(unix) { "link" } else { "bin" };
     let tmp = path_with_suffix(
@@ -629,10 +650,60 @@ fn wire_or_create_bin_link(
     std::os::unix::fs::symlink(src_bin, &tmp)?;
     #[cfg(not(unix))]
     fs::copy(src_bin, &tmp)?;
+    #[cfg(windows)]
+    if target.exists() && fs::rename(&tmp, target).is_err() {
+        let aside = path_with_suffix(
+            target,
+            &format!(".zrg-old.{}", std::process::id()),
+        );
+        let _ = fs::remove_file(&aside);
+        if fs::rename(target, &aside).is_ok() {
+            if let Err(e) = fs::rename(&tmp, target) {
+                let _ = fs::rename(&aside, target);
+                let _ = fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+            let _ = fs::remove_file(&aside);
+            return Ok(true);
+        }
+    }
     fs::rename(&tmp, target).inspect_err(|_| {
         let _ = fs::remove_file(&tmp);
     })?;
     Ok(true)
+}
+
+/// Refreshes already-wired non-symlink `zrg` agent copies recorded in `backup_manifest.tsv`
+/// (primarily Windows agent copies) without touching unwired agents or escalating shim mode.
+pub(crate) fn refresh_existing_wired_targets(zrg_exe: &Path) -> usize {
+    let Some(roots) = AgentEnvRoots::from_env() else {
+        return 0;
+    };
+    let mf = roots.xdg_cfg.join("zrg/backup_manifest.tsv");
+    let Ok(raw) = fs::read_to_string(&mf) else {
+        return 0;
+    };
+    let mut refreshed = 0usize;
+    for line in raw.lines() {
+        let Some((dest_s, _)) = line.split_once('\t') else {
+            continue;
+        };
+        let dest = Path::new(dest_s);
+        let Ok(lmd) = fs::symlink_metadata(dest) else {
+            continue;
+        };
+        if lmd.file_type().is_symlink() || !lmd.is_file() {
+            continue;
+        }
+        if is_zrg_binary(dest, zrg_exe)
+            && !same_regular_file_bytes(dest, zrg_exe)
+            && wire_or_create_bin_link(dest, zrg_exe, |_| true)
+                .unwrap_or(false)
+        {
+            refreshed += 1;
+        }
+    }
+    refreshed
 }
 
 fn wire_one_agent_binary(

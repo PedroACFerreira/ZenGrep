@@ -94,6 +94,7 @@ pub(crate) fn xdg_or_home_dir(
 #[inline]
 pub(crate) fn is_ram_tmpfs_path(p: &Path) -> bool {
     p.starts_with("/tmp")
+        || p.starts_with("/private/tmp")
         || p.starts_with("/dev/shm")
         || p.starts_with("/run/user")
 }
@@ -601,6 +602,7 @@ pub(crate) fn scan_file_markers(
     hard_max_len: Option<u64>,
     abort_mask: u8,
     done_after_64k: u8,
+    done_any_after_64k: u8,
 ) -> u8 {
     let max_m = needles.iter().map(|n| n.len()).max().unwrap_or(0);
     if max_m == 0 || max_read == 0 {
@@ -635,11 +637,12 @@ pub(crate) fn scan_file_markers(
                 hits |= 1 << i;
             }
         }
-        if (hits & abort_mask) != 0
-            || (done_after_64k != 0
-                && (hits & done_after_64k) == done_after_64k
-                && scanned >= 64 * 1024)
-        {
+        let satisfied_after_64k = (done_after_64k != 0
+            || done_any_after_64k != 0)
+            && (hits & done_after_64k) == done_after_64k
+            && (done_any_after_64k == 0 || (hits & done_any_after_64k) != 0)
+            && scanned >= 64 * 1024;
+        if (hits & abort_mask) != 0 || satisfied_after_64k {
             break;
         }
         carry = total.min(max_m - 1);

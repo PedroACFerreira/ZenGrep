@@ -8,14 +8,15 @@ Design invariants:
 - Zero GitHub API rate-limit susceptibility: resolves the latest release tag via GitHub's
   unauthenticated `/releases/latest` HTTP 302 `Location` redirect first, falling back to
   the REST JSON endpoint only if needed.
-- Never overwrites package-manager installs (`/nix/store`, Homebrew Cellar, `/usr/bin`)
-  unless `--force` is explicitly passed, and never spawns background checks during Cargo
-  test runs, CI runs, or GNU `grep` compatibility invocations.
+- Never overwrites package-manager installs (`/nix/store`, Homebrew Cellar, `/usr/bin`,
+  Scoop, Chocolatey, Winget, Cargo) unless `--force` is explicitly passed, and never
+  spawns background checks during Cargo test runs, CI runs, or GNU `grep` invocations.
 */
 #![cfg_attr(not(any(unix, windows)), allow(dead_code))]
 
+use std::cmp::Ordering;
 use std::ffi::OsString;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,6 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const REPO_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const AUTOUPDATE_INTERVAL_SECS: u64 = 24 * 60 * 60;
+const AUTOUPDATE_LOCK_STALE_SECS: u64 = 600;
 
 const K256: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1,
@@ -73,16 +75,26 @@ fn autoupdate_stamp_path() -> Option<PathBuf> {
     Some(zrg_cache_root()?.join("autoupdate.stamp"))
 }
 
+fn autoupdate_lock_path() -> Option<PathBuf> {
+    Some(zrg_cache_root()?.join("autoupdate.lock"))
+}
+
 pub(crate) fn is_package_managed_binary(exe: &Path) -> bool {
-    let s = exe.to_string_lossy();
-    s.starts_with("/nix/store/")
-        || s.contains("/Cellar/")
-        || s.starts_with("/opt/homebrew/")
-        || s.starts_with("/usr/bin/")
-        || s.starts_with("/bin/")
-        || s.contains("/cargo/bin/")
-        || s.contains("\\scoop\\apps\\")
-        || s.contains("\\ Chocolatey\\")
+    let norm = exe.to_string_lossy().replace('\\', "/");
+    let lower = norm.to_ascii_lowercase();
+    lower.starts_with("/nix/store/")
+        || lower.contains("/cellar/")
+        || lower.starts_with("/opt/homebrew/")
+        || lower.starts_with("/usr/bin/")
+        || lower.starts_with("/bin/")
+        || lower.starts_with("/sbin/")
+        || lower.starts_with("/usr/sbin/")
+        || lower.contains("/.cargo/bin/")
+        || lower.contains("/cargo/bin/")
+        || lower.contains("/scoop/apps/")
+        || lower.contains("/scoop/shims/")
+        || lower.contains("/chocolatey/")
+        || lower.contains("/microsoft/winget/")
 }
 
 pub(crate) fn is_autoupdate_enabled() -> bool {
@@ -167,10 +179,19 @@ pub(crate) fn set_autoupdate_mode(mode: &str) -> anyhow::Result<String> {
 fn write_small_atomic(dst: &Path, bytes: &[u8]) -> std::io::Result<()> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        crate::telemetry::lock_down_owned_dir(parent);
     }
     let tmp = dst.with_extension(format!("tmp.{}", std::process::id()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
     {
-        let mut f = fs::File::create(&tmp)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    {
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
     }
@@ -187,7 +208,7 @@ fn now_unix_secs() -> u64 {
 }
 
 #[cfg(any(unix, windows))]
-fn claim_24h_stamp(stamp: &Path) -> bool {
+fn claim_24h_stamp(stamp: &Path, lock: &Path) -> bool {
     let now = now_unix_secs();
     if let Ok(raw) = fs::read_to_string(stamp)
         && let Ok(last) = raw.trim().parse::<u64>()
@@ -195,7 +216,29 @@ fn claim_24h_stamp(stamp: &Path) -> bool {
     {
         return false;
     }
-    write_small_atomic(stamp, format!("{now}\n").as_bytes()).is_ok()
+    if let Some(parent) = lock.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(lmeta) = fs::metadata(lock)
+        && lmeta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age.as_secs() >= AUTOUPDATE_LOCK_STALE_SECS)
+    {
+        let _ = fs::remove_file(lock);
+    }
+    let Ok(mut lf) =
+        OpenOptions::new().write(true).create_new(true).open(lock)
+    else {
+        return false;
+    };
+    let _ = writeln!(lf, "{}", std::process::id());
+    drop(lf);
+
+    let ok = write_small_atomic(stamp, format!("{now}\n").as_bytes()).is_ok();
+    let _ = fs::remove_file(lock);
+    ok
 }
 
 #[cfg(any(unix, windows))]
@@ -204,6 +247,7 @@ pub(crate) fn maybe_spawn_background_autoupdate() {
         || !is_autoupdate_enabled()
         || std::env::var_os("CI").is_some()
         || std::env::var_os("NEXTEST_RUN_ID").is_some()
+        || std::env::var_os("RUST_TEST_THREADS").is_some()
         || std::env::var_os("CARGO_MANIFEST_DIR").is_some()
     {
         return;
@@ -223,10 +267,12 @@ pub(crate) fn maybe_spawn_background_autoupdate() {
     {
         return;
     }
-    let Some(stamp) = autoupdate_stamp_path() else {
+    let (Some(stamp), Some(lock)) =
+        (autoupdate_stamp_path(), autoupdate_lock_path())
+    else {
         return;
     };
-    if !claim_24h_stamp(&stamp) {
+    if !claim_24h_stamp(&stamp, &lock) {
         return;
     }
     use std::process::{Command, Stdio};
@@ -235,6 +281,8 @@ pub(crate) fn maybe_spawn_background_autoupdate() {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -330,11 +378,66 @@ fn sha256_hex(data: &[u8]) -> String {
     s
 }
 
-fn semver_key(raw: &str) -> Option<(u64, u64, u64, bool, &str)> {
-    let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
-    let (core, pre) = match trimmed.split_once('-') {
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct SemverKey {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<String>,
+}
+
+impl Ord for SemverKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(&other.pre) {
+                        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => na.cmp(&nb),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => a.cmp(b),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            })
+    }
+}
+
+impl PartialOrd for SemverKey {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<SemverKey> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return None;
+    }
+    let clean = trimmed.strip_prefix('v').unwrap_or(trimmed);
+    if clean.contains('+') {
+        let (_, build) = clean.split_once('+')?;
+        if build.is_empty()
+            || !build
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        {
+            return None;
+        }
+    }
+    let without_build = clean.split('+').next().unwrap_or(clean);
+    let (core, pre_opt) = match without_build.split_once('-') {
         Some((c, p)) => (c, Some(p)),
-        None => (trimmed.split('+').next().unwrap_or(trimmed), None),
+        None => (without_build, None),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
@@ -343,16 +446,37 @@ fn semver_key(raw: &str) -> Option<(u64, u64, u64, bool, &str)> {
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch, pre.is_none(), pre.unwrap_or("")))
+    let mut pre = Vec::new();
+    if let Some(p) = pre_opt {
+        if p.is_empty() {
+            return None;
+        }
+        for seg in p.split('.') {
+            if seg.is_empty()
+                || !seg.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
+                return None;
+            }
+            pre.push(seg.to_owned());
+        }
+    }
+    Some(SemverKey { major, minor, patch, pre })
+}
+
+fn is_valid_release_tag(raw: &str) -> bool {
+    let t = raw.trim();
+    !t.is_empty()
+        && t.len() <= 64
+        && !t.contains(['/', '\\', '?', '#'])
+        && !t.contains("..")
+        && t.bytes().all(|b| b.is_ascii_graphic())
+        && parse_semver(t).is_some()
 }
 
 fn is_newer_version(candidate: &str, current: &str) -> bool {
-    match (semver_key(candidate), semver_key(current)) {
+    match (parse_semver(candidate), parse_semver(current)) {
         (Some(cand), Some(curr)) => cand > curr,
-        _ => {
-            candidate.trim_start_matches('v')
-                != current.trim_start_matches('v')
-        }
+        _ => false,
     }
 }
 
@@ -384,23 +508,38 @@ fn parse_sha256sums_for(
 
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn parse_latest_tag_json(body: &str) -> Option<String> {
-    let needle = "\"tag_name\"";
-    let idx = body.find(needle)?;
-    let rest = &body[idx + needle.len()..];
-    let colon = rest.find(':')?;
-    let after_colon = rest[colon + 1..].trim_start();
-    let stripped = after_colon.strip_prefix('"')?;
-    let end = stripped.find('"')?;
-    let tag = stripped[..end].trim();
-    if tag.is_empty() { None } else { Some(tag.to_owned()) }
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let tag = v.get("tag_name")?.as_str()?.trim();
+    is_valid_release_tag(tag).then(|| tag.to_owned())
+}
+
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+fn extract_tag_from_effective_url(eff: &str) -> Option<String> {
+    let before_q = eff.trim().split(['?', '#']).next().unwrap_or("");
+    let (_, raw_tag) = before_q.rsplit_once("/releases/tag/")?;
+    let clean = raw_tag.trim_matches('/');
+    is_valid_release_tag(clean).then(|| clean.to_owned())
 }
 
 #[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 fn validate_archive_member_paths(listing: &str) -> anyhow::Result<()> {
-    for line in listing.lines() {
-        let entry = line.trim();
+    let mut saw_any = false;
+    for raw_line in listing.lines() {
+        let entry = raw_line.trim_end_matches(['\r', '\n']);
         if entry.is_empty() {
             continue;
+        }
+        saw_any = true;
+        if entry.starts_with('/')
+            || entry.starts_with('\\')
+            || entry.starts_with(' ')
+            || entry.contains(':')
+            || entry.bytes().any(|b| b < 0x20)
+            || entry.split(['/', '\\']).any(|seg| seg.trim() == "..")
+        {
+            anyhow::bail!(
+                "refusing to extract archive with unsafe member path: {entry}"
+            );
         }
         let p = Path::new(entry);
         for comp in p.components() {
@@ -415,6 +554,33 @@ fn validate_archive_member_paths(listing: &str) -> anyhow::Result<()> {
                 );
             }
         }
+    }
+    if !saw_any {
+        anyhow::bail!("refusing empty release archive");
+    }
+    Ok(())
+}
+
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
+fn validate_tar_verbose_listing(verbose: &str) -> anyhow::Result<()> {
+    let mut saw_any = false;
+    for raw_line in verbose.lines() {
+        let clean = raw_line.trim_end_matches(['\r', '\n']);
+        if clean.is_empty() {
+            continue;
+        }
+        saw_any = true;
+        let Some(first) = clean.bytes().next() else {
+            anyhow::bail!("invalid tar verbose entry");
+        };
+        if !matches!(first, b'-' | b'd') {
+            anyhow::bail!(
+                "refusing archive containing symlink, hardlink, or special entry: {clean}"
+            );
+        }
+    }
+    if !saw_any {
+        anyhow::bail!("refusing empty tar archive");
     }
     Ok(())
 }
@@ -511,7 +677,7 @@ fn detect_release_target() -> anyhow::Result<(&'static str, &'static str)> {
 
 #[cfg(any(unix, windows))]
 fn repo_base_url() -> String {
-    let trimmed = REPO_URL.trim_end_matches('/');
+    let trimmed = REPO_URL.trim_end_matches('/').trim_end_matches(".git");
     if trimmed.is_empty() {
         "https://github.com/OWNER/REPO".to_owned()
     } else {
@@ -530,42 +696,51 @@ fn fetch_url_to_file(url: &str, dest: &Path) -> anyhow::Result<()> {
         })?;
         return Ok(());
     }
-    #[cfg(unix)]
+    if !url.starts_with("https://") {
+        anyhow::bail!("refusing non-HTTPS update URL: {url}");
+    }
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    if let Ok(out) = Command::new(curl_bin)
+        .args([
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--retry",
+            "3",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "120",
+            "-o",
+        ])
+        .arg(dest)
+        .arg(url)
+        .output()
     {
-        let out = Command::new("curl")
-            .args([
-                "-fsSL",
-                "--retry",
-                "3",
-                "--connect-timeout",
-                "10",
-                "--max-time",
-                "120",
-                "-o",
-            ])
-            .arg(dest)
-            .arg(url)
-            .output()
-            .map_err(|e| {
-                anyhow::anyhow!(
-                    "failed to execute curl to download {url}: {e}"
-                )
-            })?;
-        if !out.status.success() {
+        if out.status.success() {
+            return Ok(());
+        }
+        #[cfg(not(windows))]
+        {
             let stderr = String::from_utf8_lossy(&out.stderr);
             anyhow::bail!("download failed for {url}: {}", stderr.trim());
         }
-        Ok(())
+    } else {
+        #[cfg(not(windows))]
+        anyhow::bail!("failed to execute curl to download {url}");
     }
     #[cfg(windows)]
     {
-        let ps_script = format!(
-            "$ProgressPreference='SilentlyContinue'; Invoke-WebRequest -UseBasicParsing -Uri '{}' -OutFile '{}'",
-            url.replace('\'', "''"),
-            dest.display().to_string().replace('\'', "''")
-        );
         let out = Command::new("powershell")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_script])
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$ProgressPreference='SilentlyContinue'; [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; Invoke-WebRequest -UseBasicParsing -Uri $env:ZRG_UPD_URL -OutFile $env:ZRG_UPD_OUT",
+            ])
+            .env("ZRG_UPD_URL", url)
+            .env("ZRG_UPD_OUT", dest)
             .output()
             .map_err(|e| {
                 anyhow::anyhow!("failed to invoke PowerShell download: {e}")
@@ -584,37 +759,39 @@ fn resolve_latest_release_tag(scratch: &Path) -> anyhow::Result<String> {
     if let Ok(tag) = std::env::var("ZRG_UPDATE_LATEST_TAG") {
         let trimmed = tag.trim();
         if !trimmed.is_empty() {
+            if !is_valid_release_tag(trimmed) {
+                anyhow::bail!("refusing invalid release tag '{trimmed}'");
+            }
             return Ok(trimmed.to_owned());
         }
     }
     let base = repo_base_url();
     let latest_url = format!("{base}/releases/latest");
-    #[cfg(unix)]
+    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let null_sink = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    if let Ok(out) = Command::new(curl_bin)
+        .args([
+            "-fsSLI",
+            "--proto",
+            "=https",
+            "--tlsv1.2",
+            "--connect-timeout",
+            "10",
+            "--max-time",
+            "20",
+            "-o",
+            null_sink,
+            "-w",
+            "%{url_effective}",
+            &latest_url,
+        ])
+        .output()
+        && out.status.success()
+        && let Some(tag) = extract_tag_from_effective_url(
+            &String::from_utf8_lossy(&out.stdout),
+        )
     {
-        if let Ok(out) = Command::new("curl")
-            .args([
-                "-fsSLI",
-                "--connect-timeout",
-                "10",
-                "--max-time",
-                "20",
-                "-o",
-                "/dev/null",
-                "-w",
-                "%{url_effective}",
-                &latest_url,
-            ])
-            .output()
-            && out.status.success()
-        {
-            let eff = String::from_utf8_lossy(&out.stdout);
-            if let Some((_, tag)) = eff.trim().rsplit_once("/releases/tag/") {
-                let clean = tag.trim_matches('/');
-                if !clean.is_empty() {
-                    return Ok(clean.to_owned());
-                }
-            }
-        }
+        return Ok(tag);
     }
     let slug =
         base.strip_prefix("https://github.com/").unwrap_or("OWNER/REPO");
@@ -625,13 +802,13 @@ fn resolve_latest_release_tag(scratch: &Path) -> anyhow::Result<String> {
     let body = fs::read_to_string(&json_file)?;
     parse_latest_tag_json(&body).ok_or_else(|| {
         anyhow::anyhow!(
-            "could not parse latest release tag from GitHub response"
+            "could not parse valid latest release tag from GitHub response"
         )
     })
 }
 
 #[cfg(any(unix, windows))]
-fn resolve_install_dir() -> anyhow::Result<PathBuf> {
+fn resolve_install_dir(force: bool) -> anyhow::Result<PathBuf> {
     if let Some(ov) =
         crate::proc_shared::env_non_empty_path("ZRG_UPDATE_INSTALL_DIR")
     {
@@ -641,9 +818,9 @@ fn resolve_install_dir() -> anyhow::Result<PathBuf> {
         anyhow::anyhow!("cannot locate current zrg executable: {e}")
     })?;
     let canon = fs::canonicalize(&exe).unwrap_or(exe);
-    if is_package_managed_binary(&canon) {
+    if !force && is_package_managed_binary(&canon) {
         anyhow::bail!(
-            "zrg at {} appears to be managed by a system or package manager; update via your package manager instead",
+            "zrg at {} appears to be managed by a system or package manager; update via your package manager instead (or pass --force)",
             canon.display()
         );
     }
@@ -665,6 +842,18 @@ fn extract_archive(
     use std::process::Command;
     fs::create_dir_all(unpack_dir)?;
     if archive_ext == "tar.gz" {
+        let verbose_out = Command::new("tar")
+            .arg("-tvzf")
+            .arg(archive_path)
+            .output()
+            .map_err(|e| anyhow::anyhow!("failed to run tar -tvzf: {e}"))?;
+        if !verbose_out.status.success() {
+            anyhow::bail!("release archive failed tar verbose listing");
+        }
+        validate_tar_verbose_listing(&String::from_utf8_lossy(
+            &verbose_out.stdout,
+        ))?;
+
         let list_out = Command::new("tar")
             .arg("-tzf")
             .arg(archive_path)
@@ -691,16 +880,34 @@ fn extract_archive(
     } else {
         #[cfg(windows)]
         {
-            let ps = format!(
-                "$ProgressPreference='SilentlyContinue'; Expand-Archive -LiteralPath '{}' -DestinationPath '{}' -Force",
-                archive_path.display().to_string().replace('\'', "''"),
-                unpack_dir.display().to_string().replace('\'', "''")
-            );
+            let ps_extract = "\
+$ErrorActionPreference='Stop'; \
+Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+$destFull = [IO.Path]::GetFullPath($env:ZRG_UPD_DEST); \
+$prefix = $destFull.TrimEnd('\\') + '\\'; \
+$z = [IO.Compression.ZipFile]::OpenRead($env:ZRG_UPD_ZIP); \
+try { \
+  foreach ($e in $z.Entries) { \
+    if ([string]::IsNullOrWhiteSpace($e.FullName)) { continue } \
+    $target = [IO.Path]::GetFullPath((Join-Path $destFull $e.FullName)); \
+    if (-not $target.StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)) { \
+      throw \"Unsafe zip entry: $($e.FullName)\" \
+    } \
+  } \
+} finally { $z.Dispose() } \
+[IO.Compression.ZipFile]::ExtractToDirectory($env:ZRG_UPD_ZIP, $destFull)";
             let out = Command::new("powershell")
-                .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    ps_extract,
+                ])
+                .env("ZRG_UPD_ZIP", archive_path)
+                .env("ZRG_UPD_DEST", unpack_dir)
                 .output()
                 .map_err(|e| {
-                    anyhow::anyhow!("failed to invoke Expand-Archive: {e}")
+                    anyhow::anyhow!("failed to invoke zip extraction: {e}")
                 })?;
             if !out.status.success() {
                 let stderr = String::from_utf8_lossy(&out.stderr);
@@ -711,6 +918,24 @@ fn extract_archive(
         #[cfg(not(windows))]
         {
             anyhow::bail!("zip extraction is only used on Windows targets")
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn is_regular_non_symlink(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+}
+
+#[cfg(any(unix, windows))]
+fn sweep_retired_binaries(dir: &Path) {
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let s = name.to_string_lossy();
+        if s.starts_with(".zrg-old-") || s.contains(".zrg-old.") {
+            let _ = fs::remove_file(ent.path());
         }
     }
 }
@@ -765,20 +990,80 @@ fn replace_binary_atomic(src: &Path, dst: &Path) -> anyhow::Result<()> {
 }
 
 #[cfg(any(unix, windows))]
+fn download_verify_and_stage_target(
+    base_url: &str,
+    latest_tag: &str,
+    latest_ver: &str,
+    sums_text: &str,
+    target: &str,
+    ext: &str,
+    scratch: &Path,
+) -> anyhow::Result<PathBuf> {
+    use std::process::{Command, Stdio};
+
+    let archive_name = format!("zengrep-{latest_ver}-{target}.{ext}");
+    let expected_sha = parse_sha256sums_for(sums_text, &archive_name)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "SHA256SUMS for {latest_tag} has no entry for {archive_name}"
+            )
+        })?;
+    let archive_url = format!("{base_url}/{archive_name}");
+    let archive_path = scratch.join(&archive_name);
+    fetch_url_to_file(&archive_url, &archive_path)?;
+    let archive_bytes = fs::read(&archive_path)?;
+    let actual_sha = sha256_hex(&archive_bytes);
+    if actual_sha != expected_sha {
+        anyhow::bail!(
+            "SHA-256 verification failed for {archive_name}: expected {expected_sha}, got {actual_sha}"
+        );
+    }
+
+    let unpack_dir = scratch.join(format!("unpack-{target}"));
+    extract_archive(&archive_path, ext, &unpack_dir)?;
+    let stage_dir = unpack_dir.join(format!("zengrep-{latest_ver}-{target}"));
+    let bin_root = if stage_dir.is_dir() { stage_dir } else { unpack_dir };
+
+    let bin_sfx = if cfg!(windows) { ".exe" } else { "" };
+    let new_zrg = bin_root.join(format!("zrg{bin_sfx}"));
+    if !is_regular_non_symlink(&new_zrg) {
+        anyhow::bail!("release archive missing regular binary zrg{bin_sfx}");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ =
+            fs::set_permissions(&new_zrg, fs::Permissions::from_mode(0o755));
+    }
+    let ver_probe = Command::new(&new_zrg)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| {
+            anyhow::anyhow!("unpacked zrg binary could not execute: {e}")
+        })?;
+    if !ver_probe.status.success() {
+        anyhow::bail!("unpacked zrg --version returned non-zero status");
+    }
+    Ok(bin_root)
+}
+
+#[cfg(any(unix, windows))]
 fn perform_update(
     check_only: bool,
     force: bool,
     quiet_auto: bool,
 ) -> anyhow::Result<String> {
-    use std::process::{Command, Stdio};
-
+    let _ = quiet_auto;
     let scratch_parent = crate::proc_shared::safe_scratch_parent();
-    let scratch = scratch_parent.join(format!(
-        "zrg-upd-{}-{}",
-        std::process::id(),
-        now_unix_secs()
-    ));
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let scratch = scratch_parent
+        .join(format!("zrg-upd-{}-{nanos}", std::process::id(),));
     fs::create_dir_all(&scratch)?;
+    #[cfg(unix)]
+    crate::telemetry::lock_down_owned_dir(&scratch);
     struct ScratchGuard(PathBuf);
     impl Drop for ScratchGuard {
         fn drop(&mut self) {
@@ -814,66 +1099,60 @@ fn perform_update(
         ));
     }
 
-    let install_dir = resolve_install_dir()?;
+    let install_dir = resolve_install_dir(force)?;
+    sweep_retired_binaries(&install_dir);
     let (target, ext) = detect_release_target()?;
     let base_url = std::env::var("ZRG_UPDATE_BASE_URL").unwrap_or_else(|_| {
         format!("{}/releases/download/{latest_tag}", repo_base_url())
     });
     let base_url = base_url.trim_end_matches('/');
 
-    let archive_name = format!("zengrep-{latest_ver}-{target}.{ext}");
     let sums_url = format!("{base_url}/SHA256SUMS");
-    let archive_url = format!("{base_url}/{archive_name}");
-
     let sums_path = scratch.join("SHA256SUMS");
-    let archive_path = scratch.join(&archive_name);
     fetch_url_to_file(&sums_url, &sums_path)?;
     let sums_text = fs::read_to_string(&sums_path)?;
-    let expected_sha = parse_sha256sums_for(&sums_text, &archive_name)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "SHA256SUMS for {latest_tag} has no entry for {archive_name}"
-            )
-        })?;
 
-    fetch_url_to_file(&archive_url, &archive_path)?;
-    let archive_bytes = fs::read(&archive_path)?;
-    let actual_sha = sha256_hex(&archive_bytes);
-    if actual_sha != expected_sha {
-        anyhow::bail!(
-            "SHA-256 verification failed for {archive_name}: expected {expected_sha}, got {actual_sha}"
-        );
-    }
-
-    let unpack_dir = scratch.join("unpack");
-    extract_archive(&archive_path, ext, &unpack_dir)?;
-    let stage_dir = unpack_dir.join(format!("zengrep-{latest_ver}-{target}"));
-    let bin_root =
-        if stage_dir.is_dir() { stage_dir } else { unpack_dir.clone() };
+    let bin_root = match download_verify_and_stage_target(
+        base_url,
+        &latest_tag,
+        latest_ver,
+        &sums_text,
+        target,
+        ext,
+        &scratch,
+    ) {
+        Ok(root) => root,
+        Err(primary_err) => {
+            if std::env::var_os("ZRG_UPDATE_TARGET").is_none()
+                && let Some(musl_target) = target
+                    .strip_suffix("-unknown-linux-gnu")
+                    .map(|arch| format!("{arch}-unknown-linux-musl"))
+                && let Ok(fallback_root) = download_verify_and_stage_target(
+                    base_url,
+                    &latest_tag,
+                    latest_ver,
+                    &sums_text,
+                    &musl_target,
+                    ext,
+                    &scratch,
+                )
+            {
+                fallback_root
+            } else {
+                return Err(primary_err);
+            }
+        }
+    };
 
     let bin_sfx = if cfg!(windows) { ".exe" } else { "" };
     let new_zrg = bin_root.join(format!("zrg{bin_sfx}"));
-    if !new_zrg.is_file() {
-        anyhow::bail!("release archive missing expected binary zrg{bin_sfx}");
-    }
-    let ver_probe = Command::new(&new_zrg)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| {
-            anyhow::anyhow!("unpacked zrg binary could not execute: {e}")
-        })?;
-    if !ver_probe.status.success() {
-        anyhow::bail!("unpacked zrg --version returned non-zero status");
-    }
-
     let dst_zrg = install_dir.join(format!("zrg{bin_sfx}"));
     replace_binary_atomic(&new_zrg, &dst_zrg)?;
 
     let new_shim = bin_root.join(format!("zrg-grep-shim{bin_sfx}"));
     let dst_shim = install_dir.join(format!("zrg-grep-shim{bin_sfx}"));
     let mut updated = vec![format!("zrg{bin_sfx}")];
-    if new_shim.is_file()
+    if is_regular_non_symlink(&new_shim)
         && (dst_shim.exists()
             || ["grep", "egrep", "fgrep"].iter().any(|g| {
                 crate::doctor::contains_shim_marker(
@@ -887,18 +1166,16 @@ fn perform_update(
 
     // Refresh non-symlink copies in install_dir (primarily Windows hardlink/copy aliases).
     let rg_alias = install_dir.join(format!("rg{bin_sfx}"));
-    if fs::symlink_metadata(&rg_alias)
-        .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+    if is_regular_non_symlink(&rg_alias)
         && crate::doctor::contains_zengrep_marker(&rg_alias)
     {
         replace_binary_atomic(&new_zrg, &rg_alias)?;
         updated.push(format!("rg{bin_sfx}"));
     }
-    if new_shim.is_file() {
+    if is_regular_non_symlink(&new_shim) {
         for g in ["grep", "egrep", "fgrep"] {
             let g_alias = install_dir.join(format!("{g}{bin_sfx}"));
-            if fs::symlink_metadata(&g_alias)
-                .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
+            if is_regular_non_symlink(&g_alias)
                 && crate::doctor::contains_shim_marker(&g_alias)
             {
                 replace_binary_atomic(&new_shim, &g_alias)?;
@@ -907,15 +1184,11 @@ fn perform_update(
         }
     }
 
+    // Refresh already-wired private agent copies without escalating shim mode or touching unwired agents.
     let isolated_test_install =
         std::env::var_os("ZRG_UPDATE_INSTALL_DIR").is_some();
-    if !isolated_test_install && fs::symlink_metadata(&rg_alias).is_ok() {
-        let mut heal = Command::new(&dst_zrg);
-        heal.args(["--audit-agents", "--fix"]).stdin(Stdio::null());
-        if quiet_auto {
-            heal.stdout(Stdio::null()).stderr(Stdio::null());
-        }
-        let _ = heal.status();
+    if !isolated_test_install {
+        let _ = crate::agent_tools::refresh_existing_wired_targets(&dst_zrg);
     }
 
     Ok(format!(
@@ -947,6 +1220,17 @@ mod tests {
         assert!(!is_newer_version("16.1.0", "16.1.0"));
         assert!(!is_newer_version("16.2.0-rc.1", "16.2.0"));
         assert!(is_newer_version("16.2.0", "16.2.0-rc.1"));
+        assert!(is_newer_version("16.2.0-rc.10+build.1", "16.2.0-rc.2"));
+        assert!(!is_newer_version("not-a-semver", "16.2.0"));
+        assert!(!is_valid_release_tag("v16.2.0/../../evil"));
+
+        assert_eq!(
+            extract_tag_from_effective_url(
+                "https://github.com/example/zengrep/releases/tag/v16.2.0?utm=1#top"
+            )
+            .as_deref(),
+            Some("v16.2.0")
+        );
 
         let sums = "\
 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad  zengrep-16.2.0-x86_64-unknown-linux-musl.tar.gz\n\
@@ -968,14 +1252,35 @@ e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 *zengrep-16.2.0
             .as_deref(),
             Some("v16.2.0")
         );
-        assert!(validate_archive_member_paths(
-            "zengrep-16.2.0-x86_64-unknown-linux-musl/zrg\nzengrep-16.2.0-x86_64-unknown-linux-musl/zrg-grep-shim\n"
-        )
-        .is_ok());
+        assert!(
+            validate_archive_member_paths(
+                "zengrep-16.2.0-x86_64-unknown-linux-musl/zrg\nzengrep-16.2.0-x86_64-unknown-linux-musl/zrg-grep-shim\n"
+            )
+            .is_ok()
+        );
         assert!(validate_archive_member_paths("../etc/passwd\n").is_err());
+        assert!(validate_archive_member_paths(" ../etc/passwd\n").is_err());
         assert!(validate_archive_member_paths("/usr/bin/zrg\n").is_err());
+        assert!(
+            validate_tar_verbose_listing(
+                "-rwxr-xr-x 0/0 4194304 2026-12-29 20:00 zengrep-16.2.0/zrg\n"
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_tar_verbose_listing(
+                "lrwxrwxrwx 0/0 0 2026-12-29 20:00 zengrep-16.2.0/zrg -> /etc/passwd\n"
+            )
+            .is_err()
+        );
         assert!(is_package_managed_binary(Path::new(
             "/nix/store/abc-zengrep/bin/zrg"
+        )));
+        assert!(is_package_managed_binary(Path::new(
+            r"C:\ProgramData\chocolatey\bin\zrg.exe"
+        )));
+        assert!(is_package_managed_binary(Path::new(
+            "/home/alice/.cargo/bin/zrg"
         )));
         assert!(!is_package_managed_binary(Path::new(
             "/home/alice/.local/bin/zrg"
