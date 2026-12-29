@@ -277,7 +277,7 @@ const SPECS: &[ZrgFlagSpec] = &[
         &["update", "self-update"],
         ZrgAction::Special(SpecialMode::ZrgUpdate),
         "Download, verify (SHA-256), and install the latest ZenGrep GitHub Release.",
-        "\nDownload the latest ZenGrep GitHub Release archive for this platform, verify its\nSHA-256 checksum against \\fBSHA256SUMS\\fP, and atomically replace installed\nbinaries in place (aliases: \\fB\\-\\-update\\fP, \\fB\\-\\-self\\-update\\fP). Pass\n\\fBzrg \\-\\-update \\-\\-check\\fP to inspect availability without installing.\n",
+        "\nDownload the latest ZenGrep GitHub Release archive for this platform, verify its\nSHA-256 checksum against \\fBSHA256SUMS\\fP, and atomically replace installed\nbinaries in place (aliases: \\fB\\-\\-update\\fP, \\fB\\-\\-self\\-update\\fP).\n",
     ),
     ZrgFlagSpec {
         long: "zrg-auto-update",

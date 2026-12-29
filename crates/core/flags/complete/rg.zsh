@@ -391,6 +391,11 @@ _zrg() {
     '(: *)--bench[alias for --zrg-bench]'
     '(: *)--zrg-telemetry=[toggle or inspect opt-in local timing]:mode:(on off status scrub)'
     '(: *)--telemetry=[alias for --zrg-telemetry]:mode:(on off status scrub)'
+    '(: *)--zrg-update[download, verify, and install the latest GitHub Release]'
+    '(: *)--update[alias for --zrg-update]'
+    '(: *)--self-update[alias for --zrg-update]'
+    '(: *)--zrg-auto-update=[toggle or inspect 24h background auto-updates]:mode:(on off status)'
+    '(: *)--auto-update=[alias for --zrg-auto-update]:mode:(on off status)'
     '(: *)--zrg-verify[verify output parity vs stock ripgrep]'
     '(: *)--verify[alias for --zrg-verify]'
 
