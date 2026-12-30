@@ -404,13 +404,23 @@ impl OsRepoWatch {
 use std::{
     ffi::{CStr, c_char, c_void},
     os::unix::fs::MetadataExt,
-    sync::Mutex,
+    sync::{
+        Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
 };
 
 #[cfg(target_os = "macos")]
 type CfRef = *mut c_void;
 #[cfg(target_os = "macos")]
 type FsCb = extern "C" fn(CfRef, CfRef, usize, CfRef, *const u32, *const u64);
+
+#[cfg(target_os = "macos")]
+struct SendCfRef(CfRef);
+#[cfg(target_os = "macos")]
+unsafe impl Send for SendCfRef {}
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
@@ -421,9 +431,25 @@ struct FsCtx {
 }
 
 #[cfg(target_os = "macos")]
+#[repr(C)]
+struct CfSourceCtx {
+    version: isize,
+    info: *mut c_void,
+    retain: *const c_void,
+    release: *const c_void,
+    copy_description: *const c_void,
+    equal: *const c_void,
+    hash: *const c_void,
+    schedule: *const c_void,
+    cancel: *const c_void,
+    perform: extern "C" fn(*mut c_void),
+}
+
+#[cfg(target_os = "macos")]
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFTypeArrayCallBacks: [usize; 5];
+    static kCFRunLoopDefaultMode: CfRef;
     fn CFStringCreateWithFileSystemRepresentation(
         a: CfRef,
         p: *const c_char,
@@ -434,8 +460,32 @@ unsafe extern "C" {
         n: isize,
         cb: *const c_void,
     ) -> CfRef;
+    fn CFRetain(o: CfRef) -> CfRef;
     fn CFRelease(o: CfRef);
+    fn CFRunLoopGetCurrent() -> CfRef;
+    fn CFRunLoopRunInMode(
+        mode: CfRef,
+        seconds: f64,
+        return_after_source_handled: u8,
+    ) -> i32;
+    fn CFRunLoopStop(rl: CfRef);
+    fn CFRunLoopWakeUp(rl: CfRef);
+    fn CFRunLoopSourceCreate(
+        alloc: CfRef,
+        order: isize,
+        ctx: *const CfSourceCtx,
+    ) -> CfRef;
+    fn CFRunLoopAddSource(rl: CfRef, src: CfRef, mode: CfRef);
+    fn CFRunLoopRemoveSource(rl: CfRef, src: CfRef, mode: CfRef);
+    fn CFRunLoopSourceInvalidate(src: CfRef);
+    fn CFRunLoopSourceSignal(src: CfRef);
 }
+
+#[cfg(target_os = "macos")]
+extern "C" fn wake_runloop_perform(_: *mut c_void) {
+    unsafe { CFRunLoopStop(CFRunLoopGetCurrent()) };
+}
+
 #[cfg(target_os = "macos")]
 #[link(name = "CoreServices", kind = "framework")]
 unsafe extern "C" {
@@ -448,15 +498,13 @@ unsafe extern "C" {
         lat: f64,
         fl: u32,
     ) -> CfRef;
-    fn FSEventStreamSetDispatchQueue(s: CfRef, q: CfRef);
+    fn FSEventStreamScheduleWithRunLoop(s: CfRef, rl: CfRef, mode: CfRef);
+    fn FSEventStreamUnscheduleFromRunLoop(s: CfRef, rl: CfRef, mode: CfRef);
     fn FSEventStreamStart(s: CfRef) -> u8;
     fn FSEventStreamFlushSync(s: CfRef);
     fn FSEventStreamStop(s: CfRef);
     fn FSEventStreamInvalidate(s: CfRef);
     fn FSEventStreamRelease(s: CfRef);
-    fn dispatch_queue_create(lbl: *const c_char, attr: CfRef) -> CfRef;
-    fn dispatch_sync_f(q: CfRef, ctx: CfRef, f: extern "C" fn(CfRef));
-    fn dispatch_release(q: CfRef);
 }
 
 #[cfg(target_os = "macos")]
@@ -473,6 +521,10 @@ struct MacQueue {
 struct MacSink {
     tx: OwnedFd,
     q: Mutex<MacQueue>,
+    stop: AtomicBool,
+    flush_req: AtomicU64,
+    flush_done: Mutex<u64>,
+    flush_cv: Condvar,
 }
 
 #[cfg(target_os = "macos")]
@@ -574,7 +626,7 @@ const FSEVENT_FLAG_ITEM_NAMESPACE_MUTATION: u32 =
 #[cfg(target_os = "macos")]
 fn start_fsevents(
     wps: &[PathBuf],
-) -> Option<(CfRef, CfRef, *mut MacSink, OwnedFd)> {
+) -> Option<(CfRef, CfRef, *mut MacSink, thread::JoinHandle<()>, OwnedFd)> {
     let cs: Vec<CString> = wps
         .iter()
         .map(|p| CString::new(p.as_os_str().as_bytes()).ok())
@@ -604,11 +656,15 @@ fn start_fsevents(
     let sink = Box::into_raw(Box::new(MacSink {
         tx,
         q: Mutex::new(MacQueue::default()),
+        stop: AtomicBool::new(false),
+        flush_req: AtomicU64::new(0),
+        flush_done: Mutex::new(0),
+        flush_cv: Condvar::new(),
     }));
     let null = std::ptr::null_mut();
     let ctx =
         FsCtx { version: 0, info: sink.cast(), cb: [std::ptr::null(); 3] };
-    unsafe {
+    let stream = unsafe {
         let cfs: Vec<_> = cs
             .iter()
             .map(|c| {
@@ -634,26 +690,144 @@ fn start_fsevents(
         for r in cfs.into_iter().chain([arr]).filter(|r| !r.is_null()) {
             CFRelease(r);
         }
-        if !s.is_null() {
-            let q = dispatch_queue_create(c"io.zrg.fs".as_ptr(), null);
-            FSEventStreamSetDispatchQueue(s, q);
-            if FSEventStreamStart(s) != 0 {
-                return Some((s, q, sink, rx));
+        if s.is_null() {
+            drop(Box::from_raw(sink));
+            return None;
+        }
+        s
+    };
+
+    // Apple's FSEvents contract requires `FSEventStreamFlushSync` to run on a stream
+    // scheduled with a `CFRunLoop` (calling it on a GCD dispatch-queue stream is illegal
+    // and can deadlock inside FSEvents).
+    let (init_tx, init_rx) =
+        std::sync::mpsc::sync_channel::<Option<(SendCfRef, SendCfRef)>>(1);
+    let stream_send = SendCfRef(stream);
+    let sink_addr = sink as usize;
+    let handle = thread::Builder::new()
+        .name("zrg-fsevents".into())
+        .spawn(move || unsafe {
+            let _ = &stream_send;
+            let s = stream_send.0;
+            let sink_ref = &*(sink_addr as *const MacSink);
+            let rl = CFRunLoopGetCurrent();
+            if rl.is_null() {
+                FSEventStreamInvalidate(s);
+                FSEventStreamRelease(s);
+                let _ = init_tx.send(None);
+                return;
             }
+            let src_ctx = CfSourceCtx {
+                version: 0,
+                info: std::ptr::null_mut(),
+                retain: std::ptr::null(),
+                release: std::ptr::null(),
+                copy_description: std::ptr::null(),
+                equal: std::ptr::null(),
+                hash: std::ptr::null(),
+                schedule: std::ptr::null(),
+                cancel: std::ptr::null(),
+                perform: wake_runloop_perform,
+            };
+            let src = CFRunLoopSourceCreate(std::ptr::null_mut(), 0, &src_ctx);
+            if src.is_null() {
+                FSEventStreamInvalidate(s);
+                FSEventStreamRelease(s);
+                let _ = init_tx.send(None);
+                return;
+            }
+            let rl = CFRetain(rl);
+            CFRunLoopAddSource(rl, src, kCFRunLoopDefaultMode);
+            FSEventStreamScheduleWithRunLoop(s, rl, kCFRunLoopDefaultMode);
+            if FSEventStreamStart(s) == 0 {
+                FSEventStreamUnscheduleFromRunLoop(
+                    s,
+                    rl,
+                    kCFRunLoopDefaultMode,
+                );
+                CFRunLoopRemoveSource(rl, src, kCFRunLoopDefaultMode);
+                CFRunLoopSourceInvalidate(src);
+                CFRelease(src);
+                FSEventStreamInvalidate(s);
+                FSEventStreamRelease(s);
+                CFRelease(rl);
+                let _ = init_tx.send(None);
+                return;
+            }
+            let rl_watch = CFRetain(rl);
+            let src_watch = CFRetain(src);
+            if init_tx
+                .send(Some((SendCfRef(rl_watch), SendCfRef(src_watch))))
+                .is_err()
+            {
+                CFRelease(src_watch);
+                CFRelease(rl_watch);
+            }
+
+            let mut done_now = 0u64;
+            while !sink_ref.stop.load(Ordering::Acquire) {
+                loop {
+                    let req = sink_ref.flush_req.load(Ordering::Acquire);
+                    if req <= done_now || sink_ref.stop.load(Ordering::Acquire)
+                    {
+                        break;
+                    }
+                    FSEventStreamFlushSync(s);
+                    done_now = req;
+                    let mut done = sink_ref
+                        .flush_done
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if req > *done {
+                        *done = req;
+                    }
+                    sink_ref.flush_cv.notify_all();
+                }
+                if sink_ref.stop.load(Ordering::Acquire) {
+                    break;
+                }
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 2.0, 1);
+            }
+
+            FSEventStreamStop(s);
+            FSEventStreamUnscheduleFromRunLoop(s, rl, kCFRunLoopDefaultMode);
+            CFRunLoopRemoveSource(rl, src, kCFRunLoopDefaultMode);
+            CFRunLoopSourceInvalidate(src);
+            CFRelease(src);
             FSEventStreamInvalidate(s);
             FSEventStreamRelease(s);
-            dispatch_release(q);
+            sink_ref.flush_cv.notify_all();
+            CFRelease(rl);
+        })
+        .ok();
+
+    let Some(handle) = handle else {
+        unsafe {
+            FSEventStreamInvalidate(stream);
+            FSEventStreamRelease(stream);
+            drop(Box::from_raw(sink));
         }
-        drop(Box::from_raw(sink));
-        None
+        return None;
+    };
+
+    match init_rx.recv() {
+        Ok(Some((SendCfRef(run_loop), SendCfRef(wake_src)))) => {
+            Some((run_loop, wake_src, sink, handle, rx))
+        }
+        _ => {
+            let _ = handle.join();
+            unsafe { drop(Box::from_raw(sink)) };
+            None
+        }
     }
 }
 
 #[cfg(target_os = "macos")]
 pub(super) struct OsRepoWatch {
-    stream: CfRef,
-    queue: CfRef,
+    run_loop: CfRef,
+    wake_src: CfRef,
     sink: *mut MacSink,
+    thread: Option<thread::JoinHandle<()>>,
     rx: OwnedFd,
     cdir_canon: PathBuf,
     zidx_name: Vec<u8>,
@@ -666,13 +840,25 @@ unsafe impl Send for OsRepoWatch {}
 #[cfg(target_os = "macos")]
 impl Drop for OsRepoWatch {
     fn drop(&mut self) {
-        extern "C" fn noop(_: CfRef) {}
         unsafe {
-            FSEventStreamStop(self.stream);
-            FSEventStreamInvalidate(self.stream);
-            FSEventStreamRelease(self.stream);
-            dispatch_sync_f(self.queue, std::ptr::null_mut(), noop);
-            dispatch_release(self.queue);
+            let sink_ref = &*self.sink;
+            sink_ref.stop.store(true, Ordering::Release);
+            if !self.run_loop.is_null() && !self.wake_src.is_null() {
+                CFRunLoopSourceSignal(self.wake_src);
+                CFRunLoopWakeUp(self.run_loop);
+            }
+            sink_ref.flush_cv.notify_all();
+            if let Some(h) = self.thread.take() {
+                let _ = h.join();
+            }
+            if !self.wake_src.is_null() {
+                CFRelease(self.wake_src);
+                self.wake_src = std::ptr::null_mut();
+            }
+            if !self.run_loop.is_null() {
+                CFRelease(self.run_loop);
+                self.run_loop = std::ptr::null_mut();
+            }
             drop(Box::from_raw(self.sink));
         }
     }
@@ -697,11 +883,13 @@ impl OsRepoWatch {
         let mut wps = vec![root.to_path_buf(), cdir_canon.clone()];
         wps.sort();
         wps.dedup();
-        let (stream, queue, sink, rx) = start_fsevents(&wps).ok_or(false)?;
+        let (run_loop, wake_src, sink, handle, rx) =
+            start_fsevents(&wps).ok_or(false)?;
         let mut w = Self {
-            stream,
-            queue,
+            run_loop,
+            wake_src,
             sink,
+            thread: Some(handle),
             rx,
             cdir_canon,
             zidx_name,
@@ -744,6 +932,41 @@ impl OsRepoWatch {
         true
     }
 
+    fn flush_runloop(&self) -> bool {
+        if self.run_loop.is_null()
+            || self.wake_src.is_null()
+            || self.sink.is_null()
+        {
+            return false;
+        }
+        unsafe {
+            let sink_ref = &*self.sink;
+            if sink_ref.stop.load(Ordering::Acquire) {
+                return false;
+            }
+            let ticket = sink_ref.flush_req.fetch_add(1, Ordering::AcqRel) + 1;
+            let dl = Instant::now() + Duration::from_secs(2);
+            let mut done = sink_ref
+                .flush_done
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            while *done < ticket && !sink_ref.stop.load(Ordering::Acquire) {
+                CFRunLoopSourceSignal(self.wake_src);
+                CFRunLoopWakeUp(self.run_loop);
+                let rem = dl.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let (next_done, _) = sink_ref
+                    .flush_cv
+                    .wait_timeout(done, rem.min(Duration::from_millis(50)))
+                    .unwrap_or_else(|e| e.into_inner());
+                done = next_done;
+            }
+            *done >= ticket
+        }
+    }
+
     pub(super) fn drain_events(
         &mut self,
         root: &Path,
@@ -753,8 +976,9 @@ impl OsRepoWatch {
         inv: &mut bool,
         replaced: &mut bool,
     ) {
-        if flush {
-            unsafe { FSEventStreamFlushSync(self.stream) };
+        if flush && !self.flush_runloop() {
+            *inv = true;
+            return;
         }
         let mut tmp = [0u8; 64];
         loop {

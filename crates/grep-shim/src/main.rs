@@ -957,6 +957,23 @@ enum StdinMode {
     Piped,
 }
 
+#[cfg(all(unix, target_env = "gnu"))]
+struct GnuPosixRegex(libc::regex_t);
+
+#[cfg(all(unix, target_env = "gnu"))]
+impl std::fmt::Debug for GnuPosixRegex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GnuPosixRegex(..)")
+    }
+}
+
+#[cfg(all(unix, target_env = "gnu"))]
+impl Drop for GnuPosixRegex {
+    fn drop(&mut self) {
+        unsafe { libc::regfree(&mut self.0) };
+    }
+}
+
 #[cfg(unix)]
 #[derive(Debug)]
 struct InprocPat {
@@ -967,11 +984,20 @@ struct InprocPat {
 
 #[cfg(unix)]
 #[derive(Debug)]
+enum InprocMatcher {
+    Literals(Vec<InprocPat>),
+    #[cfg(target_env = "gnu")]
+    GnuPosix(Vec<GnuPosixRegex>),
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
 struct InprocPlan {
-    patterns: Vec<InprocPat>,
+    matcher: InprocMatcher,
     paths: Vec<String>,
     stdin_mode: StdinMode,
     ignore_case: bool,
+    has_isk_icase: bool,
     invert_match: bool,
     line_regexp: bool,
     word_regexp: bool,
@@ -1858,7 +1884,11 @@ fn parse_inproc_branch(branch: &str, flavor: RegexFlavor, ignore_case: bool) -> 
             i += 1;
         }
     }
-    (!lit.is_empty()).then_some(InprocPat { bytes: lit, anchor_start, anchor_end })
+    (!lit.is_empty() || (anchor_start && anchor_end)).then_some(InprocPat {
+        bytes: lit,
+        anchor_start,
+        anchor_end,
+    })
 }
 
 #[cfg(unix)]
@@ -1924,6 +1954,74 @@ fn push_inproc_pattern(
     }
 }
 
+#[cfg(all(unix, target_env = "gnu"))]
+fn build_gnu_posix_matchers(
+    opts: &GrepOpts,
+    flavor: RegexFlavor,
+    is_c_locale: bool,
+) -> Option<Vec<GnuPosixRegex>> {
+    if !matches!(flavor, RegexFlavor::Bre | RegexFlavor::Ere)
+        || !(1..=8).contains(&opts.patterns.len())
+    {
+        return None;
+    }
+    for p in &opts.patterns {
+        if p.is_empty() || !p.is_ascii() || p.as_bytes().contains(&0) || p.contains('\n') {
+            return None;
+        }
+        if (opts.word_regexp || opts.line_regexp)
+            && p.as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'\\' && w[1].is_ascii_digit())
+        {
+            return None;
+        }
+    }
+    if !is_c_locale {
+        unsafe {
+            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+            libc::setlocale(libc::LC_COLLATE, c"".as_ptr());
+        }
+    }
+    let mut cflags = libc::REG_NOSUB;
+    if flavor == RegexFlavor::Ere {
+        cflags |= libc::REG_EXTENDED;
+    }
+    if opts.ignore_case {
+        cflags |= libc::REG_ICASE;
+    }
+    let mut out = Vec::with_capacity(opts.patterns.len());
+    for p in &opts.patterns {
+        let base: std::borrow::Cow<'_, str> = if flavor == RegexFlavor::Ere {
+            std::borrow::Cow::Owned(regex_xlate::normalize_gnu_ere_trailing_brace(p))
+        } else {
+            std::borrow::Cow::Borrowed(p.as_str())
+        };
+        let wrapped = if opts.line_regexp {
+            if flavor == RegexFlavor::Ere {
+                format!("^({base})$")
+            } else {
+                format!("^\\({base}\\)$")
+            }
+        } else if opts.word_regexp {
+            if flavor == RegexFlavor::Ere {
+                format!("(^|[^[:alnum:]_])({base})($|[^[:alnum:]_])")
+            } else {
+                format!("\\(^\\|[^[:alnum:]_]\\)\\({base}\\)\\($\\|[^[:alnum:]_]\\)")
+            }
+        } else {
+            base.into_owned()
+        };
+        let cpat = std::ffi::CString::new(wrapped).ok()?;
+        let mut raw: libc::regex_t = unsafe { std::mem::zeroed() };
+        if unsafe { libc::regcomp(&mut raw, cpat.as_ptr(), cflags) } != 0 {
+            return None;
+        }
+        out.push(GnuPosixRegex(raw));
+    }
+    Some(out)
+}
+
 #[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn build_inproc_plan(
@@ -1954,24 +2052,48 @@ fn build_inproc_plan(
     {
         return None;
     }
+    let has_isk_icase = opts.ignore_case
+        && !is_c_locale
+        && opts
+            .patterns
+            .iter()
+            .any(|p| p.contains(['i', 'I', 's', 'S', 'k', 'K']));
     let mut lit_pats = Vec::with_capacity(opts.patterns.len());
-    for p in &opts.patterns {
-        if opts.ignore_case && !is_c_locale && p.contains(['i', 'I', 's', 'S', 'k', 'K']) {
+    let all_lit = opts
+        .patterns
+        .iter()
+        .all(|p| push_inproc_pattern(p, flavor, opts.ignore_case, &mut lit_pats).is_some());
+    let matcher = if all_lit {
+        InprocMatcher::Literals(lit_pats)
+    } else {
+        #[cfg(target_env = "gnu")]
+        {
+            InprocMatcher::GnuPosix(build_gnu_posix_matchers(opts, flavor, is_c_locale)?)
+        }
+        #[cfg(not(target_env = "gnu"))]
+        {
             return None;
         }
-        push_inproc_pattern(p, flavor, opts.ignore_case, &mut lit_pats)?;
-    }
+    };
+    let is_lit_matcher = matches!(matcher, InprocMatcher::Literals(_));
     let max_count = match opts.max_count.as_deref() {
         Some(s) => Some(s.parse::<u64>().ok().filter(|&v| v > 0)?),
         None => None,
     };
-    let limit: u64 = if !opts.ignore_case { 524_288 } else { 262_144 };
+    let limit: u64 = if !is_lit_matcher {
+        65_536
+    } else if !opts.ignore_case {
+        524_288
+    } else {
+        262_144
+    };
+    let stdin_cap: u64 = if is_lit_matcher { 262_144 } else { 65_536 };
     let stdin_mode = if paths.len() == 1 && paths[0] == "-" {
         if opts.recursive || !opts.stdin_pat_indices.is_empty() {
             return None;
         }
         if let Some(rem) = stdin_rem {
-            if rem > 262_144 {
+            if rem > stdin_cap {
                 return None;
             }
             StdinMode::Seekable
@@ -2007,10 +2129,11 @@ fn build_inproc_plan(
         return None;
     };
     Some(InprocPlan {
-        patterns: lit_pats,
+        matcher,
         paths: paths.to_vec(),
         stdin_mode,
         ignore_case: opts.ignore_case,
+        has_isk_icase,
         invert_match: opts.invert_match,
         line_regexp: opts.line_regexp,
         word_regexp: opts.word_regexp,
@@ -2157,6 +2280,45 @@ fn match_inproc_pat(
 }
 
 #[cfg(unix)]
+#[inline]
+fn inproc_chunk_disallowed(plan: &InprocPlan, chunk: &[u8]) -> bool {
+    if ((plan.word_regexp && !plan.is_c_locale) || plan.has_isk_icase) && !chunk.is_ascii() {
+        return true;
+    }
+    if !plan.binary_text && chunk.contains(&0) {
+        return true;
+    }
+    #[cfg(target_env = "gnu")]
+    if matches!(plan.matcher, InprocMatcher::GnuPosix(_)) && (!chunk.is_ascii() || chunk.contains(&0))
+    {
+        return true;
+    }
+    false
+}
+
+#[cfg(unix)]
+#[inline]
+fn match_inproc_line(plan: &InprocPlan, line: &[u8], cstr_buf: &mut Vec<u8>) -> bool {
+    match &plan.matcher {
+        InprocMatcher::Literals(pats) => {
+            let _ = cstr_buf;
+            pats.iter().any(|p| {
+                match_inproc_pat(line, p, plan.line_regexp, plan.word_regexp, plan.ignore_case)
+            })
+        }
+        #[cfg(target_env = "gnu")]
+        InprocMatcher::GnuPosix(rxs) => {
+            cstr_buf.clear();
+            cstr_buf.extend_from_slice(line);
+            cstr_buf.push(0);
+            let ptr = cstr_buf.as_ptr().cast::<libc::c_char>();
+            rxs.iter()
+                .any(|rx| unsafe { libc::regexec(&rx.0, ptr, 0, std::ptr::null_mut(), 0) == 0 })
+        }
+    }
+}
+
+#[cfg(unix)]
 fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome {
     let t0 = is_telemetry_enabled().then(Instant::now);
     let abort_write = |err: std::io::Error| -> ! {
@@ -2177,6 +2339,8 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
             );
         }
     };
+    let is_lit_matcher = matches!(plan.matcher, InprocMatcher::Literals(_));
+    let stdin_cap: usize = if is_lit_matcher { 262_144 } else { 65_536 };
 
     let mut inputs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(plan.paths.len());
     match plan.stdin_mode {
@@ -2186,13 +2350,15 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                 return InprocOutcome::Fallback;
             }
             let mut buf = Vec::with_capacity(4096);
-            let read_ok = std::io::stdin().lock().take(262_145).read_to_end(&mut buf).is_ok();
+            let read_ok = std::io::stdin()
+                .lock()
+                .take((stdin_cap as u64) + 1)
+                .read_to_end(&mut buf)
+                .is_ok();
             if !read_ok
-                || buf.len() > 262_144
-                || (plan.word_regexp && !plan.is_c_locale && !buf.is_ascii())
-                || (!plan.binary_text
-                    && (buf.contains(&0)
-                        || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
+                || buf.len() > stdin_cap
+                || inproc_chunk_disallowed(plan, &buf)
+                || (!plan.binary_text && !plan.is_c_locale && std::str::from_utf8(&buf).is_err())
             {
                 unsafe {
                     let _ = libc::lseek(libc::STDIN_FILENO, orig_pos, libc::SEEK_SET);
@@ -2204,6 +2370,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
         StdinMode::Piped if plan.quiet || plan.files_with_matches => {
             let mut buf = Vec::with_capacity(8192);
             let mut chunk = [0u8; 8192];
+            let mut cstr_buf = Vec::with_capacity(256);
             let mut scan_pos = 0usize;
             let mut stdin = std::io::stdin().lock();
             loop {
@@ -2214,10 +2381,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                 };
                 if n > 0 {
                     buf.extend_from_slice(&chunk[..n]);
-                    if buf.len() > 262_144
-                        || (plan.word_regexp && !plan.is_c_locale && !chunk[..n].is_ascii())
-                        || (!plan.binary_text && chunk[..n].contains(&0))
-                    {
+                    if buf.len() > stdin_cap || inproc_chunk_disallowed(plan, &chunk[..n]) {
                         return InprocOutcome::ForwardStdin(buf);
                     }
                 }
@@ -2236,15 +2400,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                     {
                         return InprocOutcome::ForwardStdin(buf);
                     }
-                    let raw_hit = plan.patterns.iter().any(|p| {
-                        match_inproc_pat(
-                            line,
-                            p,
-                            plan.line_regexp,
-                            plan.word_regexp,
-                            plan.ignore_case,
-                        )
-                    });
+                    let raw_hit = match_inproc_line(plan, line, &mut cstr_buf);
                     let matched = if plan.invert_match { !raw_hit } else { raw_hit };
                     if matched {
                         drop(stdin);
@@ -2297,20 +2453,28 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
         }
         StdinMode::Piped => {
             let mut buf = Vec::with_capacity(8192);
-            let read_ok = std::io::stdin().lock().take(262_145).read_to_end(&mut buf).is_ok();
+            let read_ok = std::io::stdin()
+                .lock()
+                .take((stdin_cap as u64) + 1)
+                .read_to_end(&mut buf)
+                .is_ok();
             if !read_ok
-                || buf.len() > 262_144
-                || (plan.word_regexp && !plan.is_c_locale && !buf.is_ascii())
-                || (!plan.binary_text
-                    && (buf.contains(&0)
-                        || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
+                || buf.len() > stdin_cap
+                || inproc_chunk_disallowed(plan, &buf)
+                || (!plan.binary_text && !plan.is_c_locale && std::str::from_utf8(&buf).is_err())
             {
                 return InprocOutcome::ForwardStdin(buf);
             }
             inputs.push(("(standard input)", buf));
         }
         StdinMode::None => {
-            let cap: usize = if !plan.ignore_case { 524_288 } else { 262_144 };
+            let cap: usize = if !is_lit_matcher {
+                65_536
+            } else if !plan.ignore_case {
+                524_288
+            } else {
+                262_144
+            };
             let mut total = 0usize;
             for p in &plan.paths {
                 let Ok(mut f) = fs::File::open(p) else {
@@ -2328,10 +2492,10 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                 }
                 total = total.saturating_add(buf.len());
                 if total > cap
-                    || (plan.word_regexp && !plan.is_c_locale && !buf.is_ascii())
+                    || inproc_chunk_disallowed(plan, &buf)
                     || (!plan.binary_text
-                        && (buf.contains(&0)
-                            || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
+                        && !plan.is_c_locale
+                        && std::str::from_utf8(&buf).is_err())
                 {
                     return InprocOutcome::Fallback;
                 }
@@ -2343,6 +2507,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
     arm_sigpipe();
 
     let mut out_buf = Vec::with_capacity(4096);
+    let mut cstr_buf = Vec::with_capacity(256);
     let mut stdout = std::io::stdout().lock();
     let mut total_matches = 0u64;
     let mut any_match = false;
@@ -2366,9 +2531,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                     }
                 };
                 let line = &data[line_start..line_end];
-                let raw_hit = plan.patterns.iter().any(|p| {
-                    match_inproc_pat(line, p, plan.line_regexp, plan.word_regexp, plan.ignore_case)
-                });
+                let raw_hit = match_inproc_line(plan, line, &mut cstr_buf);
                 let matched = if plan.invert_match { !raw_hit } else { raw_hit };
                 if !matched {
                     continue;

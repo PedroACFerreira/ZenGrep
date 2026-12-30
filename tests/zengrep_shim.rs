@@ -2737,4 +2737,75 @@ fn round1_bracket_collating_and_inproc_word_recursive_parity() {
         .unwrap();
     assert_eq!(utf8_got.status.code(), utf8_exp.status.code());
     assert_eq!(utf8_got.stdout, utf8_exp.stdout);
+
+    // Round 2: prove in-process execution (with broken `zrg` exiting 88 and `ZRG_REAL_GREP=/bin/false`!) for:
+    // 1) `-i` with `i`/`s`/`k` on ASCII inputs (`version`, `status`, `disk`),
+    // 2) empty-line anchor `^$` (`-v '^$'`, `-Ev '^#|^$'`),
+    // 3) BRE/ERE regexes (`^[a-z_]+=.*`, `[0-9]+`, `\s+`, `-w`, `-x`) on GNU libc.
+    fs::write(
+        dir.path().join("r2_ascii.txt"),
+        "Version = 1.2.3\n\n# comment\nSTATUS = ok\ndisk_kib = 512\n",
+    )
+    .unwrap();
+
+    for args in [
+        &["-i", "version", "r2_ascii.txt"][..],
+        &["-in", "status", "r2_ascii.txt"],
+        &["-iw", "disk_kib", "r2_ascii.txt"],
+        &["-v", "^$", "r2_ascii.txt"],
+        &["-Ev", "^#|^$", "r2_ascii.txt"],
+        #[cfg(target_env = "gnu")]
+        &["-En", r"^[A-Za-z_]+[[:space:]]*=[[:space:]]*[0-9.]+$", "r2_ascii.txt"],
+        #[cfg(target_env = "gnu")]
+        &["-Ew", r"[a-z_]+", "r2_ascii.txt"],
+        #[cfg(target_env = "gnu")]
+        &["-Ex", r"STATUS = [a-z]+", "r2_ascii.txt"],
+        #[cfg(target_env = "gnu")]
+        &["-G", r"^[A-Za-z_]\+\s*=", "r2_ascii.txt"],
+    ] {
+        let got = Command::new(broken_dir.join("grep"))
+            .current_dir(dir.path())
+            .env("PATH", &broken_dir)
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap();
+        let exp = Command::new(&lay.sys)
+            .current_dir(dir.path())
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(got.status.code(), exp.status.code(), "solo inproc {args:?}");
+        assert_eq!(got.stdout, exp.stdout, "solo inproc stdout {args:?}");
+    }
+
+    // Non-ASCII long-s / Kelvin (`ſ`, `K`) under `-i` and embedded NUL under `-a` fall back to `zrg` cleanly:
+    fs::write(dir.path().join("r2_unicode.txt"), "maſs\nKelvin\nplain\n").unwrap();
+    fs::write(dir.path().join("r2_nul.bin"), b"a\0b\nacb\n").unwrap();
+    for args in [
+        &["-i", "mass", "r2_unicode.txt"][..],
+        &["-i", "kelvin", "r2_unicode.txt"],
+        &["-Ea", "a.*b", "r2_nul.bin"],
+    ] {
+        let got = Command::new(&lay.grep)
+            .current_dir(dir.path())
+            .env("PATH", &lay.path)
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap();
+        let exp = Command::new(&lay.sys)
+            .current_dir(dir.path())
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(got.status.code(), exp.status.code(), "fallback zrg {args:?}");
+        assert_eq!(got.stdout, exp.stdout, "fallback zrg stdout {args:?}");
+    }
 }
