@@ -892,7 +892,7 @@ struct StandardImpl<'a, M: Matcher, W> {
 }
 
 #[inline]
-fn is_gnu_grep_compat() -> bool {
+pub(crate) fn is_gnu_grep_compat() -> bool {
     static COMPAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *COMPAT.get_or_init(|| {
         std::env::var_os("ZRG_GNU_GREP_COMPAT").is_some_and(|v| v == "1")

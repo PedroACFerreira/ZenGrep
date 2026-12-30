@@ -358,6 +358,7 @@ fn shim_fallbacks_pcre2_notbol_and_loop_guards() {
         match Command::new(bin1.join("grep"))
             .env("PATH", &dual_path)
             .env("LC_ALL", "C.UTF-8")
+            .env("ZRG_TELEMETRY", "0")
             .env_remove("ZRG_SHIM_DEPTH")
             .args([r"\(ab\)\1"])
             .stdin(Stdio::piped())
@@ -472,6 +473,7 @@ fn shim_fallbacks_pcre2_notbol_and_loop_guards() {
         .current_dir(top.join("sub"))
         .env("PATH", &lay.path)
         .env("LC_ALL", "C.UTF-8")
+        .env("ZRG_TELEMETRY", "0")
         .env("ZRG_FORCE_SHIM_ZRG", "1")
         .args(["-R", "needle", "."])
         .stdout(Stdio::piped())
@@ -508,6 +510,7 @@ fn shim_merged_streams_binary_utf8_and_dev_full_write_errors() {
             .current_dir(dir.path())
             .env("PATH", &lay.path)
             .env("LC_ALL", "C.UTF-8")
+            .env("ZRG_TELEMETRY", "0")
             .env("ZRG_FORCE_SHIM_ZRG", "1")
             .args(args)
             .stdout(writer)
@@ -1004,6 +1007,7 @@ fn shim_self_appending_closed_fds_and_sigpipe_parity() {
         .current_dir(dir.path())
         .env("PATH", &lay.path)
         .env("LC_ALL", "C")
+        .env("ZRG_TELEMETRY", "0")
         .args(["-v", "zz", "self.txt"])
         .stdout(Stdio::from(append_out()))
         .stderr(Stdio::piped())
@@ -1022,6 +1026,7 @@ fn shim_self_appending_closed_fds_and_sigpipe_parity() {
             .current_dir(dir.path())
             .env("PATH", &lay.path)
             .env("LC_ALL", "C")
+            .env("ZRG_TELEMETRY", "0")
             .args(["-v", "zz"])
             .args(extra)
             .stdin(Stdio::from(fs::File::open(&f_path).unwrap()))
@@ -1048,6 +1053,7 @@ fn shim_self_appending_closed_fds_and_sigpipe_parity() {
         .current_dir(dir.path())
         .env("PATH", &lay.path)
         .env("LC_ALL", "C")
+        .env("ZRG_TELEMETRY", "0")
         .args(["-r", "alpha", "."])
         .stdout(Stdio::from(rec_append))
         .stderr(Stdio::piped())
@@ -1073,6 +1079,7 @@ fn shim_self_appending_closed_fds_and_sigpipe_parity() {
             cmd.current_dir(dir.path())
                 .env("PATH", &lay.path)
                 .env("LC_ALL", "C")
+                .env("ZRG_TELEMETRY", "0")
                 .args(args)
                 .stderr(Stdio::piped());
             unsafe {
@@ -1107,6 +1114,7 @@ fn shim_self_appending_closed_fds_and_sigpipe_parity() {
         cmd.current_dir(dir.path())
             .env("PATH", &lay.path)
             .env("LC_ALL", "C")
+            .env("ZRG_TELEMETRY", "0")
             .args(["alpha", "big.txt"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -1153,6 +1161,7 @@ fn shim_self_appending_closed_fds_and_sigpipe_parity() {
         .current_dir(dir.path())
         .env("PATH", &lay.path)
         .env("LC_ALL", "C")
+        .env("ZRG_TELEMETRY", "0")
         .env("ZRG_FORCE_SHIM_ZRG", "1")
         .args(["-L", "zzz_nomatch", "big.txt"])
         .stdout(Stdio::piped())
@@ -1664,7 +1673,25 @@ fn shim_force_zrg_probe_cache_and_small_file_delegation() {
         .spawn()
         .unwrap();
     pipe_ch.stdin.take().unwrap().write_all(b"abab\n").unwrap();
-    assert_eq!(pipe_ch.wait().unwrap().code(), Some(77));
+    let pipe_out = pipe_ch.wait_with_output().unwrap();
+    assert_eq!(
+        (pipe_out.status.code(), &pipe_out.stdout[..]),
+        (Some(0), &b"abab\n"[..])
+    );
+
+    let mut pipe_q_ch = Command::new(broken_zrg_dir.join("grep"))
+        .current_dir(dir.path())
+        .env("PATH", lay.sys.parent().unwrap())
+        .env("ZRG_CACHE_DIR", &pcache)
+        .env("ZRG_TELEMETRY", "0")
+        .env("LC_ALL", "C.UTF-8")
+        .args(["-q", "abab"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    pipe_q_ch.stdin.take().unwrap().write_all(b"abab\n").unwrap();
+    assert_eq!(pipe_q_ch.wait().unwrap().code(), Some(77));
 
     // 4. Explicit large-file `-I` (`--binary-files=without-match`) accelerates via `zrg`.
     #[cfg(feature = "pcre2")]
@@ -1795,13 +1822,14 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
     for (args, input, force) in [
         (&["-L", "alpha"][..], &b"alpha\nbeta\n"[..], true),
         (&["-L", "alpha"][..], &b"omega\nbeta\n"[..], true),
-        (&["-f", "-", "hit.txt"][..], &b"alpha\n"[..], false),
+        (&["-f", "-", "hit.txt"][..], &b"alpha\n"[..], true),
     ] {
         let run_in = |prog: &Path, fz: bool| {
             let mut cmd = Command::new(prog);
             cmd.current_dir(dir.path())
                 .env("PATH", &lay.path)
                 .env("LC_ALL", "C.UTF-8")
+                .env("ZRG_TELEMETRY", "0")
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -1832,6 +1860,7 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
         cmd.current_dir(dir.path())
             .env("PATH", &lay.path)
             .env("LC_ALL", "C.UTF-8")
+            .env("ZRG_TELEMETRY", "0")
             .args(["-I", "alpha", "late_nul.bin"]);
         if fz {
             cmd.env("ZRG_FORCE_SHIM_ZRG", "1");
@@ -1853,6 +1882,7 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
             .current_dir(dir.path())
             .env("PATH", &lay.path)
             .env("LC_ALL", "C")
+            .env("ZRG_TELEMETRY", "0")
             .env("ZRG_FORCE_SHIM_ZRG", "1")
             .args(["-L", "alpha", "miss.txt"])
             .stdout(Stdio::from(devfull))
@@ -1880,7 +1910,7 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
         for (args, input, force) in [
             (&["-Po", "[[:>:]]"][..], &b"alpha beta\n"[..], false),
             (&["-Po", r"\Q\E"][..], &b"foo\n"[..], false),
-            (&["-L", "-z", "-Z", "alpha"][..], &b"beta\0"[..], false),
+            (&["-L", "-z", "-Z", "alpha"][..], &b"beta\0"[..], true),
             (&["-Pw", "(?x) alpha # trailing"][..], &b"alpha\n"[..], true),
             (&["-Pw", r"\Qalpha+"][..], &b"alpha+\n"[..], true),
             (&["-P", "(*ANYCRLF)hit$"][..], &b"hit\r\n"[..], false),
@@ -1890,6 +1920,7 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
                 cmd.current_dir(dir.path())
                     .env("PATH", &lay.path)
                     .env("LC_ALL", "C.UTF-8")
+                    .env("ZRG_TELEMETRY", "0")
                     .args(args)
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
@@ -2319,4 +2350,229 @@ fn shim_utf8_locale_classes_gnu_escapes_icase_and_only_matching_parity() {
             "{inproc_args:?}"
         );
     }
+}
+
+/// Wave 2 zero-handoff parity: GNU ERE/BRE extensions (`*?`/`+?`, trailing `{`,
+/// unmatched `)`, `[&&]`/`[--9]`, `{256}`, BRE `\]`/`\}`/`\-`), `--null-data`
+/// summary/PCRE2 combinations, `grep -f -` (native + lossless fallback), and
+/// piped-stdin + alternation in-process fast paths.
+#[test]
+fn shim_wave2_zero_handoff_ere_null_data_stdin_pat_and_inproc() {
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_wave2_zero_handoff");
+    let Some(lay) = layout(&dir) else { return };
+
+    fs::write(
+        dir.path().join("code.txt"),
+        "fn alpha() {\nfoo mid1 bar mid2 bar end\nababab\na)b\n(a))b\na & b ~ c - d 5\n\
+         item] item} item-\n"
+            .to_owned()
+            + &"x".repeat(260)
+            + "\n",
+    )
+    .unwrap();
+    fs::write(dir.path().join("zhit.bin"), b"alpha\0beta\0alpha two\0")
+        .unwrap();
+    fs::write(dir.path().join("zmiss.bin"), b"gamma\0delta\0").unwrap();
+
+    // 1. GNU ERE/BRE extensions run 100% natively (`ZRG_FORCE_SHIM_ZRG=1`, `ZRG_REAL_GREP=/bin/false`).
+    let regex_cases: &[&[&str]] = &[
+        &["-E", "foo.*?bar", "code.txt"],
+        &["-Eo", "foo.*?bar", "code.txt"],
+        &["-Eo", "a+?b", "code.txt"],
+        &["-Eo", "(ab){2}?", "code.txt"],
+        &["-E", r"fn alpha\(\) \{", "code.txt"],
+        &["-E", "alpha\\(\\) {", "code.txt"],
+        &["-E", "[[:alpha:]]\\(\\) {", "code.txt"],
+        &["-E", "a)b", "code.txt"],
+        &["-E", "(a))b", "code.txt"],
+        &["-E", "[&&]", "code.txt"],
+        &["-E", "[~~]", "code.txt"],
+        &["-E", "[--9]", "code.txt"],
+        &["-E", "[---]", "code.txt"],
+        &["-E", "x{256}", "code.txt"],
+        &["-E", r"item\-", "code.txt"],
+        &[r"item\]", "code.txt"],
+        &[r"item\}", "code.txt"],
+        &[r"item\-", "code.txt"],
+    ];
+    for lc in ["C", "C.UTF-8"] {
+        for &args in regex_cases {
+            let got = Command::new(&lay.grep)
+                .current_dir(dir.path())
+                .env("PATH", &lay.path)
+                .env("LC_ALL", lc)
+                .env("ZRG_TELEMETRY", "0")
+                .env("ZRG_FORCE_SHIM_ZRG", "1")
+                .env("ZRG_REAL_GREP", "/bin/false")
+                .args(args)
+                .output()
+                .unwrap();
+            let exp = run_prog_lc(
+                &lay.sys,
+                Some(dir.path()),
+                &lay.path,
+                lc,
+                false,
+                args,
+            );
+            assert_same(&got, &exp, false, &format!("lc={lc} {args:?}"));
+        }
+    }
+
+    // 2. `--null-data` (`-z`) with `-c`, `-l`, `-L`, `-Z`, and `-P` runs natively (`ZRG_FORCE_SHIM_ZRG=1`).
+    let mut z_cases: Vec<&[&str]> = vec![
+        &["-zc", "alpha", "zhit.bin", "zmiss.bin"],
+        &["-zZc", "alpha", "zhit.bin", "zmiss.bin"],
+        &["-zl", "alpha", "zhit.bin", "zmiss.bin"],
+        &["-zZl", "alpha", "zhit.bin", "zmiss.bin"],
+        &["-zL", "alpha", "zhit.bin", "zmiss.bin"],
+        &["-zZL", "alpha", "zhit.bin", "zmiss.bin"],
+    ];
+    #[cfg(feature = "pcre2")]
+    if Command::new(&lay.sys)
+        .args(["-P", "a"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .is_ok_and(|o| o.status.code() != Some(2))
+    {
+        z_cases.push(&["-zP", "alpha(?= +two)", "zhit.bin", "zmiss.bin"]);
+        z_cases.push(&["-zPc", "alpha(?= +two)", "zhit.bin", "zmiss.bin"]);
+    }
+    for args in z_cases {
+        let got = run_prog_lc(
+            &lay.grep,
+            Some(dir.path()),
+            &lay.path,
+            "C.UTF-8",
+            true,
+            args,
+        );
+        let exp = run_prog_lc(
+            &lay.sys,
+            Some(dir.path()),
+            &lay.path,
+            "C.UTF-8",
+            false,
+            args,
+        );
+        assert_same(&got, &exp, false, &format!("null-data {args:?}"));
+    }
+
+    // 3. `grep -f -` native execution AND lossless stdin-forwarding when pattern stream delegates.
+    let run_stdin_pat =
+        |prog: &Path, force: bool, args: &[&str], pat_in: &[u8]| {
+            let mut cmd = Command::new(prog);
+            cmd.current_dir(dir.path())
+                .env("PATH", &lay.path)
+                .env("LC_ALL", "C.UTF-8")
+                .env("ZRG_TELEMETRY", "0")
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if force {
+                cmd.env("ZRG_FORCE_SHIM_ZRG", "1");
+                cmd.env("ZRG_REAL_GREP", "/bin/false");
+            }
+            let mut ch = cmd.spawn().unwrap();
+            ch.stdin.take().unwrap().write_all(pat_in).unwrap();
+            ch.wait_with_output().unwrap()
+        };
+    for (args, pat_in, native) in [
+        (&["-f", "-", "code.txt"][..], &b"fn alpha\na)b\n"[..], true),
+        (&["-f", "-", "code.txt"][..], &b""[..], true),
+        (
+            &["-e", "ababab", "-f", "-", "-e", "zzz_none", "code.txt"][..],
+            &b"fn alpha\n"[..],
+            true,
+        ),
+        // Backreference in `-f -` is also native; invalid `[z-a]` delegates without losing consumed stdin!
+        (&["-f", "-", "code.txt"][..], &b"\\(ab\\)\\1\n"[..], true),
+        (&["-f", "-", "code.txt"][..], &b"[z-a]\n"[..], false),
+    ] {
+        let got = run_stdin_pat(&lay.grep, native, args, pat_in);
+        let exp = run_stdin_pat(&lay.sys, false, args, pat_in);
+        assert_eq!(
+            got.status.code(),
+            exp.status.code(),
+            "{args:?} {pat_in:?}"
+        );
+        if exp.status.code() != Some(2) {
+            assert_same(&got, &exp, false, &format!("f-stdin {args:?}"));
+        } else {
+            assert!(!got.stderr.is_empty());
+        }
+    }
+
+    // 4. Piped-stdin inproc (`<= 256 KiB` runs without `zrg`, `> 256 KiB` forwards seamlessly to `zrg`) + ERE/BRE alternations.
+    for (args, input) in [
+        (&["-E", "^fn alpha|a\\)b$"][..], &b"fn alpha() {\nnope\na)b\n"[..]),
+        (&[r"^fn alpha\|a)b$"][..], &b"fn alpha() {\nnope\na)b\n"[..]),
+    ] {
+        let mut ch = Command::new(&lay.grep)
+            .env("PATH", lay.sys.parent().unwrap())
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        ch.stdin.take().unwrap().write_all(input).unwrap();
+        let got = ch.wait_with_output().unwrap();
+
+        let mut sch = Command::new(&lay.sys)
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        sch.stdin.take().unwrap().write_all(input).unwrap();
+        let exp = sch.wait_with_output().unwrap();
+        assert_eq!(
+            (got.status.code(), got.stdout),
+            (exp.status.code(), exp.stdout)
+        );
+    }
+
+    // Large piped stdin (`> 256 KiB`) starts in `try_run_inproc` (`StdinMode::Piped`) and seamlessly
+    // forwards the 256 KiB prefix + remainder to `zrg` (`ZRG_FORCE_SHIM_ZRG=1`, `ZRG_REAL_GREP=/bin/false`).
+    let mut big_pipe = Vec::with_capacity(400_000);
+    big_pipe.extend_from_slice(b"early_hit_alpha\n");
+    big_pipe.extend_from_slice(&b"padding_line_0123456789\n".repeat(15_000));
+    big_pipe.extend_from_slice(b"late_hit_omega\n");
+    let run_big_pipe = |prog: &Path, force: bool| {
+        let mut cmd = Command::new(prog);
+        cmd.env("PATH", &lay.path)
+            .env("LC_ALL", "C.UTF-8")
+            .env("ZRG_TELEMETRY", "0")
+            .args(["-n", "-E", "early_hit_alpha|late_hit_omega"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if force {
+            cmd.env("ZRG_FORCE_SHIM_ZRG", "1");
+            cmd.env("ZRG_REAL_GREP", "/bin/false");
+        }
+        let mut ch = cmd.spawn().unwrap();
+        let data = big_pipe.clone();
+        let mut cin = ch.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || cin.write_all(&data));
+        let out = ch.wait_with_output().unwrap();
+        writer.join().unwrap().unwrap();
+        out
+    };
+    assert_same(
+        &run_big_pipe(&lay.grep, true),
+        &run_big_pipe(&lay.sys, false),
+        false,
+        "big piped stdin ForwardStdin handoff",
+    );
 }

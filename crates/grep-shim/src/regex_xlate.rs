@@ -285,16 +285,18 @@ fn copy_bracket_expr(
             (state, body) = (State::Atom, rest);
             continue;
         }
-        if ["&&", "~~", "--"].iter().any(|op| body.starts_with(op))
-            || (icase && allow_classes && body.starts_with(r"\-"))
-        {
+        if icase && allow_classes && body.starts_with(r"\-") {
             return None;
         }
         let mut chars = body.chars();
         let c = chars.next()?;
         body = chars.as_str();
-        if c == '-' {
+        if c == '-' && !matches!(state, State::Dash(_)) {
             match state {
+                State::Start if !body.is_empty() => {
+                    out.push_str(r"\-");
+                    state = State::Single('-');
+                }
                 _ if state == State::Start || body.is_empty() => {
                     out.push_str(r"\-");
                     state = State::Atom;
@@ -337,7 +339,7 @@ fn copy_bracket_expr(
             } else {
                 state = State::Single(c);
             }
-            if matches!(c, '[' | '\\') {
+            if matches!(c, '[' | '\\' | '&' | '~' | '-') {
                 out.push('\\');
             }
             out.push(c);
@@ -437,12 +439,13 @@ pub(crate) fn has_unclosed_glob_bracket(g: &str) -> bool {
 
 fn parse_bounded_interval(pat: &str, start: usize, close: &[u8]) -> Option<(usize, usize)> {
     let (b, n) = (pat.as_bytes(), pat.len());
+    let max_rep = if cfg!(target_env = "gnu") { 1000 } else { 255 };
     let bound = |idx: &mut usize| -> Option<u32> {
         let st = *idx;
         while *idx < n && b[*idx].is_ascii_digit() {
             *idx += 1;
         }
-        pat[st..*idx].parse::<u32>().ok().filter(|&v| v <= 255)
+        pat[st..*idx].parse::<u32>().ok().filter(|&v| v <= max_rep)
     };
     let mut j = start;
     let d1 = bound(&mut j)?;
@@ -613,14 +616,32 @@ pub(crate) fn posix_to_rust_regex(
     word_regexp: bool,
 ) -> Option<String> {
     let (b, n, mut out) = (pat.as_bytes(), pat.len(), String::with_capacity(pat.len() + 8));
-    let (mut i, mut has_atom, mut bre_anchor_ok, mut bre_star_ok) = (0usize, false, true, is_bre);
-    let (mut total_groups, mut closed_mask, mut groups) = (0u16, 0u16, Vec::<(u16, bool)>::new());
-    let mark = |atom: &mut bool, stk: &mut [(u16, bool)]| {
-        *atom = true;
-        if let Some((_, t)) = stk.last_mut() {
-            *t = true;
-        }
-    };
+    let (mut i, mut atom_start, mut quantified) = (0usize, None::<usize>, false);
+    let (mut bre_anchor_ok, mut bre_star_ok) = (true, is_bre);
+    let (mut total_groups, mut closed_mask, mut groups) =
+        (0u16, 0u16, Vec::<(u16, bool, usize)>::new());
+    let mark =
+        |atom: &mut Option<usize>, quant: &mut bool, pos: usize, stk: &mut [(u16, bool, usize)]| {
+            *atom = Some(pos);
+            *quant = false;
+            if let Some((_, t, _)) = stk.last_mut() {
+                *t = true;
+            }
+        };
+    let apply_quant =
+        |out: &mut String, atom: Option<usize>, quant: &mut bool, q: &str| -> Option<()> {
+            let start = atom?;
+            if *quant {
+                if !cfg!(target_env = "gnu") {
+                    return None;
+                }
+                out.insert_str(start, "(?:");
+                out.push(')');
+            }
+            out.push_str(q);
+            *quant = true;
+            Some(())
+        };
 
     while i < n {
         let at_bre_start = bre_anchor_ok;
@@ -636,85 +657,104 @@ pub(crate) fn posix_to_rust_regex(
         };
         match (esc, ch) {
             (false, '[') => {
+                let pos = out.len();
                 i = copy_bracket_expr(pat, i, &mut out, allow_classes, allow_ranges, icase)?;
-                mark(&mut has_atom, &mut groups);
+                mark(&mut atom_start, &mut quantified, pos, &mut groups);
                 continue;
             }
             (e, '(') if e == is_bre => {
                 total_groups = total_groups.saturating_add(1);
-                groups.push((total_groups, false));
-                (has_atom, bre_anchor_ok, bre_star_ok) = (false, true, is_bre);
+                groups.push((total_groups, false, out.len()));
+                (atom_start, quantified, bre_anchor_ok, bre_star_ok) = (None, false, true, is_bre);
                 out.push('(');
             }
             (e, ')') if e == is_bre => {
-                let (gid, group_had_atom) = groups.pop()?;
-                if (1..=9).contains(&gid) {
-                    closed_mask |= 1u16 << gid;
-                }
-                if group_had_atom {
-                    mark(&mut has_atom, &mut groups);
+                if let Some((gid, group_had_atom, open_pos)) = groups.pop() {
+                    if (1..=9).contains(&gid) {
+                        closed_mask |= 1u16 << gid;
+                    }
+                    out.push(')');
+                    if group_had_atom {
+                        mark(&mut atom_start, &mut quantified, open_pos, &mut groups);
+                    } else {
+                        (atom_start, quantified) = (None, false);
+                    }
+                } else if !is_bre && cfg!(target_env = "gnu") {
+                    let pos = out.len();
+                    mark(&mut atom_start, &mut quantified, pos, &mut groups);
+                    out.push_str(r"\)");
                 } else {
-                    has_atom = false;
+                    return None;
                 }
-                out.push(')');
             }
             (e, '|') if e == is_bre => {
-                (has_atom, bre_anchor_ok, bre_star_ok) = (false, true, is_bre);
+                (atom_start, quantified, bre_anchor_ok, bre_star_ok) = (None, false, true, is_bre);
                 out.push('|');
             }
             (false, '*') => {
                 if is_bre && at_bre_star_lit {
-                    mark(&mut has_atom, &mut groups);
+                    let pos = out.len();
+                    mark(&mut atom_start, &mut quantified, pos, &mut groups);
                     out.push_str(r"\*");
                 } else {
-                    if !has_atom {
-                        return None;
-                    }
-                    has_atom = false;
-                    out.push('*');
+                    apply_quant(&mut out, atom_start, &mut quantified, "*")?;
                 }
             }
-            (e, '+' | '?') if e == is_bre => {
-                if !has_atom {
-                    return None;
-                }
-                has_atom = false;
-                out.push(ch);
+            (e, '+') if e == is_bre => {
+                apply_quant(&mut out, atom_start, &mut quantified, "+")?;
+            }
+            (e, '?') if e == is_bre => {
+                apply_quant(&mut out, atom_start, &mut quantified, "?")?;
             }
             (true, '{') if is_bre => {
-                if !has_atom || !b.get(i + 2).is_some_and(u8::is_ascii_digit) {
+                if atom_start.is_none() || !b.get(i + 2).is_some_and(u8::is_ascii_digit) {
                     return None;
                 }
                 let (body_end, next_i) = parse_bounded_interval(pat, i + 2, br"\}")?;
+                let start = atom_start?;
+                if quantified {
+                    if !cfg!(target_env = "gnu") {
+                        return None;
+                    }
+                    out.insert_str(start, "(?:");
+                    out.push(')');
+                }
                 out.push('{');
                 out.push_str(&pat[i + 2..body_end]);
                 out.push('}');
-                (has_atom, i) = (false, next_i);
+                (quantified, i) = (true, next_i);
                 continue;
             }
             (false, '{') if !is_bre => {
-                let &nxt = b.get(i + 1)?;
+                let Some(&nxt) = b.get(i + 1) else {
+                    if !cfg!(target_env = "gnu") || atom_start.is_none() || word_regexp {
+                        return None;
+                    }
+                    let pos = out.len();
+                    mark(&mut atom_start, &mut quantified, pos, &mut groups);
+                    out.push_str(r"\{");
+                    i += step;
+                    continue;
+                };
                 // GNU's DFA and regex engines disagree on `{[`, so only it knows the answer.
-                if matches!(nxt, b',' | b'[') || (has_atom && nxt == b'}') {
+                if matches!(nxt, b',' | b'[') || (atom_start.is_some() && nxt == b'}') {
                     return None;
                 }
                 if nxt.is_ascii_digit() {
-                    if !has_atom {
-                        return None;
-                    }
                     let (_, next_i) = parse_bounded_interval(pat, i + 1, b"}")?;
-                    out.push_str(&pat[i..next_i]);
-                    (has_atom, i) = (false, next_i);
+                    apply_quant(&mut out, atom_start, &mut quantified, &pat[i..next_i])?;
+                    i = next_i;
                     continue;
                 }
                 if word_regexp {
                     return None;
                 }
-                mark(&mut has_atom, &mut groups);
+                let pos = out.len();
+                mark(&mut atom_start, &mut quantified, pos, &mut groups);
                 out.push_str(r"\{");
             }
             (false, '^') if !is_bre || at_bre_start => {
-                has_atom = false;
+                (atom_start, quantified) = (None, false);
                 if is_bre && at_bre_star_lit {
                     bre_star_ok = true;
                 }
@@ -725,18 +765,18 @@ pub(crate) fn posix_to_rust_regex(
                     || i + 1 == n
                     || matches!(b.get(i + 1..i + 3), Some(br"\)" | br"\|")) =>
             {
-                has_atom = false;
+                (atom_start, quantified) = (None, false);
                 out.push('$');
             }
             (true, '`') => {
-                has_atom = false;
+                (atom_start, quantified) = (None, false);
                 if is_bre && at_bre_star_lit {
                     bre_star_ok = true;
                 }
                 out.push('^');
             }
             (true, '\'') => {
-                has_atom = false;
+                (atom_start, quantified) = (None, false);
                 out.push('$');
             }
             (true, '1'..='9') => {
@@ -747,7 +787,8 @@ pub(crate) fn posix_to_rust_regex(
                 if (closed_mask & (1u16 << d)) == 0 {
                     return None;
                 }
-                mark(&mut has_atom, &mut groups);
+                let pos = out.len();
+                mark(&mut atom_start, &mut quantified, pos, &mut groups);
                 out.push_str(ASCII_NEEDS_POSIX);
                 out.push_str(BACKREF);
             }
@@ -755,7 +796,8 @@ pub(crate) fn posix_to_rust_regex(
                 if !allow_classes && cfg!(not(unix)) {
                     return None;
                 }
-                mark(&mut has_atom, &mut groups);
+                let pos = out.len();
+                mark(&mut atom_start, &mut quantified, pos, &mut groups);
                 out.push_str(match (allow_classes, ch) {
                     (true, 's') => r"[\t\n\x0B\x0C\r ]",
                     (true, 'S') => r"[^\t\n\x0B\x0C\r ]",
@@ -771,7 +813,7 @@ pub(crate) fn posix_to_rust_regex(
                 if !allow_classes && cfg!(not(unix)) {
                     return None;
                 }
-                has_atom = false;
+                (atom_start, quantified) = (None, false);
                 out.push_str(match (allow_classes, ch) {
                     (true, 'b') => r"\b",
                     (true, 'B') => r"\B",
@@ -786,6 +828,7 @@ pub(crate) fn posix_to_rust_regex(
             (true, _) => {
                 let ok = if is_bre {
                     matches!(ch, '^' | '.' | '[' | '$' | '*' | '\\')
+                        || (cfg!(target_env = "gnu") && matches!(ch, ']' | '}' | '-'))
                 } else {
                     matches!(
                         ch,
@@ -802,21 +845,24 @@ pub(crate) fn posix_to_rust_regex(
                             | '{'
                             | '}'
                             | '\\'
-                    )
+                    ) || (cfg!(target_env = "gnu") && ch == '-')
                 };
                 if !ok {
                     return None;
                 }
-                mark(&mut has_atom, &mut groups);
+                let pos = out.len();
+                mark(&mut atom_start, &mut quantified, pos, &mut groups);
                 out.push('\\');
                 out.push(ch);
             }
             (false, '.') => {
-                mark(&mut has_atom, &mut groups);
+                let pos = out.len();
+                mark(&mut atom_start, &mut quantified, pos, &mut groups);
                 out.push_str(DOT);
             }
             (false, _) => {
-                mark(&mut has_atom, &mut groups);
+                let pos = out.len();
+                mark(&mut atom_start, &mut quantified, pos, &mut groups);
                 if matches!(ch, '(' | ')' | '{' | '}' | '+' | '?' | '|' | '^' | '$') {
                     out.push('\\');
                 }
@@ -855,8 +901,8 @@ fn fold_ascii_bracket_body(body: &str) -> Option<String> {
             Some((b[idx], idx + 1, false))
         }
     };
-    while let Some((c, next_i, escaped)) = next_atom(i) {
-        if !escaped && b.get(next_i) == Some(&b'-') {
+    while let Some((c, next_i, _escaped)) = next_atom(i) {
+        if b.get(next_i) == Some(&b'-') {
             let (end_c, after_end, _) = next_atom(next_i + 1)?;
             for ch in c..=end_c {
                 bits |= 1u128 << ch;
@@ -940,6 +986,21 @@ pub(crate) fn ere_escape_fixed(s: &str) -> String {
         out.push(c);
     }
     out
+}
+
+/// GNU `grep -E` sets `RE_CONTEXT_INVALID_DUP` so a trailing unescaped `{` after an atom is a
+/// literal `{`, whereas glibc `regcomp(..., REG_EXTENDED)` rejects trailing `{` unless escaped.
+#[cfg(any(all(unix, not(target_os = "illumos"), not(target_os = "solaris")), test))]
+pub(crate) fn normalize_gnu_ere_trailing_brace(pat: &str) -> String {
+    if !pat.ends_with('{') {
+        return pat.to_owned();
+    }
+    let prefix = &pat[..pat.len() - 1];
+    let trailing_bs = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+    if trailing_bs % 2 == 1 {
+        return pat.to_owned();
+    }
+    format!("{prefix}\\{{")
 }
 
 #[cfg(all(unix, not(target_env = "gnu"), not(target_os = "illumos"), not(target_os = "solaris")))]
@@ -1222,9 +1283,26 @@ mod tests {
         assert_eq!(bre_to_rust_regex(r"a\{2,\}").as_deref(), Some("a{2,}"));
         assert_eq!(bre_to_rust_regex(r"a\{2,5\}").as_deref(), Some("a{2,5}"));
         assert_eq!(bre_to_rust_regex(r"\(ab\)\{0,3\}").as_deref(), Some("(ab){0,3}"));
-        for bad_bre_iv in [r"\{2\}", r"a\{3,2\}", r"a\{256\}", r"a\{,2\}", r"a\{\}", r"a\{2"] {
+        for bad_bre_iv in [r"\{2\}", r"a\{3,2\}", r"a\{1001\}", r"a\{,2\}", r"a\{\}", r"a\{2"] {
             assert_eq!(bre_to_rust_regex(bad_bre_iv), None, "{bad_bre_iv}");
         }
+        #[cfg(not(target_env = "gnu"))]
+        assert_eq!(bre_to_rust_regex(r"a\{256\}"), None);
+        #[cfg(target_env = "gnu")]
+        {
+            assert_eq!(bre_to_rust_regex(r"a\{256\}").as_deref(), Some("a{256}"));
+            assert_eq!(ere_to_rust_regex("a+?b").as_deref(), Some("(?:a+)?b"));
+            assert_eq!(ere_to_rust_regex("(ab)*?c").as_deref(), Some("(?:(ab)*)?c"));
+            assert_eq!(ere_to_rust_regex("foo {").as_deref(), Some(r"foo \{"));
+            assert_eq!(ere_to_rust_regex("a)b").as_deref(), Some(r"a\)b"));
+            assert_eq!(bre_to_rust_regex(r"\[foo\]").as_deref(), Some(r"\[foo\]"));
+            assert_eq!(bre_to_rust_regex(r"foo\}").as_deref(), Some(r"foo\}"));
+            assert_eq!(bre_to_rust_regex(r"\-foo").as_deref(), Some(r"\-foo"));
+            assert_eq!(ere_to_rust_regex(r"\-foo").as_deref(), Some(r"\-foo"));
+        }
+        assert_eq!(ere_to_rust_regex("[&&]").as_deref(), Some(r"[\&\&]"));
+        assert_eq!(ere_to_rust_regex("[--9]").as_deref(), Some(r"[\--9]"));
+        assert_eq!(ere_to_rust_regex("[---]").as_deref(), Some(r"[\--\-]"));
         assert_eq!(bre_to_rust_regex("[[:alpha:]]").as_deref(), Some("[[:alpha:]]"));
         for bad in ["[[:bogus:]]", "[[:ALPHA:]]", "[[:word:]]", "[[:ascii:]]"] {
             assert_eq!(bre_to_rust_regex(bad), None);

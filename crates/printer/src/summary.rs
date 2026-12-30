@@ -586,6 +586,7 @@ impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> {
                 term_buf = [t];
                 &term_buf
             }
+            None if crate::standard::is_gnu_grep_compat() => b"\n",
             None => lt.as_bytes(),
         };
         {
@@ -614,7 +615,11 @@ impl<'p, 's, M: Matcher, W: WriteColor> SummarySink<'p, 's, M, W> {
         let dec = DecimalFormatter::new(count);
         let dec_bytes = dec.as_bytes();
         let lt = searcher.line_terminator();
-        let line_term = lt.as_bytes();
+        let line_term: &[u8] = if crate::standard::is_gnu_grep_compat() {
+            b"\n"
+        } else {
+            lt.as_bytes()
+        };
         {
             let mut wtr = self.summary.wtr.borrow_mut();
             if !wtr.supports_color() && !wtr.supports_hyperlinks() {

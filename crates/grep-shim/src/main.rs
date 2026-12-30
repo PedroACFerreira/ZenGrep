@@ -435,12 +435,59 @@ fn run_cmd_or<R>(mut cmd: Command, bin: &Path, on_fail: impl FnOnce() -> R) -> R
     }
 }
 
+fn spawn_and_wait_with_stdin(
+    mut cmd: Command,
+    prefix: Vec<u8>,
+) -> std::io::Result<std::process::ExitStatus> {
+    cmd.stdin(Stdio::piped());
+    #[cfg(unix)]
+    {
+        let flags = PRE_RT_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            cmd.pre_exec(move || {
+                libc::signal(
+                    libc::SIGPIPE,
+                    if (flags & 0b001) != 0 { libc::SIG_IGN } else { libc::SIG_DFL },
+                );
+                if (flags & 0b100) != 0 {
+                    libc::close(libc::STDOUT_FILENO);
+                }
+                Ok(())
+            });
+        }
+    }
+    let mut child = cmd.spawn()?;
+    if let Some(mut child_in) = child.stdin.take() {
+        std::thread::spawn(move || {
+            if child_in.write_all(&prefix).is_ok() {
+                let mut stdin = std::io::stdin();
+                let _ = std::io::copy(&mut stdin, &mut child_in);
+            }
+        });
+    }
+    child.wait()
+}
+
+fn exit_with_status(st: std::process::ExitStatus) -> ! {
+    #[cfg(unix)]
+    if let Some(sig) = st.signal() {
+        unsafe {
+            libc::signal(sig, libc::SIG_DFL);
+            libc::raise(sig);
+        }
+        std::process::exit(128 + sig);
+    }
+    std::process::exit(st.code().unwrap_or(2));
+}
+
 fn exec_real_grep(
     real_grep: Option<&Path>,
     prog: &str,
     argv0: &OsStr,
     raw_args: &[OsString],
     reason: Option<&str>,
+    consumed_stdin: Option<Vec<u8>>,
 ) -> ! {
     let Some(grep_bin) = real_grep else {
         report(format_args!(
@@ -467,6 +514,33 @@ fn exec_real_grep(
         }
     }
     cmd.args(raw_args);
+    if let Some(prefix) = consumed_stdin {
+        let t0 = is_telemetry_enabled().then(Instant::now);
+        match spawn_and_wait_with_stdin(cmd, prefix) {
+            Ok(st) => {
+                if let (Some(r), Some(start)) = (reason, t0) {
+                    let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    #[cfg(unix)]
+                    let (cpu_us, rss_kib) = rusage_cpu_rss_kib(libc::RUSAGE_CHILDREN);
+                    #[cfg(not(unix))]
+                    let (cpu_us, rss_kib) = (0u64, 0u64);
+                    append_telemetry_row(
+                        prog,
+                        &format!("passthrough_gnu_grep:{r}"),
+                        wall_us,
+                        cpu_us,
+                        rss_kib,
+                        0,
+                    );
+                }
+                exit_with_status(st);
+            }
+            Err(err) => {
+                report(format_args!("zrg-grep-shim failed to exec {}: {err}", grep_bin.display()));
+                std::process::exit(127);
+            }
+        }
+    }
     if let Some(r) = reason
         && is_telemetry_enabled()
         && !matches!(r, "interactive_tty_stdin" | "closed_stdio_fd")
@@ -657,6 +731,7 @@ struct GrepOpts {
     exclude_dirs: Vec<String>,
     has_pattern_flag: bool,
     empty_pattern_file: Option<String>,
+    stdin_pat_indices: Vec<usize>,
     patterns: Vec<String>,
     operands: Vec<String>,
 }
@@ -693,7 +768,9 @@ impl GrepOpts {
             OptAction::PatternFile => {
                 self.has_pattern_flag = true;
                 if v == "-" {
-                    return Err(Some("pattern_file_stdin"));
+                    self.stdin_pat_indices.push(self.patterns.len());
+                    self.patterns.push(String::new());
+                    return Ok(());
                 }
                 if cfg!(unix) && v == "/dev/null" {
                     if self.empty_pattern_file.is_none() {
@@ -873,11 +950,27 @@ fn is_safe_file_glob(v: &str) -> bool {
 }
 
 #[cfg(unix)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StdinMode {
+    None,
+    Seekable,
+    Piped,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct InprocPat {
+    bytes: Vec<u8>,
+    anchor_start: bool,
+    anchor_end: bool,
+}
+
+#[cfg(unix)]
 #[derive(Debug)]
 struct InprocPlan {
-    patterns: Vec<Vec<u8>>,
+    patterns: Vec<InprocPat>,
     paths: Vec<String>,
-    seekable_stdin: bool,
+    stdin_mode: StdinMode,
     ignore_case: bool,
     invert_match: bool,
     line_regexp: bool,
@@ -940,7 +1033,8 @@ fn translate_to_zrg(
     prog: &str,
     raw_args: &[OsString],
 ) -> Result<TranslatedZrg, Option<&'static str>> {
-    translate_to_zrg_with(prog, raw_args, false, false, || false, || false)
+    let mut consumed = None;
+    translate_to_zrg_with(prog, raw_args, false, false, &mut consumed, || false, || false)
 }
 
 fn translate_to_zrg_with(
@@ -948,6 +1042,7 @@ fn translate_to_zrg_with(
     raw_args: &[OsString],
     check_stdio: bool,
     force_zrg: bool,
+    consumed_stdin: &mut Option<Vec<u8>>,
     mut stdin_is_tty: impl FnMut() -> bool,
     mut stdout_is_tty: impl FnMut() -> bool,
 ) -> Result<TranslatedZrg, Option<&'static str>> {
@@ -1047,7 +1142,6 @@ fn translate_to_zrg_with(
             opts.files_without_match && opts.max_count.as_deref() == Some("0"),
             "files_without_match_m0",
         ),
-        (opts.files_without_match && opts.null_data, "files_without_match_null_data"),
         (
             opts.only_matching && opts.invert_match && !opts.files_without_match,
             "only_matching_invert",
@@ -1058,13 +1152,7 @@ fn translate_to_zrg_with(
             opts.only_matching && opts.word_regexp && opts.line_regexp && !opts.files_without_match,
             "only_matching_word_line",
         ),
-        (opts.count_only && opts.null_data && !opts.files_without_match, "count_null_data"),
-        (
-            opts.files_with_matches && opts.null_data && !opts.null_path,
-            "files_with_matches_null_data",
-        ),
         (flavor == RegexFlavor::Pcre2 && !cfg!(feature = "pcre2"), "pcre2_disabled"),
-        (flavor == RegexFlavor::Pcre2 && opts.null_data, "pcre2_null_data"),
         (opts.color_when.as_deref() == Some("always"), "color_always"),
     ] {
         bail_if!(cond, Some(reason));
@@ -1217,6 +1305,44 @@ fn translate_to_zrg_with(
         check_stdout_collision(&paths, &cached_mds, opts.recursive, opts.follow_symlinks)?;
         #[cfg(windows)]
         win_stdio::check_stdout_collision(&paths, opts.recursive, opts.follow_symlinks)?;
+    }
+
+    if !opts.stdin_pat_indices.is_empty() {
+        bail_if!(
+            cfg!(not(unix)) || !check_stdio || paths.iter().any(|p| p == "-") || stdin_is_tty(),
+            Some("pattern_file_stdin")
+        );
+        const MAX_PAT_STDIN: usize = 1 << 20;
+        let mut bytes = Vec::with_capacity(1024);
+        let read_res =
+            std::io::stdin().lock().take((MAX_PAT_STDIN as u64) + 1).read_to_end(&mut bytes);
+        *consumed_stdin = Some(bytes.clone());
+        read_res.map_err(|_| Some("pattern_file_io"))?;
+        if bytes.len() > MAX_PAT_STDIN || bytes.contains(&0) {
+            return Err(Some("pattern_file_special_or_large"));
+        }
+        let text = std::str::from_utf8(&bytes).map_err(|_| Some("pattern_file_non_utf8"))?;
+        let first_idx = opts.stdin_pat_indices[0];
+        let mut rebuilt = Vec::with_capacity(opts.patterns.len() + 8);
+        for (idx, pat) in opts.patterns.into_iter().enumerate() {
+            if idx == first_idx {
+                if text.is_empty() {
+                    if opts.empty_pattern_file.is_none() {
+                        opts.empty_pattern_file = Some("/dev/null".to_owned());
+                    }
+                } else {
+                    let body = text.strip_suffix('\n').unwrap_or(text);
+                    rebuilt.extend(body.split('\n').map(str::to_owned));
+                }
+            } else if opts.stdin_pat_indices[1..].contains(&idx) {
+                if opts.empty_pattern_file.is_none() {
+                    opts.empty_pattern_file = Some("/dev/null".to_owned());
+                }
+            } else {
+                rebuilt.push(pat);
+            }
+        }
+        opts.patterns = rebuilt;
     }
 
     let first_env =
@@ -1441,6 +1567,11 @@ fn translate_to_zrg_with(
                 let is_ere = flavor != RegexFlavor::Bre;
                 let raw_pats: Vec<String> = if fixed_promoted {
                     opts.patterns.iter().map(|p| regex_xlate::ere_escape_fixed(p)).collect()
+                } else if is_ere && cfg!(target_env = "gnu") {
+                    opts.patterns
+                        .iter()
+                        .map(|p| regex_xlate::normalize_gnu_ere_trailing_brace(p))
+                        .collect()
                 } else {
                     opts.patterns.clone()
                 };
@@ -1648,6 +1779,151 @@ fn translate_to_zrg_with(
 }
 
 #[cfg(unix)]
+fn parse_inproc_branch(branch: &str, flavor: RegexFlavor, ignore_case: bool) -> Option<InprocPat> {
+    let b = branch.as_bytes();
+    if b.is_empty() {
+        return None;
+    }
+    let anchor_start = b[0] == b'^';
+    let mut i = usize::from(anchor_start);
+    let mut end = b.len();
+    let mut anchor_end = false;
+    if end > i && b[end - 1] == b'$' {
+        let bs = b[i..end - 1].iter().rev().take_while(|&&c| c == b'\\').count();
+        if bs % 2 == 0 {
+            anchor_end = true;
+            end -= 1;
+        }
+    }
+    let mut lit = Vec::with_capacity(end - i);
+    while i < end {
+        let ch = b[i];
+        if ch == b'\\' {
+            let &esc = b.get(i + 1).filter(|_| i + 1 < end)?;
+            let ok = match flavor {
+                RegexFlavor::Bre => {
+                    matches!(esc, b'^' | b'.' | b'[' | b'$' | b'*' | b'\\')
+                        || (cfg!(target_env = "gnu") && matches!(esc, b']' | b'}' | b'-'))
+                }
+                RegexFlavor::Ere => {
+                    matches!(
+                        esc,
+                        b'^' | b'.'
+                            | b'['
+                            | b']'
+                            | b'$'
+                            | b'('
+                            | b')'
+                            | b'|'
+                            | b'*'
+                            | b'+'
+                            | b'?'
+                            | b'{'
+                            | b'}'
+                            | b'\\'
+                    ) || (cfg!(target_env = "gnu") && esc == b'-')
+                }
+                _ => false,
+            };
+            if !ok {
+                return None;
+            }
+            lit.push(if ignore_case { esc.to_ascii_lowercase() } else { esc });
+            i += 2;
+        } else {
+            let is_meta = match flavor {
+                RegexFlavor::Bre => matches!(ch, b'.' | b'*' | b'[' | b'^' | b'$'),
+                RegexFlavor::Ere => matches!(
+                    ch,
+                    b'.' | b'*'
+                        | b'+'
+                        | b'?'
+                        | b'['
+                        | b']'
+                        | b'('
+                        | b')'
+                        | b'{'
+                        | b'}'
+                        | b'|'
+                        | b'^'
+                        | b'$'
+                ),
+                _ => true,
+            };
+            if is_meta {
+                return None;
+            }
+            lit.push(if ignore_case { ch.to_ascii_lowercase() } else { ch });
+            i += 1;
+        }
+    }
+    (!lit.is_empty()).then_some(InprocPat { bytes: lit, anchor_start, anchor_end })
+}
+
+#[cfg(unix)]
+fn push_inproc_pattern(
+    pat: &str,
+    flavor: RegexFlavor,
+    ignore_case: bool,
+    dst: &mut Vec<InprocPat>,
+) -> Option<()> {
+    if pat.is_empty() || !pat.is_ascii() {
+        return None;
+    }
+    match flavor {
+        RegexFlavor::Fixed => {
+            dst.push(InprocPat {
+                bytes: if ignore_case {
+                    pat.as_bytes().to_ascii_lowercase()
+                } else {
+                    pat.as_bytes().to_vec()
+                },
+                anchor_start: false,
+                anchor_end: false,
+            });
+            Some(())
+        }
+        RegexFlavor::Ere => {
+            let b = pat.as_bytes();
+            let (mut start, mut i) = (0usize, 0usize);
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b[i] == b'|' {
+                    dst.push(parse_inproc_branch(&pat[start..i], flavor, ignore_case)?);
+                    start = i + 1;
+                }
+                i += 1;
+            }
+            dst.push(parse_inproc_branch(&pat[start..], flavor, ignore_case)?);
+            (dst.len() <= 16).then_some(())
+        }
+        RegexFlavor::Bre => {
+            let b = pat.as_bytes();
+            let (mut start, mut i) = (0usize, 0usize);
+            while i < b.len() {
+                if b[i] == b'\\' {
+                    if b.get(i + 1) == Some(&b'|') && cfg!(target_env = "gnu") {
+                        dst.push(parse_inproc_branch(&pat[start..i], flavor, ignore_case)?);
+                        start = i + 2;
+                        i += 2;
+                        continue;
+                    }
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+            }
+            dst.push(parse_inproc_branch(&pat[start..], flavor, ignore_case)?);
+            (dst.len() <= 16).then_some(())
+        }
+        RegexFlavor::Pcre2 => None,
+    }
+}
+
+#[cfg(unix)]
 #[allow(clippy::too_many_arguments)]
 fn build_inproc_plan(
     opts: &GrepOpts,
@@ -1681,53 +1957,30 @@ fn build_inproc_plan(
     }
     let mut lit_pats = Vec::with_capacity(opts.patterns.len());
     for p in &opts.patterns {
-        if p.is_empty() || !p.is_ascii() {
-            return None;
-        }
         if opts.ignore_case && !is_c_locale && p.contains(['i', 'I', 's', 'S', 'k', 'K']) {
             return None;
         }
-        let is_pure_lit = match flavor {
-            RegexFlavor::Fixed => true,
-            RegexFlavor::Bre => {
-                !p.bytes().any(|b| matches!(b, b'\\' | b'.' | b'*' | b'[' | b'^' | b'$'))
-            }
-            RegexFlavor::Ere => !p.bytes().any(|b| {
-                matches!(
-                    b,
-                    b'\\'
-                        | b'.'
-                        | b'*'
-                        | b'+'
-                        | b'?'
-                        | b'['
-                        | b']'
-                        | b'('
-                        | b')'
-                        | b'{'
-                        | b'}'
-                        | b'|'
-                        | b'^'
-                        | b'$'
-                )
-            }),
-            RegexFlavor::Pcre2 => false,
-        };
-        if !is_pure_lit {
-            return None;
-        }
-        lit_pats.push(if opts.ignore_case {
-            p.as_bytes().to_ascii_lowercase()
-        } else {
-            p.as_bytes().to_vec()
-        });
+        push_inproc_pattern(p, flavor, opts.ignore_case, &mut lit_pats)?;
     }
     let limit: u64 = if !opts.ignore_case { 524_288 } else { 262_144 };
-    let seekable_stdin = if paths.len() == 1 && paths[0] == "-" {
-        if !stdin_rem.is_some_and(|rem| rem <= 262_144) {
+    let stdin_mode = if paths.len() == 1 && paths[0] == "-" {
+        if !opts.stdin_pat_indices.is_empty() {
             return None;
         }
-        true
+        if let Some(rem) = stdin_rem {
+            if rem > 262_144 {
+                return None;
+            }
+            StdinMode::Seekable
+        } else if !opts.line_buffered
+            && !opts.quiet
+            && !opts.files_with_matches
+            && opts.max_count.is_none()
+        {
+            StdinMode::Piped
+        } else {
+            return None;
+        }
     } else if (1..=8).contains(&paths.len())
         && !any_missing_operand
         && !paths.iter().any(|p| p == "-")
@@ -1745,7 +1998,7 @@ fn build_inproc_plan(
                 return None;
             }
         }
-        false
+        StdinMode::None
     } else {
         return None;
     };
@@ -1756,7 +2009,7 @@ fn build_inproc_plan(
     Some(InprocPlan {
         patterns: lit_pats,
         paths: paths.to_vec(),
-        seekable_stdin,
+        stdin_mode,
         ignore_case: opts.ignore_case,
         invert_match: opts.invert_match,
         line_regexp: opts.line_regexp,
@@ -1834,53 +2087,113 @@ fn push_u64_ascii(buf: &mut Vec<u8>, mut val: u64) {
 }
 
 #[cfg(unix)]
-fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> Option<i32> {
+enum InprocOutcome {
+    Done(i32),
+    Fallback,
+    ForwardStdin(Vec<u8>),
+}
+
+#[cfg(unix)]
+#[inline]
+fn match_inproc_pat(line: &[u8], pat: &InprocPat, line_regexp: bool, ignore_case: bool) -> bool {
+    let n = pat.bytes.len();
+    if line_regexp || (pat.anchor_start && pat.anchor_end) {
+        return if ignore_case {
+            line.eq_ignore_ascii_case(&pat.bytes)
+        } else {
+            line == pat.bytes.as_slice()
+        };
+    }
+    if n > line.len() {
+        return false;
+    }
+    if pat.anchor_start {
+        return if ignore_case {
+            line[..n].eq_ignore_ascii_case(&pat.bytes)
+        } else {
+            &line[..n] == pat.bytes.as_slice()
+        };
+    }
+    if pat.anchor_end {
+        let tail = &line[line.len() - n..];
+        return if ignore_case {
+            tail.eq_ignore_ascii_case(&pat.bytes)
+        } else {
+            tail == pat.bytes.as_slice()
+        };
+    }
+    if ignore_case {
+        contains_subslice_icase(line, &pat.bytes)
+    } else {
+        contains_subslice(line, &pat.bytes)
+    }
+}
+
+#[cfg(unix)]
+fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome {
     let t0 = is_telemetry_enabled().then(Instant::now);
     let mut inputs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(plan.paths.len());
-    if plan.seekable_stdin {
-        let orig_pos = unsafe { libc::lseek(libc::STDIN_FILENO, 0, libc::SEEK_CUR) };
-        if orig_pos < 0 {
-            return None;
-        }
-        let mut buf = Vec::with_capacity(4096);
-        let read_ok = std::io::stdin().lock().take(262_145).read_to_end(&mut buf).is_ok();
-        if !read_ok
-            || buf.len() > 262_144
-            || (!plan.binary_text
-                && (buf.contains(&0) || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
-        {
-            unsafe {
-                let _ = libc::lseek(libc::STDIN_FILENO, orig_pos, libc::SEEK_SET);
+    match plan.stdin_mode {
+        StdinMode::Seekable => {
+            let orig_pos = unsafe { libc::lseek(libc::STDIN_FILENO, 0, libc::SEEK_CUR) };
+            if orig_pos < 0 {
+                return InprocOutcome::Fallback;
             }
-            return None;
-        }
-        inputs.push(("(standard input)", buf));
-    } else {
-        let cap: usize = if !plan.ignore_case { 524_288 } else { 262_144 };
-        let mut total = 0usize;
-        for p in &plan.paths {
-            let Ok(mut f) = fs::File::open(p) else {
-                return None;
-            };
-            let Ok(md) = f.metadata() else {
-                return None;
-            };
-            if !md.is_file() {
-                return None;
-            }
-            let mut buf = Vec::with_capacity((md.len() as usize).min(cap) + 1);
-            if (&mut f).take((cap as u64) + 1).read_to_end(&mut buf).is_err() {
-                return None;
-            }
-            total = total.saturating_add(buf.len());
-            if total > cap
+            let mut buf = Vec::with_capacity(4096);
+            let read_ok = std::io::stdin().lock().take(262_145).read_to_end(&mut buf).is_ok();
+            if !read_ok
+                || buf.len() > 262_144
                 || (!plan.binary_text
                     && (buf.contains(&0)
                         || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
             {
-                return None;
+                unsafe {
+                    let _ = libc::lseek(libc::STDIN_FILENO, orig_pos, libc::SEEK_SET);
+                }
+                return InprocOutcome::Fallback;
             }
-            inputs.push((p.as_str(), buf));
+            inputs.push(("(standard input)", buf));
+        }
+        StdinMode::Piped => {
+            let mut buf = Vec::with_capacity(8192);
+            let read_ok = std::io::stdin().lock().take(262_145).read_to_end(&mut buf).is_ok();
+            if !read_ok
+                || buf.len() > 262_144
+                || (!plan.binary_text
+                    && (buf.contains(&0)
+                        || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
+            {
+                return InprocOutcome::ForwardStdin(buf);
+            }
+            inputs.push(("(standard input)", buf));
+        }
+        StdinMode::None => {
+            let cap: usize = if !plan.ignore_case { 524_288 } else { 262_144 };
+            let mut total = 0usize;
+            for p in &plan.paths {
+                let Ok(mut f) = fs::File::open(p) else {
+                    return InprocOutcome::Fallback;
+                };
+                let Ok(md) = f.metadata() else {
+                    return InprocOutcome::Fallback;
+                };
+                if !md.is_file() {
+                    return InprocOutcome::Fallback;
+                }
+                let mut buf = Vec::with_capacity((md.len() as usize).min(cap) + 1);
+                if (&mut f).take((cap as u64) + 1).read_to_end(&mut buf).is_err() {
+                    return InprocOutcome::Fallback;
+                }
+                total = total.saturating_add(buf.len());
+                if total > cap
+                    || (!plan.binary_text
+                        && (buf.contains(&0)
+                            || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
+                {
+                    return InprocOutcome::Fallback;
+                }
+                inputs.push((p.as_str(), buf));
+            }
         }
     }
 
@@ -1925,17 +2238,10 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> Option<i32> {
                     }
                 };
                 let line = &data[line_start..line_end];
-                let raw_hit = if plan.line_regexp {
-                    if plan.ignore_case {
-                        plan.patterns.iter().any(|p| line.eq_ignore_ascii_case(p))
-                    } else {
-                        plan.patterns.iter().any(|p| line == p.as_slice())
-                    }
-                } else if plan.ignore_case {
-                    plan.patterns.iter().any(|p| contains_subslice_icase(line, p))
-                } else {
-                    plan.patterns.iter().any(|p| contains_subslice(line, p))
-                };
+                let raw_hit = plan
+                    .patterns
+                    .iter()
+                    .any(|p| match_inproc_pat(line, p, plan.line_regexp, plan.ignore_case));
                 let matched = if plan.invert_match { !raw_hit } else { raw_hit };
                 if !matched {
                     continue;
@@ -2006,7 +2312,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> Option<i32> {
         let (cpu_us, rss_kib) = rusage_cpu_rss_kib(libc::RUSAGE_SELF);
         append_telemetry_row(prog, "single_or_seq", wall_us, cpu_us, rss_kib, total_matches);
     }
-    Some(if any_match { 0 } else { 1 })
+    InprocOutcome::Done(if any_match { 0 } else { 1 })
 }
 
 #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
@@ -2193,55 +2499,90 @@ fn main() {
     let mut get_real_grep = || -> Option<PathBuf> {
         cached_rg.get_or_insert_with(|| probe::resolve_real_grep(prog, self_id.as_ref())).clone()
     };
-    let mut delegate = |reason: Option<&str>| -> ! {
+    let mut consumed_pat_stdin: Option<Vec<u8>> = None;
+    let mut forwarded_data_stdin: Option<Vec<u8>> = None;
+    #[cfg(unix)]
+    if has_closed_stdio_fd() {
         if force_zrg {
-            let why = reason.unwrap_or("passthrough");
-            report(format_args!("zrg-grep-shim: ZRG_FORCE_SHIM_ZRG=1 refused delegation ({why})"));
+            report(format_args!(
+                "zrg-grep-shim: ZRG_FORCE_SHIM_ZRG=1 refused delegation (closed_stdio_fd)"
+            ));
             std::process::exit(99);
         }
         let rg = get_real_grep();
-        exec_real_grep(rg.as_deref(), prog, &argv0, &raw_args, reason)
-    };
-    #[cfg(unix)]
-    if has_closed_stdio_fd() {
-        delegate(Some("closed_stdio_fd"));
+        exec_real_grep(rg.as_deref(), prog, &argv0, &raw_args, Some("closed_stdio_fd"), None)
     }
     let translated = translate_to_zrg_with(
         prog,
         &raw_args,
         true,
         force_zrg,
+        &mut consumed_pat_stdin,
         || std::io::IsTerminal::is_terminal(&std::io::stdin()),
         || std::io::IsTerminal::is_terminal(&std::io::stdout()),
     );
+    let delegate = |reason: Option<&str>,
+                    stdin_prefix: Option<Vec<u8>>,
+                    rg_fn: &mut dyn FnMut() -> Option<PathBuf>|
+     -> ! {
+        if force_zrg {
+            let why = reason.unwrap_or("passthrough");
+            report(format_args!("zrg-grep-shim: ZRG_FORCE_SHIM_ZRG=1 refused delegation ({why})"));
+            std::process::exit(99);
+        }
+        let rg = rg_fn();
+        exec_real_grep(rg.as_deref(), prog, &argv0, &raw_args, reason, stdin_prefix)
+    };
 
     let mut tx = match translated {
         Ok(tx) => tx,
-        Err(reason_opt) => delegate(reason_opt),
+        Err(reason_opt) => delegate(reason_opt, consumed_pat_stdin.take(), &mut get_real_grep),
     };
     #[cfg(unix)]
-    if let Some(ref inproc_plan) = tx.inproc
-        && let Some(code) = try_run_inproc(prog, &argv0, inproc_plan)
-    {
-        std::process::exit(code);
+    if let Some(ref inproc_plan) = tx.inproc {
+        match try_run_inproc(prog, &argv0, inproc_plan) {
+            InprocOutcome::Done(code) => std::process::exit(code),
+            InprocOutcome::Fallback => {}
+            InprocOutcome::ForwardStdin(buf) => {
+                forwarded_data_stdin = Some(buf);
+            }
+        }
     }
+    #[cfg(not(unix))]
+    let _ = &mut forwarded_data_stdin;
     let check_caps = tx.needs_pcre2 || tx.explicit_binary_quit;
     let Some((zrg_bin, caps)) =
         probe::resolve_zrg_bin(self_exe.as_deref(), self_id.as_ref(), check_caps)
     else {
-        delegate(Some("zrg_missing"));
+        delegate(
+            Some("zrg_missing"),
+            consumed_pat_stdin.take().or_else(|| forwarded_data_stdin.take()),
+            &mut get_real_grep,
+        );
     };
     if tx.needs_pcre2 && caps.lacks_pcre2 {
-        delegate(Some("zrg_lacks_pcre2"));
+        delegate(
+            Some("zrg_lacks_pcre2"),
+            consumed_pat_stdin.take().or_else(|| forwarded_data_stdin.take()),
+            &mut get_real_grep,
+        );
     }
     if tx.explicit_binary_quit && !caps.has_ascii_bsd {
-        delegate(Some("explicit_file_ignore_binary"));
+        delegate(
+            Some("explicit_file_ignore_binary"),
+            consumed_pat_stdin.take().or_else(|| forwarded_data_stdin.take()),
+            &mut get_real_grep,
+        );
     }
     if tx.needs_pcre2
         && !caps.has_ascii_bsd
         && let Err(why) = tx.apply_legacy_pcre2_digits()
     {
-        delegate(Some(why));
+        delegate(
+            Some(why),
+            consumed_pat_stdin.take().or_else(|| forwarded_data_stdin.take()),
+            &mut get_real_grep,
+        );
     }
     let mut cmd = Command::new(&zrg_bin);
     cmd.env("ZRG_INVOKED_AS", prog)
@@ -2265,10 +2606,20 @@ fn main() {
         set_opt_env(&mut cmd, key, on.then_some("1"));
     }
     if tx.files_without_match {
-        return run_files_without_match(cmd, &tx, &argv0, || delegate(Some("zrg_exec_err")));
+        return run_files_without_match(cmd, &tx, &argv0, || {
+            delegate(Some("zrg_exec_err"), consumed_pat_stdin.take(), &mut get_real_grep)
+        });
     }
     cmd.args(&tx.args);
-    run_cmd_or(cmd, &zrg_bin, || delegate(Some("zrg_exec_err")))
+    if let Some(prefix) = forwarded_data_stdin.take() {
+        match spawn_and_wait_with_stdin(cmd, prefix.clone()) {
+            Ok(st) => exit_with_status(st),
+            Err(_) => delegate(Some("zrg_exec_err"), Some(prefix), &mut get_real_grep),
+        }
+    }
+    run_cmd_or(cmd, &zrg_bin, || {
+        delegate(Some("zrg_exec_err"), consumed_pat_stdin.take(), &mut get_real_grep)
+    })
 }
 
 #[cfg(test)]
@@ -2382,12 +2733,14 @@ mod tests {
         ] {
             assert!(translate_to_zrg("grep", &to_args(native)).is_ok(), "{native:?}");
         }
+        let mut consumed = None;
         assert_eq!(
             translate_to_zrg_with(
                 "grep",
                 &to_args(&["--color=auto", "needle", "Cargo.toml"]),
                 true,
                 true,
+                &mut consumed,
                 || false,
                 || true,
             )
@@ -2399,14 +2752,23 @@ mod tests {
             &to_args(&["-rn", "--color=auto", "needle", "."]),
             true,
             true,
+            &mut consumed,
             || false,
             || true,
         )
         .unwrap();
         assert!(tty_rec.args.iter().any(|a| a == "path:fg:magenta"));
         assert_eq!(
-            translate_to_zrg_with("grep", &to_args(&["needle"]), false, false, || true, || false)
-                .unwrap_err(),
+            translate_to_zrg_with(
+                "grep",
+                &to_args(&["needle"]),
+                false,
+                false,
+                &mut consumed,
+                || true,
+                || false,
+            )
+            .unwrap_err(),
             Some("interactive_tty_stdin")
         );
         assert_eq!(
@@ -2415,6 +2777,7 @@ mod tests {
                 &to_args(&["needle", "-"]),
                 false,
                 false,
+                &mut consumed,
                 || true,
                 || false,
             )
