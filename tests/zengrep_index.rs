@@ -2033,6 +2033,37 @@ fn edits_through_external_hard_links_are_never_missed() {
                 assert_eq!(String::from_utf8_lossy(&warm.stdout), want);
             }
         }
+        let strip_elapsed = |raw: &[u8]| -> Vec<String> {
+            String::from_utf8_lossy(raw)
+                .lines()
+                .map(|line| {
+                    let mut v: serde_json::Value =
+                        serde_json::from_str(line).unwrap();
+                    if let Some(d) = v.get_mut("data") {
+                        if let Some(el) = d.get_mut("elapsed_total") {
+                            *el = serde_json::Value::Null;
+                        }
+                        if let Some(st) = d.get_mut("stats")
+                            && let Some(el) = st.get_mut("elapsed")
+                        {
+                            *el = serde_json::Value::Null;
+                        }
+                    }
+                    v.to_string()
+                })
+                .collect()
+        };
+        let j_args = ["--json", "--hidden", "--sort", "path", token];
+        let warm_j = watched(&j_args);
+        let cold_j = env.run_in(
+            &repo,
+            &["--no-index", "--json", "--hidden", "--sort", "path", token],
+        );
+        assert_eq!(
+            (warm_j.status.code(), strip_elapsed(&warm_j.stdout)),
+            (cold_j.status.code(), strip_elapsed(&cold_j.stdout)),
+            "json+hidden watcher_clean parity for {token}"
+        );
     };
     check("LINK_TOKEN_OLD", "src/ext.txt\n");
     check("LINK_PAIR", "src/a.txt\nsrc/b.txt\n");

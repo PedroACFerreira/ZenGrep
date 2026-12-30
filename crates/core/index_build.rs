@@ -1968,31 +1968,6 @@ fn merge_batch<A: Send>(
     spans.clear();
 }
 
-/// Chunk ids of freshly extracted files, kept nibble-RLE encoded until the old postings are merged in.
-struct DeltaPosting {
-    doc_freq: u32,
-    enc: zidx_codec::PostingStreamEncoder,
-    bytes: Vec<u8>,
-}
-
-impl DeltaPosting {
-    fn new() -> Self {
-        Self {
-            doc_freq: 0,
-            enc: zidx_codec::PostingStreamEncoder::new(),
-            bytes: Vec::new(),
-        }
-    }
-
-    #[inline]
-    fn push(&mut self, cid: u32) {
-        if self.doc_freq == 0 || self.enc.last_cid() != cid {
-            self.doc_freq += 1;
-            self.enc.push(cid, &mut self.bytes);
-        }
-    }
-}
-
 enum PostingBuf {
     /// Certain to be emitted as a stop trigram: only the distinct-chunk count still matters.
     Stop {
@@ -2089,7 +2064,7 @@ fn execute_incremental_write(
     let mut chunk_to_file: Vec<u32> =
         Vec::with_capacity(old_total_chunks + changed_total + 16);
     let mut chunk_remap: Vec<u32> = vec![u32::MAX; old_total_chunks];
-    let mut delta_shards: [MergeShard<DeltaPosting>; MERGE_SHARDS] =
+    let mut delta_shards: [MergeShard<PostingAccum>; MERGE_SHARDS] =
         Default::default();
     let spans: RefCell<Vec<ChunkSpan>> = RefCell::new(Vec::new());
     let mut sc_packer = SuperchunkPacker::default();
@@ -2185,9 +2160,9 @@ fn execute_incremental_write(
                 &mut spans.borrow_mut(),
                 (base, batch),
                 ectx.worker_threads,
-                DeltaPosting::new,
+                PostingAccum::new,
                 |acc, cid| {
-                    acc.push(cid);
+                    acc.push(cid, usize::MAX);
                     Ok(())
                 },
             );
@@ -2254,13 +2229,19 @@ fn execute_incremental_write(
                     next_union_tri(old_tris, &delta_keys, &mut oi, &mut di);
                 delta_cids.clear();
                 if has_delta
-                    && let Some(mut d) =
+                    && let Some(d) =
                         delta_shards[shard_of(tri)].map.remove(&tri)
                 {
-                    d.enc.finish(&mut d.bytes);
+                    let PostingBuf::Stream { mut enc, mut bytes } = d.buf
+                    else {
+                        anyhow::bail!(
+                            "unexpected stop buffer in delta posting"
+                        );
+                    };
+                    enc.finish(&mut bytes);
                     anyhow::ensure!(
                         zidx_codec::decode_posting_nibrle_checked(
-                            &d.bytes,
+                            &bytes,
                             &mut delta_cids,
                             d.doc_freq as usize,
                             total_chunks

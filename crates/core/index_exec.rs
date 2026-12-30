@@ -461,6 +461,20 @@ pub(super) fn slice_has_unexcluded_file(
 }
 
 #[inline]
+fn slice_has_candidate(
+    file_start: u32,
+    file_end: u32,
+    candidate_bits: &[u64],
+    excluded_bits: Option<&[u64]>,
+) -> bool {
+    ((file_start as usize)..(file_end as usize)).any(|fid| {
+        let (w, bit) = (fid >> 6, 1u64 << (fid & 63));
+        (candidate_bits[w] & bit) != 0
+            && excluded_bits.is_none_or(|hex| (hex[w] & bit) == 0)
+    })
+}
+
+#[inline]
 fn is_transient_implicit_err(err: &io::Error) -> bool {
     matches!(
         err.kind(),
@@ -669,6 +683,7 @@ impl FusedWorkerState {
         &mut self,
         qsc: &QueryScope<'_>,
         root_raw: RawRootDir<'_>,
+        watcher_clean: bool,
         sl: DirWorkSlice,
         candidate_bits: &[u64],
         hidden_excluded_bits: Option<&[u64]>,
@@ -698,6 +713,42 @@ impl FusedWorkerState {
                 return;
             }
         };
+        if watcher_clean
+            && !slice_has_candidate(
+                sl.file_start,
+                sl.file_end,
+                candidate_bits,
+                hidden_excluded_bits,
+            )
+        {
+            if self.stats.is_none() && self.eligible > 0 {
+                return;
+            }
+            let Some(recs) = idx.files_range(sl.file_start, sl.file_end)
+            else {
+                self.muts += (sl.file_end - sl.file_start) as usize;
+                return;
+            };
+            let (max_fs, max_b) = (args.max_filesize(), args.max_bytes());
+            for (fid, frec) in (sl.file_start as usize..).zip(recs) {
+                if hidden_excluded_bits.is_some_and(|hex| {
+                    (hex[fid >> 6] & (1u64 << (fid & 63))) != 0
+                }) || (frec.flags & FILE_FLAG_SYMLINK) != 0
+                    || idx.rec_basename_cstr(frec).is_none()
+                    || max_fs.is_some_and(|lim| frec.size > lim)
+                {
+                    continue;
+                }
+                self.eligible += 1;
+                self.pruned_searches += 1;
+                self.pruned_bytes +=
+                    max_b.map_or(frec.size, |mb| frec.size.min(mb));
+                if self.stats.is_none() {
+                    break;
+                }
+            }
+            return;
+        }
         let Some(dir_cstr) = dir_rel_cstr(idx, drec) else {
             self.dir_cache.reset();
             return;
@@ -752,6 +803,19 @@ impl FusedWorkerState {
                 continue;
             };
             if (candidate_bits[fid >> 6] & (1u64 << (fid & 63))) == 0 {
+                if watcher_clean {
+                    if !is_sym
+                        && (self.stats.is_some() || self.eligible == 0)
+                        && max_fs.is_none_or(|lim| frec.size <= lim)
+                    {
+                        self.eligible += 1;
+                        self.pruned_searches += 1;
+                        self.pruned_bytes += args
+                            .max_bytes()
+                            .map_or(frec.size, |mb| frec.size.min(mb));
+                    }
+                    continue;
+                }
                 let Ok(st) =
                     self.dir_cache.stat_file(name_cstr, is_sym, batch_hint)
                 else {
@@ -799,11 +863,13 @@ impl FusedWorkerState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn execute_fused_dirfd_search(
     qsc: &QueryScope<'_>,
     mode: SearchMode,
     matcher: PatternMatcher,
     root_raw: RawRootDir<'_>,
+    watcher_clean: bool,
     slices: &[DirWorkSlice],
     candidate_bits: &[u64],
     hidden_excluded_bits: Option<&[u64]>,
@@ -846,6 +912,7 @@ pub(super) fn execute_fused_dirfd_search(
                     st.process_slice(
                         qsc,
                         root_raw,
+                        watcher_clean,
                         sl,
                         candidate_bits,
                         hidden_excluded_bits,

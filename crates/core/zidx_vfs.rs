@@ -493,16 +493,7 @@ impl OwnedDirFd {
         name: &CStr,
         follow_symlink: bool,
     ) -> io::Result<VfsStat> {
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let flags = if follow_symlink { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-        if unsafe {
-            libc::fstatat(self.raw(), name.as_ptr(), st.as_mut_ptr(), flags)
-        } == 0
-        {
-            Ok(VfsStat(unsafe { st.assume_init() }))
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        fstatat_dir(self.raw(), name.as_ptr(), follow_symlink).map(VfsStat)
     }
 
     #[inline]
@@ -674,21 +665,7 @@ impl CachedIndexedDirFd {
         follow_symlink: bool,
         _batch_hint: usize,
     ) -> io::Result<VfsStat> {
-        let mut fst = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let flags = if follow_symlink { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-        if unsafe {
-            libc::fstatat(
-                self.fd.raw(),
-                name.as_ptr(),
-                fst.as_mut_ptr(),
-                flags,
-            )
-        } == 0
-        {
-            Ok(VfsStat(unsafe { fst.assume_init() }))
-        } else {
-            Err(io::Error::last_os_error())
-        }
+        fstatat_dir(self.fd.raw(), name.as_ptr(), follow_symlink).map(VfsStat)
     }
 
     #[inline]
@@ -812,9 +789,7 @@ impl ParentDirFd {
     #[inline]
     pub(crate) fn fstatat(&mut self, path: &Path) -> Option<libc::stat> {
         let (dfd, base_cptr) = self.resolve_base(path, false)?;
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        (unsafe { libc::fstatat(dfd, base_cptr, st.as_mut_ptr(), 0) } == 0)
-            .then(|| unsafe { st.assume_init() })
+        fstatat_dir(dfd, base_cptr, true).ok()
     }
 
     #[inline]
@@ -1678,16 +1653,7 @@ pub(super) fn stat_root_rel(
     _rel_s: &str,
     follow_symlink: bool,
 ) -> io::Result<VfsStat> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    let flags = if follow_symlink { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-    if unsafe {
-        libc::fstatat(root_fd, rel_cstr.as_ptr(), st.as_mut_ptr(), flags)
-    } == 0
-    {
-        Ok(VfsStat(unsafe { st.assume_init() }))
-    } else {
-        Err(io::Error::last_os_error())
-    }
+    fstatat_dir(root_fd, rel_cstr.as_ptr(), follow_symlink).map(VfsStat)
 }
 
 #[cfg(unix)]
@@ -1717,11 +1683,7 @@ pub(super) fn fstatat_entry(
     cname: &std::ffi::CStr,
     follow_symlink: bool,
 ) -> Option<libc::stat> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-    let flags = if follow_symlink { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-    (unsafe { libc::fstatat(dir_fd, cname.as_ptr(), st.as_mut_ptr(), flags) }
-        == 0)
-        .then(|| unsafe { st.assume_init() })
+    fstatat_dir(dir_fd, cname.as_ptr(), follow_symlink).ok()
 }
 
 #[cfg(unix)]

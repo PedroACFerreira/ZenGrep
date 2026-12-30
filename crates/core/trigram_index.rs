@@ -1585,29 +1585,31 @@ fn try_watcher_search_plan(
     supplement_dot_git: bool,
     root_dir_arc: &Arc<RootDirHandle>,
     base_candidate_bits: &[u64],
-) -> anyhow::Result<(Option<RootSearchPrep>, bool)> {
+) -> anyhow::Result<(Option<RootSearchPrep>, bool, bool)> {
     let hardlink_flags =
         HDR_FLAG_NO_MULTI_HARDLINK | HDR_FLAG_BOUNDED_HARDLINKS;
     if !qsc.args.watch_enabled()
         || qsc.args.follow()
         || (qsc.idx.hdr.flags & hardlink_flags) == 0
     {
-        return Ok((None, false));
+        return Ok((None, false, false));
     }
-    let can_eval = || {
-        mode != SearchMode::JSON
-            && qsc.args.stats().is_none()
-            && qsc.idx.verify_multi_hardlink_files()
-    };
+    let can_sparse = mode != SearchMode::JSON && qsc.args.stats().is_none();
 
     let status = watch_daemon::query_repo_status(qsc.idx_root, qsc.idx);
+    let watcher_clean = matches!(status, watch_daemon::WatchStatus::Clean)
+        && qsc.idx.verify_multi_hardlink_files();
     let dirty_slice: &[u32] = match status {
-        watch_daemon::WatchStatus::Clean if can_eval() => &[],
-        watch_daemon::WatchStatus::DirtyDirs(ref dirty) if can_eval() => dirty,
-        watch_daemon::WatchStatus::Fallback { should_spawn } => {
-            return Ok((None, should_spawn));
+        watch_daemon::WatchStatus::Clean if watcher_clean && can_sparse => &[],
+        watch_daemon::WatchStatus::DirtyDirs(ref dirty)
+            if can_sparse && qsc.idx.verify_multi_hardlink_files() =>
+        {
+            dirty
         }
-        _ => return Ok((None, false)),
+        watch_daemon::WatchStatus::Fallback { should_spawn } => {
+            return Ok((None, should_spawn, false));
+        }
+        _ => return Ok((None, false, watcher_clean)),
     };
     let prep = watch_daemon::try_prepare_watcher_sparse(
         qsc,
@@ -1617,7 +1619,7 @@ fn try_watcher_search_plan(
         base_candidate_bits,
         dirty_slice,
     )?;
-    Ok((prep, false))
+    Ok((prep, false, watcher_clean))
 }
 
 struct ScopedSearchSlices {
@@ -1749,6 +1751,7 @@ fn try_fused_dirfd_fastpath(
     allow_fused_direct: bool,
     supplement_dot_git: bool,
     should_spawn_watcher: bool,
+    watcher_clean: bool,
     sc: &ScopedSearchSlices,
 ) -> anyhow::Result<FusedAttempt> {
     let globs_need_sf =
@@ -1794,7 +1797,9 @@ fn try_fused_dirfd_fastpath(
             };
 
         let abort_dir = AtomicBool::new(false);
-        let all_dirs_unchanged = if dirs_to_stat.len() < 4_096 {
+        let all_dirs_unchanged = if watcher_clean {
+            true
+        } else if dirs_to_stat.len() < 4_096 {
             check_dir_range(dirs_to_stat, &abort_dir)
         } else {
             let n_w = 4.min(qsc.args.threads()).max(1);
@@ -1833,6 +1838,7 @@ fn try_fused_dirfd_fastpath(
                 mode,
                 matcher.clone(),
                 root_raw,
+                watcher_clean,
                 &sc.slices,
                 &sc.candidate_bits,
                 sc.hidden_excluded_bits.as_deref(),
@@ -2059,8 +2065,56 @@ fn stat_candidate_slices(
     qsc: &QueryScope<'_>,
     root_raw: RawRootDir<'_>,
     known_ig_rels: &HashSet<String>,
+    watcher_clean: bool,
     sc: &ScopedSearchSlices,
 ) -> Option<StatSlicesOutcome> {
+    if watcher_clean {
+        let mut selected_fids =
+            Vec::with_capacity(sc.candidate_count.min(4_096) + 16);
+        let mut pruned_totals = (0u64, 0u64);
+        let max_fs = qsc.args.max_filesize();
+        let max_b = qsc.args.max_bytes();
+        let hex = sc.hidden_excluded_bits.as_deref();
+        for sl in &sc.slices {
+            if sl.file_start >= sl.file_end {
+                continue;
+            }
+            let Some(recs) = qsc.idx.files_range(sl.file_start, sl.file_end)
+            else {
+                spawn_background_index_build(qsc.idx_root);
+                return None;
+            };
+            for (fid, frec) in (sl.file_start as usize..).zip(recs) {
+                let (w, bit) = (fid >> 6, 1u64 << (fid & 63));
+                if hex.is_some_and(|h| (h[w] & bit) != 0)
+                    || (frec.flags & FILE_FLAG_SYMLINK) != 0
+                {
+                    continue;
+                }
+                if qsc.idx.rec_basename_cstr(frec).is_none() {
+                    spawn_background_index_build(qsc.idx_root);
+                    return None;
+                }
+                if max_fs.is_some_and(|lim| frec.size > lim) {
+                    continue;
+                }
+                if (sc.candidate_bits[w] & bit) != 0 {
+                    selected_fids.push(fid);
+                } else {
+                    pruned_totals.0 += 1;
+                    pruned_totals.1 +=
+                        max_b.map_or(frec.size, |mb| frec.size.min(mb));
+                }
+            }
+        }
+        debug_assert!(selected_fids.is_sorted());
+        return Some(StatSlicesOutcome {
+            selected_fids,
+            changed_dir_indices: Vec::new(),
+            total_muts: 0,
+            pruned_totals,
+        });
+    }
     let (unreadable_dir, ignore_added) =
         (AtomicBool::new(false), AtomicBool::new(false));
     let max_verify_threads =
@@ -2322,14 +2376,15 @@ fn prepare_indexed_root_search(
     let root_dir_arc = Arc::clone(&plan_state.root_dir);
     let known_ig_rels = &plan_state.known_ig_rels;
 
-    let (watcher_prep, should_spawn_watcher) = try_watcher_search_plan(
-        &qsc,
-        mode,
-        has_narrowing_scope,
-        scoped.supplement_dot_git,
-        &root_dir_arc,
-        &plan_state.base_candidate_bits,
-    )?;
+    let (watcher_prep, should_spawn_watcher, watcher_clean) =
+        try_watcher_search_plan(
+            &qsc,
+            mode,
+            has_narrowing_scope,
+            scoped.supplement_dot_git,
+            &root_dir_arc,
+            &plan_state.base_candidate_bits,
+        )?;
     if let Some(prep) = watcher_prep {
         return Ok(Some(prep));
     }
@@ -2368,6 +2423,7 @@ fn prepare_indexed_root_search(
         allow_fused_direct,
         scoped.supplement_dot_git,
         should_spawn_watcher,
+        watcher_clean,
         &sc,
     )? {
         FusedAttempt::Done(matched) => {
@@ -2377,9 +2433,13 @@ fn prepare_indexed_root_search(
         FusedAttempt::ContinueToStat => {}
     }
 
-    let Some(st_out) =
-        stat_candidate_slices(&qsc, root_raw, known_ig_rels, &sc)
-    else {
+    let Some(st_out) = stat_candidate_slices(
+        &qsc,
+        root_raw,
+        known_ig_rels,
+        watcher_clean,
+        &sc,
+    ) else {
         return Ok(None);
     };
     Ok(finalize_root_candidates(

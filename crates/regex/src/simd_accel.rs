@@ -99,13 +99,6 @@ impl ExoticFolds {
         range.find(|&at| self.starts_at(haystack, at))
     }
 
-    /// How many of the characters are wanted.
-    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
-    #[inline(always)]
-    fn count(self) -> usize {
-        usize::from(self.long_s) + usize::from(self.kelvin)
-    }
-
     /// The first two bytes of each character, the wanted ones first.
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     #[inline(always)]
@@ -452,12 +445,6 @@ pub(crate) struct SingleCaseFoldPrefilter {
     idx1: usize,
     idx2: usize,
     idx3: usize,
-    mask1: u8,
-    target1: u8,
-    mask2: u8,
-    target2: u8,
-    mask3: u8,
-    target3: u8,
     #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     max_idx: usize,
     selectivity_score: u32,
@@ -701,15 +688,15 @@ macro_rules! step_windows {
     }};
 }
 
-/// Calls the instance of a kernel that looks for as many `ExoticFolds` as the
-/// prefilter has, so that most patterns do not pay for any.
+/// Calls the instance of a kernel that looks for `ExoticFolds` only when the
+/// prefilter actually has one, so that most patterns do not pay for any.
 #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 macro_rules! by_folds {
     ($self:ident.$kernel:ident$(::<$bank:literal>)?($haystack:expr)) => {
-        match $self.exotics.count() {
-            0 => $self.$kernel::<0 $(, $bank)?>($haystack),
-            1 => $self.$kernel::<1 $(, $bank)?>($haystack),
-            _ => $self.$kernel::<2 $(, $bank)?>($haystack),
+        if $self.exotics.any() {
+            $self.$kernel::<true $(, $bank)?>($haystack)
+        } else {
+            $self.$kernel::<false $(, $bank)?>($haystack)
         }
     };
 }
@@ -772,7 +759,7 @@ macro_rules! impl_teddy_kernel {
     ) => {
         #[target_feature($(enable = $feat),+)]
         #[allow(unsafe_op_in_unsafe_fn)]
-        unsafe fn $fn_name<const FOLDS: usize, const BANK_B: bool>(
+        unsafe fn $fn_name<const EXOTIC: bool, const BANK_B: bool>(
             &self,
             haystack: &[u8],
         ) -> Option<usize> {
@@ -781,6 +768,7 @@ macro_rules! impl_teddy_kernel {
             let ($zero, mask_0f): ($vec_ty, _) = ($setzero(), $set1(0x0f));
             let luts = &self.teddy.luts;
             let exotics = self.exotics;
+            let both_exotics = exotics.long_s && exotics.kelvin;
             let [[s0, s1], [k0, k1]] = exotics.lead_pairs();
             let (s0, s1) = ($set1(s0 as i8), $set1(s1 as i8));
             let (k0, k1) = ($set1(k0 as i8), $set1(k1 as i8));
@@ -818,10 +806,10 @@ macro_rules! impl_teddy_kernel {
                     let p = haystack.as_ptr().add($base);
                     let (v0, v1, v2) = ($loadu(p.cast()), $loadu(p.add(1).cast()), $loadu(p.add(2).cast()));
                     let mut leads: $mask_ty = 0;
-                    if FOLDS > 0 {
+                    if EXOTIC {
                         let ($c1, $l1, $c2, $l2) = (v0, s0, v1, s1);
                         leads = $pair_mask;
-                        if FOLDS > 1 {
+                        if both_exotics {
                             let ($c1, $l1, $c2, $l2) = (v0, k0, v1, k1);
                             leads |= $pair_mask;
                         }
@@ -1157,16 +1145,17 @@ macro_rules! impl_single_kernel {
     ) => {
         #[target_feature($(enable = $feat),+)]
         #[allow(unsafe_op_in_unsafe_fn)]
-        unsafe fn $fn_name<const FOLDS: usize>(&self, haystack: &[u8]) -> Option<usize> {
+        unsafe fn $fn_name<const EXOTIC: bool>(&self, haystack: &[u8]) -> Option<usize> {
             use core::arch::$arch::*;
 
             let (start, hlen) = (haystack.as_ptr(), haystack.len());
-            let (or1, v1) = ($set1(self.mask1 as i8), $set1(self.target1 as i8));
-            let (or2, v2) = ($set1(self.mask2 as i8), $set1(self.target2 as i8));
-            let (or3, v3) = ($set1(self.mask3 as i8), $set1(self.target3 as i8));
             let (idx1, idx2, idx3) = (self.idx1, self.idx2, self.idx3);
+            let (or1, v1) = ($set1(self.masks[idx1] as i8), $set1(self.targets[idx1] as i8));
+            let (or2, v2) = ($set1(self.masks[idx2] as i8), $set1(self.targets[idx2] as i8));
+            let (or3, v3) = ($set1(self.masks[idx3] as i8), $set1(self.targets[idx3] as i8));
             let (has_third, need_verify) = (idx3 != idx2, self.targets.len() > 3);
             let exotics = self.exotics;
+            let both_exotics = exotics.long_s && exotics.kelvin;
             let [[s0, s1], [k0, k1]] = exotics.lead_pairs();
             let (s0, s1) = ($set1(s0 as i8), $set1(s1 as i8));
             let (k0, k1) = ($set1(k0 as i8), $set1(k1 as i8));
@@ -1183,12 +1172,12 @@ macro_rules! impl_single_kernel {
                 |off| hlen - off >= self.targets.len(),
                 |base, mask_filter| {
                     let mut leads: $mask_ty = 0;
-                    if FOLDS > 0 {
+                    if EXOTIC {
                         let p = start.add(base + lead_idx);
                         let (b0, b1) = ($loadu(p.cast()), $loadu(p.add(1).cast()));
                         let ($c1, $v1, $c2, $v2) = (b0, s0, b1, s1);
                         leads = $pair_mask;
-                        if FOLDS > 1 {
+                        if both_exotics {
                             let ($c1, $v1, $c2, $v2) = (b0, k0, b1, k1);
                             leads |= $pair_mask;
                         }
@@ -1283,12 +1272,6 @@ impl SingleCaseFoldPrefilter {
             idx1,
             idx2,
             idx3,
-            mask1: best[idx1].mask,
-            target1: best[idx1].target,
-            mask2: best[idx2].mask,
-            target2: best[idx2].target,
-            mask3: best[idx3].mask,
-            target3: best[idx3].target,
             #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             max_idx: idx1.max(idx2).max(idx3),
             selectivity_score,
@@ -1352,9 +1335,10 @@ impl SingleCaseFoldPrefilter {
     #[inline]
     fn find_scalar(&self, haystack: &[u8]) -> Option<usize> {
         let limit = haystack.len().checked_sub(self.targets.len())?;
-        let (idx1, m1, t1) = (self.idx1, self.mask1, self.target1);
-        let (idx2, m2, t2) = (self.idx2, self.mask2, self.target2);
-        let (idx3, m3, t3) = (self.idx3, self.mask3, self.target3);
+        let (idx1, idx2, idx3) = (self.idx1, self.idx2, self.idx3);
+        let (m1, t1) = (self.masks[idx1], self.targets[idx1]);
+        let (m2, t2) = (self.masks[idx2], self.targets[idx2]);
+        let (m3, t3) = (self.masks[idx3], self.targets[idx3]);
         let (has_third, need_verify) = (idx3 != idx2, self.targets.len() > 3);
         (0..=limit).find(|&pos| {
             (haystack[pos + idx1] | m1) == t1

@@ -127,6 +127,7 @@ pub(crate) struct HiArgs {
     with_filename: bool,
     pub(super) cached_index_targets:
         std::sync::OnceLock<Option<Vec<IndexTarget>>>,
+    cached_matcher: std::sync::OnceLock<PatternMatcher>,
 }
 
 impl HiArgs {
@@ -452,6 +453,7 @@ impl HiArgs {
             watch_enabled,
             with_filename,
             cached_index_targets: std::sync::OnceLock::new(),
+            cached_matcher: std::sync::OnceLock::new(),
         })
     }
 
@@ -502,6 +504,15 @@ impl HiArgs {
     /// If there was a problem building the matcher (e.g., a syntax error),
     /// then this returns an error.
     pub(crate) fn matcher(&self) -> anyhow::Result<PatternMatcher> {
+        if let Some(m) = self.cached_matcher.get() {
+            return Ok(m.clone());
+        }
+        let m = self.build_matcher()?;
+        let _ = self.cached_matcher.set(m.clone());
+        Ok(m)
+    }
+
+    fn build_matcher(&self) -> anyhow::Result<PatternMatcher> {
         match self.engine {
             EngineChoice::Default => match self.matcher_rust() {
                 Ok(m) => Ok(m),
