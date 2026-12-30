@@ -198,16 +198,25 @@ pub(crate) fn trusted_var_tmp_base() -> PathBuf {
     {
         use std::os::unix::fs::DirBuilderExt;
         let (uid, pid) = (unsafe { libc::geteuid() }, std::process::id());
-        for cand in [
-            PathBuf::from(format!("/var/tmp/zrg-cache-{uid}")),
-            PathBuf::from(format!("/var/tmp/zrg-cache-{uid}-p{pid}")),
-        ] {
-            let _ = fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&cand);
-            if lock_down_owned_dir(&cand) {
-                return cand;
+        let mut bases = vec![PathBuf::from("/var/tmp")];
+        if let Some(xdg) = safe_non_tmp_env_dir("XDG_CACHE_HOME") {
+            bases.push(xdg);
+        }
+        if let Some(home) = safe_non_tmp_env_dir("HOME") {
+            bases.push(home.join(".cache"));
+        }
+        for base in bases {
+            for cand in [
+                base.join(format!("zrg-cache-{uid}")),
+                base.join(format!("zrg-cache-{uid}-p{pid}")),
+            ] {
+                let _ = fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(&cand);
+                if lock_down_owned_dir(&cand) {
+                    return cand;
+                }
             }
         }
         let nanos = SystemTime::now()

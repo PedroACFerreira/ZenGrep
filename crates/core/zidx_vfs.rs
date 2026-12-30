@@ -392,12 +392,14 @@ impl VfsStat {
     #[inline]
     pub(super) fn sort_ts(&self, kind: SortModeKind) -> (i64, i32) {
         match kind {
-            SortModeKind::LastModified => {
-                (i64::from(self.0.st_mtime), self.0.st_mtime_nsec as i32)
-            }
-            SortModeKind::LastAccessed => {
-                (i64::from(self.0.st_atime), self.0.st_atime_nsec as i32)
-            }
+            SortModeKind::LastModified => (
+                self.0.st_mtime as i64,
+                super::stat_mtime_nsec(&self.0) as i32,
+            ),
+            SortModeKind::LastAccessed => (
+                self.0.st_atime as i64,
+                super::stat_atime_nsec(&self.0) as i32,
+            ),
             SortModeKind::Created | SortModeKind::Path => unreachable!(),
         }
     }
@@ -948,7 +950,8 @@ pub(super) fn lock_fd_matches_path(file: &File, lock_path: &Path) -> bool {
         ) else {
             return false;
         };
-        fm.to_stamp().ino == pm.to_stamp().ino
+        (fm.dev_serial(), fm.to_stamp().ino)
+            == (pm.dev_serial(), pm.to_stamp().ino)
     }
 }
 
@@ -1232,6 +1235,7 @@ pub(super) fn is_zrg_cache_artifact_name(name: &str) -> bool {
         ".err_dirs.tmp.",
         ".err_dirs.old.",
         ".wsock.t",
+        ".wt",
     ]
     .into_iter()
     .find_map(|sep| name.split_once(sep))
@@ -1398,7 +1402,7 @@ pub(super) enum DirEntryKind {
 #[cfg(unix)]
 #[inline]
 unsafe fn errno_ptr() -> *mut libc::c_int {
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "hurd"))]
     unsafe {
         libc::__errno_location()
     }
@@ -1411,12 +1415,24 @@ unsafe fn errno_ptr() -> *mut libc::c_int {
     unsafe {
         libc::__error()
     }
+    #[cfg(any(target_os = "solaris", target_os = "illumos"))]
+    unsafe {
+        libc::___errno()
+    }
+    #[cfg(target_os = "aix")]
+    unsafe {
+        libc::_Errno()
+    }
     #[cfg(not(any(
         target_os = "linux",
+        target_os = "hurd",
         target_os = "macos",
         target_os = "ios",
         target_os = "freebsd",
         target_os = "dragonfly",
+        target_os = "solaris",
+        target_os = "illumos",
+        target_os = "aix",
     )))]
     unsafe {
         libc::__errno()
@@ -1863,7 +1879,21 @@ pub(super) fn for_each_dir_entry_fd<R>(
         if matches!(cname.to_bytes(), b"." | b"..") {
             continue;
         }
-        let kind = dir_entry_kind(dir_fd, cname, unsafe { (*ent).d_type })?;
+        #[cfg(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "aix",
+            target_os = "haiku",
+        ))]
+        let raw_dtype = libc::DT_UNKNOWN;
+        #[cfg(not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "aix",
+            target_os = "haiku",
+        )))]
+        let raw_dtype = unsafe { (*ent).d_type };
+        let kind = dir_entry_kind(dir_fd, cname, raw_dtype)?;
         if let std::ops::ControlFlow::Break(val) = on_entry(cname, kind) {
             return Ok(Some(val));
         }
@@ -1879,6 +1909,10 @@ pub(super) fn dir_stat_is_rx(
     dir_cptr: *const libc::c_char,
     st: &libc::stat,
 ) -> bool {
+    #[cfg(target_os = "android")]
+    const ACCESS_FLAGS: libc::c_int = 0;
+    #[cfg(not(target_os = "android"))]
+    const ACCESS_FLAGS: libc::c_int = libc::AT_EACCESS;
     (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
         && ((st.st_uid == unsafe { libc::geteuid() }
             && (st.st_mode & 0o500) == 0o500)
@@ -1887,7 +1921,7 @@ pub(super) fn dir_stat_is_rx(
                     root_fd,
                     dir_cptr,
                     libc::R_OK | libc::X_OK,
-                    libc::AT_EACCESS,
+                    ACCESS_FLAGS,
                 )
             } == 0)
 }
@@ -2296,7 +2330,14 @@ fn prune_cache(dir: &Path, canon_root: &Path) {
             || name.contains(".err_dirs.old.")
         {
             let _ = fs::remove_file(ent.path());
-        } else if name.contains(".tmp.") || name.contains(".wsock.t") {
+        } else if name.contains(".tmp.")
+            || name.contains(".wsock.t")
+            || name.split_once(".wt").is_some_and(|(s, p)| {
+                is_hex32_stem(s)
+                    && !p.is_empty()
+                    && p.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
             if idle > DAY_SECS {
                 let _ = fs::remove_file(ent.path());
             }

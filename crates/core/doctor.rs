@@ -37,19 +37,36 @@ pub(crate) fn which_all_in(
     bin_name: &str,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    let with_exe = (cfg!(windows) && !bin_name.ends_with(".exe"))
-        .then(|| format!("{bin_name}.exe"));
+    #[cfg(windows)]
+    let exts: Vec<String> = if Path::new(bin_name).extension().is_some() {
+        vec![String::new()]
+    } else {
+        let mut v: Vec<String> = env::var("PATHEXT")
+            .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string())
+            .split(';')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect();
+        v.push(String::new());
+        v
+    };
     for dir in env::split_paths(path_os).filter(|d| d.is_absolute()) {
-        if let Some(ref exe_name) = with_exe {
-            let cand_exe = dir.join(exe_name);
-            if is_executable_file(&cand_exe) {
-                out.push(cand_exe);
-                continue;
+        #[cfg(windows)]
+        {
+            for ext in &exts {
+                let cand = dir.join(format!("{bin_name}{ext}"));
+                if is_executable_file(&cand) {
+                    out.push(cand);
+                    break;
+                }
             }
         }
-        let cand = dir.join(bin_name);
-        if is_executable_file(&cand) {
-            out.push(cand);
+        #[cfg(not(windows))]
+        {
+            let cand = dir.join(bin_name);
+            if is_executable_file(&cand) {
+                out.push(cand);
+            }
         }
     }
     out

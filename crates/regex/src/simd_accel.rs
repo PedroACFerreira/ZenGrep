@@ -413,11 +413,14 @@ fn detect_simd_tier_uncached() -> SimdTier {
         }
         SimdTier::Sse2
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         SimdTier::Neon
     }
-    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[cfg(not(any(
+        target_arch = "x86_64",
+        all(target_arch = "aarch64", target_endian = "little"),
+    )))]
     SimdTier::Scalar
 }
 

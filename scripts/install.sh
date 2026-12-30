@@ -843,7 +843,12 @@ detect_release_target() {
     Darwin)
       case "$arch" in
         arm64|aarch64) printf '%s\n' "aarch64-apple-darwin" ;;
-        x86_64) printf '%s\n' "x86_64-apple-darwin" ;;
+        x86_64)
+          if [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == "1" ]]; then
+            printf '%s\n' "aarch64-apple-darwin" "x86_64-apple-darwin"
+          else
+            printf '%s\n' "x86_64-apple-darwin"
+          fi ;;
       esac ;;
   esac
 }
@@ -878,7 +883,7 @@ if [[ "$REMOTE_BOOTSTRAP" -eq 1 ]]; then
       if curl -fsSL --proto '=https' --tlsv1.2 "${_REL_URL}/SHA256SUMS" -o "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" 2>/dev/null; then
         _ARCH_NAME="$(select_release_archive "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" "${_REL_TARGETS[@]}")"
         if [[ -n "$_ARCH_NAME" ]] && curl -fsSL --proto '=https' --tlsv1.2 "${_REL_URL}/${_ARCH_NAME}" -o "$BOOTSTRAP_CLEANUP_DIR/${_ARCH_NAME}" 2>/dev/null; then
-          if command -v sha256sum >/dev/null 2>&1; then _SHA_CMD=(sha256sum -c -); elif command -v shasum >/dev/null 2>&1; then _SHA_CMD=(shasum -a 256 -c -); else die1 "neither sha256sum nor shasum found to verify release archive"; fi
+          if command -v sha256sum >/dev/null 2>&1; then _SHA_CMD=(sha256sum -c -); elif command -v shasum >/dev/null 2>&1; then _SHA_CMD=(shasum -a 256 -c -); elif command -v sha256 >/dev/null 2>&1; then _SHA_CMD=(sha256 -c); else die1 "neither sha256sum, shasum, nor sha256 found to verify release archive"; fi
           _SHA_LINE="$(sha256_line_for "$BOOTSTRAP_CLEANUP_DIR/SHA256SUMS" "$_ARCH_NAME")"
           [[ -n "$_SHA_LINE" ]] || die1 "SHA256SUMS has no entry for ${_ARCH_NAME}"
           printf '%s\n' "$_SHA_LINE" | (cd "$BOOTSTRAP_CLEANUP_DIR" && "${_SHA_CMD[@]}" >/dev/null) || die1 "SHA-256 verification failed for ${_ARCH_NAME}"

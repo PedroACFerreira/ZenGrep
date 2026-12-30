@@ -93,29 +93,11 @@ use crate::{Error, Match, default_types::DEFAULT_TYPES, pathutil::file_name};
 /// Returns the number of CPUs this process may run on, computed once per
 /// process.
 ///
-/// On Linux this is a single `sched_getaffinity` call; elsewhere (or if that
-/// fails) it falls back to `std::thread::available_parallelism`, which std
-/// recomputes from cgroup files on every call.
+/// Cached once per process via `std::thread::available_parallelism()`, which
+/// honors both `sched_getaffinity` masks and Linux cgroup v1/v2 CPU quotas.
 pub fn available_parallelism() -> usize {
     static CPUS: OnceLock<usize> = OnceLock::new();
     *CPUS.get_or_init(|| {
-        #[cfg(target_os = "linux")]
-        {
-            let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-            let rc = unsafe {
-                libc::sched_getaffinity(
-                    0,
-                    std::mem::size_of::<libc::cpu_set_t>(),
-                    &mut set,
-                )
-            };
-            if rc == 0 {
-                let n = unsafe { libc::CPU_COUNT(&set) };
-                if n > 0 {
-                    return n as usize;
-                }
-            }
-        }
         std::thread::available_parallelism().map_or(1, |n| n.get())
     })
 }

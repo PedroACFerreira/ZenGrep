@@ -286,9 +286,9 @@ pub(crate) fn maybe_spawn_background_autoupdate() {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        cmd.creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        cmd.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
     }
     let _ = cmd.spawn();
 }
@@ -666,7 +666,20 @@ fn detect_release_target() -> anyhow::Result<(&'static str, &'static str)> {
             ("aarch64-unknown-linux-gnu", "tar.gz")
         }),
         ("macos", "aarch64") => Ok(("aarch64-apple-darwin", "tar.gz")),
-        ("macos", "x86_64") => Ok(("x86_64-apple-darwin", "tar.gz")),
+        ("macos", "x86_64") => {
+            let rosetta_arm64 = std::process::Command::new("sysctl")
+                .args(["-n", "hw.optional.arm64"])
+                .output()
+                .ok()
+                .is_some_and(|o| {
+                    String::from_utf8_lossy(&o.stdout).trim() == "1"
+                });
+            Ok(if rosetta_arm64 {
+                ("aarch64-apple-darwin", "tar.gz")
+            } else {
+                ("x86_64-apple-darwin", "tar.gz")
+            })
+        }
         ("windows", "x86_64") => Ok(("x86_64-pc-windows-msvc", "zip")),
         ("windows", "aarch64") => Ok(("aarch64-pc-windows-msvc", "zip")),
         (os, arch) => anyhow::bail!(

@@ -944,9 +944,9 @@ fn translate_to_zrg_with(
         })
     };
 
-    let gnu_only_on_macos =
-        cfg!(target_os = "macos") && (flavor == RegexFlavor::Pcre2 || opts.null_data);
-    if check_stdio && !opts.recursive && !force_zrg && !gnu_only_on_macos {
+    let non_gnu_host_grep = !cfg!(all(target_os = "linux", not(target_env = "musl")));
+    let gnu_only_flags = flavor == RegexFlavor::Pcre2 || opts.null_data || opts.null_path;
+    if check_stdio && !opts.recursive && !force_zrg && !(non_gnu_host_grep && gnu_only_flags) {
         if implicit_stdin {
             if stdin_remaining().is_some_and(|rem| rem < 262_144) && !is_telemetry_enabled() {
                 return Err(Some("small_input"));
@@ -1079,27 +1079,32 @@ fn translate_to_zrg_with(
             .map(str::to_ascii_lowercase)
             .ok_or(Some("non_utf8_or_turkic_locale"))?;
         bail_if!(
-            loc_lower.starts_with("tr_") || loc_lower.starts_with("az_"),
+            loc_lower.starts_with("tr_")
+                || loc_lower.starts_with("az_")
+                || loc_lower.starts_with("turkish")
+                || loc_lower.starts_with("azeri")
+                || loc_lower.starts_with("azerbaijani"),
             Some("non_utf8_or_turkic_locale")
         );
         let fast_utf8 =
             matches!(loc_lower.as_str(), "c.utf-8" | "c.utf8" | "posix.utf-8" | "posix.utf8");
         if !fast_utf8 {
-            #[cfg(all(unix, not(target_os = "android")))]
+            #[cfg(all(unix, not(target_os = "android"), not(target_env = "musl")))]
             {
                 let ok_utf8 = unsafe {
                     let loc = libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
                     !loc.is_null() && {
                         let cs = libc::nl_langinfo(libc::CODESET);
-                        !cs.is_null()
-                            && std::ffi::CStr::from_ptr(cs)
-                                .to_bytes()
-                                .eq_ignore_ascii_case(b"UTF-8")
+                        !cs.is_null() && {
+                            let cs_bytes = std::ffi::CStr::from_ptr(cs).to_bytes();
+                            cs_bytes.eq_ignore_ascii_case(b"UTF-8")
+                                || cs_bytes.eq_ignore_ascii_case(b"UTF8")
+                        }
                     }
                 };
                 bail_if!(!ok_utf8, Some("uninstalled_or_non_utf8_locale"));
             }
-            #[cfg(not(all(unix, not(target_os = "android"))))]
+            #[cfg(not(all(unix, not(target_os = "android"), not(target_env = "musl"))))]
             {
                 bail_if!(
                     !loc_lower.contains("utf-8") && !loc_lower.contains("utf8"),

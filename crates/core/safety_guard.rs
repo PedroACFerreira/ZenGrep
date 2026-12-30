@@ -74,6 +74,7 @@ pub(crate) fn hides_remote_changes(fd: libc::c_int) -> bool {
             | b"ftp"
             | b"9p"
             | b"virtiofs"
+            | b"fskit"
             | b"fusefs"
     ) || fs_name.starts_with(b"osxfuse")
         || fs_name.starts_with(b"macfuse")

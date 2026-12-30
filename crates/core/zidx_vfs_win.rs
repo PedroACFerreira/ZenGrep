@@ -37,13 +37,14 @@ const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_BASIC_INFO_CLASS: i32 = 0;
 const FILE_ATTRIBUTE_TAG_INFO_CLASS: i32 = 9;
+const FILE_ID_INFO_CLASS: i32 = 18;
 const FIND_EX_INFO_BASIC: i32 = 1;
 const FIND_EX_SEARCH_NAME_MATCH: i32 = 0;
 const FIND_FIRST_EX_LARGE_FETCH: u32 = 0x0000_0002;
 const GET_FILE_EX_INFO_STANDARD: i32 = 0;
 const SHARE_ALL: u32 = 0x07; // FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE
 const SHARE_READ_DELETE: u32 = 0x05; // FILE_SHARE_READ | FILE_SHARE_DELETE (blocks concurrent writers during mmap)
-const DETACHED_CREATION_FLAGS: u32 = 0x0800_0008; // CREATE_NO_WINDOW | DETACHED_PROCESS
+const DETACHED_CREATION_FLAGS: u32 = 0x0800_0200; // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
 const WIN_EPOCH_DIFF_100NS: u64 = 116_444_736_000_000_000;
 
 #[inline]
@@ -117,6 +118,14 @@ struct FileAttributeTagInfo {
     reparse_tag: u32,
 }
 const _: () = assert!(std::mem::size_of::<FileAttributeTagInfo>() == 8);
+
+#[repr(C)]
+#[derive(Default)]
+struct FileIdInfo {
+    volume_serial: u64,
+    file_id: [u8; 16],
+}
+const _: () = assert!(std::mem::size_of::<FileIdInfo>() == 24);
 
 #[repr(C)]
 struct Overlapped {
@@ -224,10 +233,16 @@ fn to_wide_with_suffix(p: &Path, suffix: &[u16]) -> Vec<u16> {
             0x5c, 0x5c, 0x3f, 0x5c, 0x55, 0x4e, 0x43, 0x5c,
         ]); // `\\?\UNC\`
         out.extend(raw[2..].iter().map(|&c| if c == 0x2f { 0x5c } else { c }));
+    } else if raw.starts_with(&[0x5c, 0x5c, 0x3f, 0x5c]) {
+        out.extend(raw.into_iter().map(|c| if c == 0x2f { 0x5c } else { c }));
     } else {
         out.extend_from_slice(&raw);
     }
-    out.extend_from_slice(suffix);
+    if out.starts_with(&[0x5c, 0x5c, 0x3f, 0x5c]) {
+        out.extend(suffix.iter().map(|&c| if c == 0x2f { 0x5c } else { c }));
+    } else {
+        out.extend_from_slice(suffix);
+    }
     out.push(0);
     out
 }
@@ -247,6 +262,7 @@ pub(in crate::trigram_index) struct VfsStat {
     atime_nsec: i64,
     size: u64,
     ino: u64,
+    dev_serial: u64,
     attrs: u32,
     multi_hardlink: bool,
     is_link_reparse: bool,
@@ -278,6 +294,7 @@ impl VfsStat {
             atime_nsec,
             size: (size_lo as u64) | ((size_hi as u64) << 32),
             ino: if ino == 0 { 1 } else { ino },
+            dev_serial: 0,
             attrs,
             multi_hardlink,
             is_link_reparse,
@@ -302,10 +319,16 @@ impl VfsStat {
             atime_nsec,
             size: m.len(),
             ino: 1,
+            dev_serial: 0,
             attrs,
             multi_hardlink: false,
             is_link_reparse: m.file_type().is_symlink(),
         }
+    }
+
+    #[inline]
+    pub(in crate::trigram_index) fn dev_serial(self) -> u64 {
+        self.dev_serial
     }
 
     #[inline]
@@ -426,8 +449,34 @@ fn stat_from_raw_handle(
     } else {
         false
     };
-    let raw_ino =
+    let mut raw_ino =
         (u64::from(b.file_index_high) << 32) | u64::from(b.file_index_low);
+    let mut dev_serial = u64::from(b.volume_serial);
+    if raw_ino == 0 {
+        let mut id_info = FileIdInfo::default();
+        if unsafe {
+            GetFileInformationByHandleEx(
+                h,
+                FILE_ID_INFO_CLASS,
+                (&raw mut id_info).cast(),
+                std::mem::size_of::<FileIdInfo>() as u32,
+            )
+        } != 0
+        {
+            let lo =
+                u64::from_le_bytes(id_info.file_id[..8].try_into().unwrap());
+            let hi =
+                u64::from_le_bytes(id_info.file_id[8..].try_into().unwrap());
+            let folded =
+                lo ^ hi.rotate_left(31).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            if folded != 0 {
+                raw_ino = folded;
+            }
+            if id_info.volume_serial != 0 {
+                dev_serial = id_info.volume_serial;
+            }
+        }
+    }
     let multi_hardlink =
         (b.attrs & FILE_ATTRIBUTE_DIRECTORY) == 0 && b.number_of_links > 1;
     let mut basic = FileBasicInfo::default();
@@ -446,7 +495,7 @@ fn stat_from_raw_handle(
     } else {
         b.creation_time
     };
-    Ok(VfsStat::from_parts(
+    let mut st = VfsStat::from_parts(
         b.attrs,
         ctime_ft,
         b.last_access_time,
@@ -456,7 +505,9 @@ fn stat_from_raw_handle(
         raw_ino,
         multi_hardlink,
         is_link_reparse,
-    ))
+    );
+    st.dev_serial = dev_serial;
+    Ok(st)
 }
 
 #[inline]

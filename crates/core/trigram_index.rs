@@ -30,7 +30,10 @@ use crate::{
     search::PatternMatcher,
 };
 
+#[cfg(target_endian = "little")]
 const MAGIC: &[u8; 8] = b"ZRGIDX10";
+#[cfg(target_endian = "big")]
+const MAGIC: &[u8; 8] = b"ZRGIDB10";
 /// `DiskTriEntry::post_len` of a trigram whose posting list was left out because too many chunks
 /// contain it. Readers must treat it as "any chunk may match", never as "no chunk matches".
 const POST_LEN_ELIDED: u32 = u32::MAX;
@@ -215,6 +218,45 @@ impl StatStamp {
 
 #[cfg(unix)]
 #[inline]
+fn stat_mtime_nsec(st: &libc::stat) -> i64 {
+    #[cfg(target_os = "netbsd")]
+    {
+        st.st_mtimensec as i64
+    }
+    #[cfg(not(target_os = "netbsd"))]
+    {
+        st.st_mtime_nsec as i64
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+fn stat_ctime_nsec(st: &libc::stat) -> i64 {
+    #[cfg(target_os = "netbsd")]
+    {
+        st.st_ctimensec as i64
+    }
+    #[cfg(not(target_os = "netbsd"))]
+    {
+        st.st_ctime_nsec as i64
+    }
+}
+
+#[cfg(unix)]
+#[inline]
+fn stat_atime_nsec(st: &libc::stat) -> i64 {
+    #[cfg(target_os = "netbsd")]
+    {
+        st.st_atimensec as i64
+    }
+    #[cfg(not(target_os = "netbsd"))]
+    {
+        st.st_atime_nsec as i64
+    }
+}
+
+#[cfg(unix)]
+#[inline]
 fn libc_times_ino_match(
     st: &libc::stat,
     mtime_sec: i64,
@@ -223,11 +265,11 @@ fn libc_times_ino_match(
     ctime_nsec: i64,
     ino: u64,
 ) -> bool {
-    mtime_sec == i64::from(st.st_mtime)
-        && mtime_nsec == i64::from(st.st_mtime_nsec)
-        && ctime_sec == i64::from(st.st_ctime)
-        && ctime_nsec == i64::from(st.st_ctime_nsec)
-        && ino == u64::from(st.st_ino)
+    mtime_sec == (st.st_mtime as i64)
+        && mtime_nsec == stat_mtime_nsec(st)
+        && ctime_sec == (st.st_ctime as i64)
+        && ctime_nsec == stat_ctime_nsec(st)
+        && ino == (st.st_ino as u64)
 }
 
 /// 136-byte fixed header at byte offset 0 of `.zidx` (`ZRGIDX10`).

@@ -494,7 +494,9 @@ fn corrupt_zidx_recovery_and_cache_lifecycle() {
         .map(|p| fs::read(p).unwrap())
         .max_by_key(|b| b.len())
         .unwrap();
-    assert!(clean.len() > 136 && clean.starts_with(b"ZRGIDX10"));
+    let expected_magic: &[u8] =
+        if cfg!(target_endian = "big") { b"ZRGIDB10" } else { b"ZRGIDX10" };
+    assert!(clean.len() > 136 && clean.starts_with(expected_magic));
 
     let sorted_lines = |b: &[u8]| -> Vec<u8> {
         let mut ls: Vec<&[u8]> =

@@ -321,16 +321,21 @@ $ModeExplicit = $PSBoundParameters.ContainsKey('Mode')
     }
 
     # Puts $Block at the end of a profile in place of the previous one, if any. An empty $Block only
-    # removes that. Bytes are mapped to characters one to one, so any encoding but UTF-16 is kept.
+    # removes that. Bytes are mapped to characters one to one (or UTF-16LE when BOM-prefixed).
     function Edit-Profile([string]$Path, [string]$Block) {
         $text = ''
+        $utf16le = $false
         if (Test-Path -LiteralPath $Path -PathType Leaf) {
             $bytes = [IO.File]::ReadAllBytes($Path)
-            if ($bytes -contains 0) {
+            if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+                $utf16le = $true
+                $text = [Text.UnicodeEncoding]::new($false, $true).GetString($bytes, 2, $bytes.Length - 2)
+            } elseif ($bytes -contains 0) {
                 if ($Block) { Write-Warning "leaving $Path alone, as it is in UTF-16. Add this to it: $Block" }
                 return
+            } else {
+                $text = $Latin1.GetString($bytes)
             }
-            $text = $Latin1.GetString($bytes)
         }
         $pattern = [regex]::Escape($ProfileBegin) + '[\s\S]*?' + [regex]::Escape($ProfileEnd) + '(\r?\n)?'
         $edited = [regex]::Replace($text, $pattern, '')
@@ -349,7 +354,13 @@ $ModeExplicit = $PSBoundParameters.ContainsKey('Mode')
         if (-not $edited -and -not $isLink) { [IO.File]::Delete($Path); return }
         $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $Path))
         # Written in place, as profiles are often links into a folder of dotfiles.
-        [IO.File]::WriteAllBytes($Path, $Latin1.GetBytes($edited))
+        $outBytes = if ($utf16le) {
+            $enc = [Text.UnicodeEncoding]::new($false, $true)
+            $enc.GetPreamble() + $enc.GetBytes($edited)
+        } else {
+            $Latin1.GetBytes($edited)
+        }
+        [IO.File]::WriteAllBytes($Path, $outBytes)
     }
 
     function Install-Completion {
@@ -360,7 +371,7 @@ $ModeExplicit = $PSBoundParameters.ContainsKey('Mode')
             if ($Mode -ne 'zrg-only') { $script = $script.Replace("-CommandName 'zrg' ", "-CommandName 'zrg', 'rg' ") }
             $null = [IO.Directory]::CreateDirectory((Split-Path -Parent $CompletionFile))
             $new = "$CompletionFile.$PID.new"
-            [IO.File]::WriteAllText($new, "$script`r`n")
+            [IO.File]::WriteAllText($new, "$script`r`n", [Text.UTF8Encoding]::new($true))
             Move-IntoPlace $new $CompletionFile
         }
         if (-not (Test-ScriptsAllowed)) {

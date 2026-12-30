@@ -541,16 +541,33 @@ pub(crate) fn resolve_real_grep(prog: &str, self_id: Option<&FileId>) -> Option<
         {
             return Some(pb);
         }
-        // On macOS `/usr/bin/grep` is BSD grep (lacking `-P`, `-z`, etc.), so prefer GNU `ggrep`
-        // or a non-shim `grep` on `PATH` before falling back to `/usr/bin/grep`.
-        #[cfg(target_os = "macos")]
-        for cand in ["/opt/homebrew/bin/ggrep", "/usr/local/bin/ggrep"] {
+        // On macOS and BSDs `/usr/bin/grep` is BSD grep (lacking `-P`, `-z`, etc.), so prefer GNU
+        // `ggrep` or a non-shim `grep` on `PATH` before falling back to `/usr/bin/grep`.
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        for cand in [
+            "/opt/homebrew/bin/ggrep",
+            "/usr/local/bin/ggrep",
+            "/opt/local/bin/ggrep",
+            "/usr/pkg/bin/ggrep",
+        ] {
             let p = Path::new(cand);
             if ok(p) {
                 return Some(p.to_path_buf());
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        )))]
         if let Some(sys) = SYSTEM_GREPS.iter().take(2).map(Path::new).find(|p| ok(p)) {
             return Some(sys.to_path_buf());
         }

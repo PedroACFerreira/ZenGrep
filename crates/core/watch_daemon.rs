@@ -240,7 +240,6 @@ mod imp {
         SockNameBuf(buf)
     }
 
-    #[cfg(target_os = "linux")]
     fn open_dir_fd_nofollow(dir: &Path) -> Option<std::os::fd::OwnedFd> {
         let cdir = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
         let fd = unsafe {
@@ -275,12 +274,53 @@ mod imp {
         #[cfg(target_os = "linux")]
         {
             let dfd = open_dir_fd_nofollow(dir)?;
-            f(Path::new(&format!("/dev/fd/{}/{sock_name}", dfd.as_raw_fd())))
-                .ok()
+            let raw = dfd.as_raw_fd();
+            let dev_fd = PathBuf::from(format!("/dev/fd/{raw}/{sock_name}"));
+            let chosen = if Path::new("/dev/fd").exists() {
+                dev_fd
+            } else {
+                PathBuf::from(format!("/proc/self/fd/{raw}/{sock_name}"))
+            };
+            f(&chosen).ok()
         }
         #[cfg(not(target_os = "linux"))]
         {
-            None
+            let dfd = open_dir_fd_nofollow(dir)?;
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            if unsafe { libc::fstat(dfd.as_raw_fd(), &mut st) } != 0 {
+                return None;
+            }
+            let (dev, ino, uid) =
+                (st.st_dev as u64, st.st_ino as u64, unsafe {
+                    libc::geteuid()
+                });
+            let base = crate::proc_shared::trusted_var_tmp_base();
+            if !crate::proc_shared::lock_down_owned_dir(&base) {
+                return None;
+            }
+            let link_path = base.join(format!("s_{dev:x}_{ino:x}"));
+            let ok_link = fs::metadata(&link_path).is_ok_and(|m| {
+                m.is_dir() && (m.dev(), m.ino(), m.uid()) == (dev, ino, uid)
+            });
+            if !ok_link {
+                let tmp_link = base.join(format!(
+                    "s_{dev:x}_{ino:x}.t{}",
+                    std::process::id()
+                ));
+                let _ = fs::remove_file(&tmp_link);
+                if std::os::unix::fs::symlink(dir, &tmp_link).is_ok() {
+                    let _ = fs::rename(&tmp_link, &link_path);
+                    let _ = fs::remove_file(&tmp_link);
+                }
+            }
+            if !fs::metadata(&link_path).is_ok_and(|m| {
+                m.is_dir() && (m.dev(), m.ino(), m.uid()) == (dev, ino, uid)
+            }) {
+                return None;
+            }
+            let short = link_path.join(sock_name);
+            (short.as_os_str().as_bytes().len() <= SUN_PATH_SAFE_MAX)
+                .then(|| f(&short).ok())?
         }
     }
 
@@ -1366,6 +1406,11 @@ mod imp {
     #[inline]
     pub(super) fn is_ignore_or_git(name: &[u8]) -> bool {
         matches!(name, b".ignore" | b".rgignore" | b".gitignore" | b".git")
+            || (cfg!(target_os = "macos")
+                && (name.eq_ignore_ascii_case(b".ignore")
+                    || name.eq_ignore_ascii_case(b".rgignore")
+                    || name.eq_ignore_ascii_case(b".gitignore")
+                    || name.eq_ignore_ascii_case(b".git")))
     }
 
     pub(super) fn walk_unindexed_tree(
@@ -1879,22 +1924,6 @@ mod imp {
         let sock_name = watch_sock_name(canon_root);
         let tmp_name =
             format!("{}.wt{}", hash_root(canon_root), std::process::id());
-        #[cfg(not(target_os = "linux"))]
-        if cdir.join(&sock_name).as_os_str().as_bytes().len()
-            > SUN_PATH_SAFE_MAX
-            || cdir.join(&tmp_name).as_os_str().as_bytes().len()
-                > SUN_PATH_SAFE_MAX
-        {
-            if let Some(idx) = load_index(canon_root) {
-                record_watch_fail(
-                    &cdir,
-                    canon_root,
-                    idx.hdr.header_checksum,
-                    false,
-                );
-            }
-            return;
-        }
         let Ok(Some(wlock_file)) = zidx_vfs::acquire_or_adopt_flock(
             &watch_lock_path(canon_root),
             false,
