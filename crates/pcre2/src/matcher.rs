@@ -325,8 +325,10 @@ impl RegexMatcherBuilder {
         // is invalid on its own, like `)(`, is accepted. `-x` rejects it.
         let gnu_word = gnu_compat && self.word && !self.whole_line;
         if gnu_compat && !self.fixed_strings && !gnu_word {
+            let mut val_builder = builder.clone();
+            val_builder.jit_if_available(false);
             for p in patterns {
-                builder.build(p.as_ref()).map_err(Error::regex)?;
+                val_builder.build(p.as_ref()).map_err(Error::regex)?;
             }
         }
         let use_ascii_bsd = (self.ascii_bsd || gnu_compat)
@@ -344,13 +346,9 @@ impl RegexMatcherBuilder {
             {
                 let (verbs, body) = split_leading_pcre2_option_verbs(s);
                 hoisted_verbs.push_str(verbs);
-                if gnu_word && patterns.len() == 1 {
-                    pats.push(body.to_owned());
-                } else {
-                    let safe_body =
-                        close_pcre2_subpattern_for_group(body, self.extended);
-                    pats.push(format!("(?:{safe_body})"));
-                }
+                let safe_body =
+                    close_pcre2_subpattern_for_group(body, self.extended);
+                pats.push(format!("(?:{safe_body})"));
             } else if gnu_word && patterns.len() == 1 {
                 // `assemble_alt` supplies the only group GNU puts around it,
                 // so an unterminated `# comment` or `\Q...` inside `(?:PAT)`
@@ -652,7 +650,7 @@ fn inject_notbol_on_caret(pat: &str) -> Option<String> {
                     let start = i;
                     i += 3;
                     while i < b.len() && b[i] != b')' {
-                        i += 1 + usize::from(b[i] == b'\\' && i + 1 < b.len());
+                        i += 1;
                     }
                     i = (i + 1).min(b.len());
                     out.push_str(&pat[start..i]);

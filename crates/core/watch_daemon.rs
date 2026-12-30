@@ -1256,22 +1256,27 @@ mod imp {
                     return Err(true);
                 }
             }
-            for frec in files_in(files, drec).ok_or(true)? {
-                let name = idx.rec_basename_cstr(frec).ok_or(true)?;
-                let st = dfd.stat_entry(name, false);
-                is_dirty |= !st.is_some_and(|st| {
-                    if st.is_symlink() {
-                        (frec.flags & FILE_FLAG_SYMLINK) != 0
-                    } else if st.is_reg() {
-                        (frec.flags & FILE_FLAG_SYMLINK) == 0
-                            && (!st.is_multi_hardlink()
-                                || (frec.flags & FILE_FLAG_MULTI_HARDLINK)
-                                    != 0)
-                            && frec.matches_vfs_file(&st)
-                    } else {
-                        false
+            if !is_dirty {
+                for frec in files_in(files, drec).ok_or(true)? {
+                    let name = idx.rec_basename_cstr(frec).ok_or(true)?;
+                    let st = dfd.stat_entry(name, false);
+                    if !st.is_some_and(|st| {
+                        if st.is_symlink() {
+                            (frec.flags & FILE_FLAG_SYMLINK) != 0
+                        } else if st.is_reg() {
+                            (frec.flags & FILE_FLAG_SYMLINK) == 0
+                                && (!st.is_multi_hardlink()
+                                    || (frec.flags & FILE_FLAG_MULTI_HARDLINK)
+                                        != 0)
+                                && frec.matches_vfs_file(&st)
+                        } else {
+                            false
+                        }
+                    }) {
+                        is_dirty = true;
+                        break;
                     }
-                });
+                }
             }
             if is_dirty {
                 found.dirty.push(di as u32);
@@ -2353,7 +2358,6 @@ mod imp {
         let (num_files, num_words) = (files.len(), files.len().div_ceil(64));
         let identity_chunks = idx.hdr.num_chunks == idx.hdr.num_files
             && (idx.hdr.flags & HDR_FLAG_IDENTITY_CHUNKS) != 0;
-        eval_scratch.trim();
         let eval_res = idx.eval_plan_files_in(
             plan,
             num_files,

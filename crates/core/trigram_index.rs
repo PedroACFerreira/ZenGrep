@@ -1193,6 +1193,14 @@ impl LoadedIndex {
     }
 }
 
+pub(super) fn index_built_within_secs(idx_root: &Path, secs: u64) -> bool {
+    fs::metadata(index_file_path(idx_root))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|el| el.as_secs() < secs)
+}
+
 pub(super) fn should_trigger_async_refresh(
     idx_root: &Path,
     num_files: usize,
@@ -1205,11 +1213,7 @@ pub(super) fn should_trigger_async_refresh(
         return false;
     }
     if dirty_total < (num_files / 32).max(REFRESH_DIRTY_THRESHOLD * 4)
-        && fs::metadata(index_file_path(idx_root))
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|el| el.as_secs() < 30)
+        && index_built_within_secs(idx_root, 30)
     {
         return false;
     }

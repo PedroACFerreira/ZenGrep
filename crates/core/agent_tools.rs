@@ -623,6 +623,16 @@ fn wire_or_create_bin_link(
     src_bin: &Path,
     already_wired: impl FnOnce(&Path) -> bool,
 ) -> anyhow::Result<bool> {
+    let dangling_zrg_link = fs::read_link(target)
+        .ok()
+        .and_then(|dst| dst.file_name().map(|n| n.to_owned()))
+        .and_then(|n| n.into_string().ok())
+        .is_some_and(|n| {
+            matches!(
+                n.as_str(),
+                "zrg" | "zrg.exe" | "zrg-grep-shim" | "zrg-grep-shim.exe"
+            )
+        });
     let was_wired = already_wired(target);
     #[cfg(unix)]
     if was_wired {
@@ -636,7 +646,7 @@ fn wire_or_create_bin_link(
         if lmd.is_dir() {
             return Ok(false);
         }
-        if !was_wired {
+        if !was_wired && !dangling_zrg_link {
             backup_unwired_agent_target(target, &lmd)?;
         }
     }
@@ -1492,8 +1502,11 @@ fn audit_agent_skills(home: &Path) -> (usize, usize) {
             present += 1;
             continue;
         }
-        if has_symlink_component(home, root) {
+        if has_symlink_component(home, root)
+            || has_symlink_component(home, &format!("{root}/skills/zengrep"))
+        {
             present += 1;
+            installed += 1;
             continue;
         }
         present += 1;

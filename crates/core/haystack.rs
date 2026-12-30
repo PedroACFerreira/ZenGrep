@@ -245,8 +245,7 @@ impl Haystack {
     /// following symbolic links.
     fn is_dir(&self) -> bool {
         let Some(ft) = self.dent.file_type() else { return false };
-        ft.is_dir()
-            || (self.dent.path_is_symlink() && self.dent.path().is_dir())
+        ft.is_dir() || (ft.is_symlink() && self.dent.path().is_dir())
     }
 
     /// Returns true if and only if this haystack points to a file.

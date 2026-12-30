@@ -1593,14 +1593,27 @@ pub(super) fn open_indexed_dir_owned(
 
 #[cfg(unix)]
 #[inline]
+pub(super) fn open_indexed_dir_result(
+    idx: &LoadedIndex,
+    root_fd: libc::c_int,
+    drec: &DiskDirRec,
+) -> io::Result<OwnedDirFd> {
+    let drel = idx
+        .str_at(drec.rel_off, drec.rel_len())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    let dir_cstr = dir_rel_cstr(idx, drec)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    open_indexed_dir_owned(root_fd, dir_cstr, drel, drec.is_follow_only())
+}
+
+#[cfg(unix)]
+#[inline]
 pub(super) fn open_indexed_dir_guard(
     idx: &LoadedIndex,
     root_fd: libc::c_int,
     drec: &DiskDirRec,
 ) -> Option<OwnedDirFd> {
-    let drel = idx.str_at(drec.rel_off, drec.rel_len())?;
-    let dir_cstr = dir_rel_cstr(idx, drec)?;
-    open_indexed_dir_owned(root_fd, dir_cstr, drel, drec.is_follow_only()).ok()
+    open_indexed_dir_result(idx, root_fd, drec).ok()
 }
 
 #[cfg(unix)]

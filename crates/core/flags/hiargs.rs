@@ -229,7 +229,9 @@ impl HiArgs {
                 ColorChoice::Never
             }
             ColorChoice::Auto if crate::messages::is_gnu_grep_compat() => {
-                if std::env::var_os("TERM").is_some_and(|t| t == "dumb") {
+                if std::env::var_os("TERM")
+                    .is_none_or(|t| t.is_empty() || t == "dumb")
+                {
                     ColorChoice::Never
                 } else {
                     ColorChoice::Always
@@ -757,11 +759,27 @@ impl HiArgs {
                     return Printer::JSON(self.printer_json(wtr));
                 }
                 SearchMode::Standard => {
-                    return Printer::Standard(self.printer_standard(wtr));
+                    return Printer::Standard(
+                        self.printer_standard(wtr, self.threads == 1),
+                    );
                 }
             }
         };
         Printer::Summary(self.printer_summary(wtr, summary_kind))
+    }
+
+    /// Builds a printer for an execution path known to run on a single thread
+    /// (such as small candidate batches), so file separators are emitted directly
+    /// without allocating a multi-threaded `BufferWriter`.
+    pub(crate) fn printer_single_thread<W: termcolor::WriteColor>(
+        &self,
+        search_mode: SearchMode,
+        wtr: W,
+    ) -> Printer<W> {
+        if !self.quiet && matches!(search_mode, SearchMode::Standard) {
+            return Printer::Standard(self.printer_standard(wtr, true));
+        }
+        self.printer(search_mode, wtr)
     }
 
     /// Builds a JSON printer.
@@ -781,6 +799,7 @@ impl HiArgs {
     fn printer_standard<W: termcolor::WriteColor>(
         &self,
         wtr: W,
+        single_thread: bool,
     ) -> grep::printer::Standard<W> {
         let mut builder = grep::printer::StandardBuilder::new();
         builder
@@ -813,7 +832,7 @@ impl HiArgs {
         // knows whether something has been printed or not. But for the single
         // threaded case, we don't use a buffer writer and thus can let the
         // printer own this.
-        if self.threads == 1
+        if single_thread
             && !(self.null_data && crate::messages::is_gnu_grep_compat())
         {
             builder.separator_search(self.file_separator.clone());

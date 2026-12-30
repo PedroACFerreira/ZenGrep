@@ -295,7 +295,16 @@ mod rpc {
                 return;
             };
             if stem != cur_stem.as_str() && stem.starts_with(root_prefix) {
+                let sock_idle = ent
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age >= Duration::from_secs(60));
                 if let Some(mut stream) = connect_sock_in_dir(&dir, s) {
+                    if !sock_idle {
+                        return;
+                    }
                     let _ = stream
                         .set_write_timeout(Some(Duration::from_millis(25)));
                     let _ = stream
@@ -1093,15 +1102,17 @@ fn collect_dirty_dir_changes(
         };
         in_scope.push(di);
         let dir_recs = idx.dir_files(drec)?;
-        let Some(dfd) = zidx_vfs::open_indexed_dir_guard(idx, root_raw, drec)
-        else {
-            if std::io::Error::last_os_error().kind()
-                != std::io::ErrorKind::NotFound
-            {
-                return None;
+        let dfd = match zidx_vfs::open_indexed_dir_result(idx, root_raw, drec)
+        {
+            Ok(d) => d,
+            Err(err) => {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    return None;
+                }
+                outdated
+                    .extend(drec.first_file..drec.first_file + drec.num_files);
+                continue;
             }
-            outdated.extend(drec.first_file..drec.first_file + drec.num_files);
-            continue;
         };
         if dir_gained_ignore_or_git(
             qsc.idx_root,

@@ -302,17 +302,22 @@ pub(super) fn inspect_repo_symlinks(
         let parent_rel =
             top_sym.rsplit_once('/').map_or("", |(p, _)| p).to_owned();
         let acc = per_parent.entry(parent_rel).or_default();
+        let Some(ft) = dent.file_type() else { continue };
+        let can_skip_dir = ft.is_dir() || rel_s != top_sym.as_str();
         if acc.had_err || acc.exceeded_cap {
-            walk.skip_current_dir();
+            if can_skip_dir {
+                walk.skip_current_dir();
+            }
             continue;
         }
-        let Some(ft) = dent.file_type() else { continue };
         let Ok(stamp) = StatStamp::from_path(dent.path(), true) else {
             acc.had_err = true;
             aborted_parents += 1;
             aborted_syms.lock().unwrap().insert(top_sym);
             has_aborted.store(true, Ordering::Relaxed);
-            walk.skip_current_dir();
+            if can_skip_dir {
+                walk.skip_current_dir();
+            }
             if aborted_parents >= sym_parents_arc.len() {
                 break;
             }
@@ -332,7 +337,9 @@ pub(super) fn inspect_repo_symlinks(
                 aborted_parents += 1;
                 aborted_syms.lock().unwrap().insert(top_sym);
                 has_aborted.store(true, Ordering::Relaxed);
-                walk.skip_current_dir();
+                if can_skip_dir {
+                    walk.skip_current_dir();
+                }
                 if aborted_parents >= sym_parents_arc.len() {
                     break;
                 }
@@ -972,14 +979,11 @@ pub(super) fn execute_candidate_search(
     let started_at = Instant::now();
     let heavy_small_batch = display_paths.len() >= 2
         && display_paths.len() <= 24
-        && !args.has_file_separator()
         && args.threads() > 1
         && candidates_exceed_byte_floor(display_paths, 512 * 1024);
     let single_thread = display_paths.is_empty()
         || args.threads() == 1
-        || (display_paths.len() <= 24
-            && !heavy_small_batch
-            && (!args.has_file_separator() || display_paths.len() == 1));
+        || (display_paths.len() <= 24 && !heavy_small_batch);
     if single_thread {
         let mut matched = false;
         let mut stats = args.stats();
@@ -989,7 +993,7 @@ pub(super) fn execute_candidate_search(
         let mut worker = args.search_worker(
             matcher,
             args.searcher()?,
-            args.printer(mode, args.stdout()),
+            args.printer_single_thread(mode, args.stdout()),
         )?;
         for &(ref path, ref nofollow_target, is_explicit) in display_paths {
             let Some(hit) = search_candidate_entry(

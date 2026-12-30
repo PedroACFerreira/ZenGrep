@@ -4,7 +4,9 @@ use std::{
     fs::{self, FileType, Metadata},
     io,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering as AtomicOrdering},
+    sync::atomic::{
+        AtomicBool, AtomicU64, AtomicUsize, Ordering as AtomicOrdering,
+    },
     sync::{Arc, OnceLock},
 };
 
@@ -1651,6 +1653,7 @@ impl WalkParallel {
         // Create the workers and then wait for them to finish.
         let quit_now = Arc::new(AtomicBool::new(false));
         let active_workers = Arc::new(AtomicUsize::new(threads));
+        let parked_mask = Arc::new(AtomicU64::new(0));
         let parkers: Arc<OnceLock<Box<[std::thread::Thread]>>> =
             Arc::new(OnceLock::new());
         let stacks = Stack::new_for_each_thread(threads, stack);
@@ -1665,6 +1668,7 @@ impl WalkParallel {
                 stack,
                 quit_now: quit_now.clone(),
                 active_workers: active_workers.clone(),
+                parked_mask: parked_mask.clone(),
                 num_workers: threads,
                 parkers: parkers.clone(),
                 max_depth: self.max_depth,
@@ -1954,6 +1958,8 @@ struct Worker<'s> {
     quit_now: Arc<AtomicBool>,
     /// The number of currently active workers.
     active_workers: Arc<AtomicUsize>,
+    /// Bitmask of parked workers (`idx < 64`) for targeted zero-polling wakeups.
+    parked_mask: Arc<AtomicU64>,
     /// Total worker count in this walk pool.
     num_workers: usize,
     /// Thread handles for waking parked workers without 1ms polling sleeps.
@@ -2269,18 +2275,36 @@ impl<'s> Worker<'s> {
                     // Wait for next `Work` or `Quit` message via futex park,
                     // always reactivating BEFORE `recv()` so no deactivated
                     // worker can ever hold an in-flight stolen item.
+                    let idx = self.stack.index;
+                    let bit = if idx < 64 { 1u64 << idx } else { 0 };
                     loop {
+                        if bit != 0 {
+                            self.parked_mask
+                                .fetch_or(bit, AtomicOrdering::SeqCst);
+                        }
                         if self.is_quit_now() {
+                            if bit != 0 {
+                                self.parked_mask
+                                    .fetch_and(!bit, AtomicOrdering::Relaxed);
+                            }
                             return None;
                         }
                         if self.stack.has_work() {
+                            if bit != 0 {
+                                self.parked_mask
+                                    .fetch_and(!bit, AtomicOrdering::Relaxed);
+                            }
                             self.activate_worker();
                             value = self.recv();
                             break;
                         }
-                        std::thread::park_timeout(
-                            std::time::Duration::from_millis(1),
-                        );
+                        if bit != 0 && self.parkers.get().is_some() {
+                            std::thread::park();
+                        } else {
+                            std::thread::park_timeout(
+                                std::time::Duration::from_millis(1),
+                            );
+                        }
                     }
                 }
             }
@@ -2288,6 +2312,7 @@ impl<'s> Worker<'s> {
     }
 
     fn unpark_all(&self) {
+        self.parked_mask.store(0, AtomicOrdering::SeqCst);
         if let Some(thrs) = self.parkers.get() {
             for (idx, t) in thrs.iter().enumerate() {
                 if idx != self.stack.index {
@@ -2301,7 +2326,22 @@ impl<'s> Worker<'s> {
     fn maybe_wake_idle(&self) {
         if self.active_workers.load(AtomicOrdering::SeqCst) < self.num_workers
         {
-            self.unpark_all();
+            if self.num_workers <= 64
+                && let Some(thrs) = self.parkers.get()
+            {
+                let mut mask =
+                    self.parked_mask.swap(0, AtomicOrdering::SeqCst);
+                mask &= !(1u64 << self.stack.index);
+                while mask != 0 {
+                    let idx = mask.trailing_zeros() as usize;
+                    if let Some(t) = thrs.get(idx) {
+                        t.unpark();
+                    }
+                    mask &= mask - 1;
+                }
+            } else {
+                self.unpark_all();
+            }
         }
     }
 

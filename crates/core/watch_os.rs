@@ -371,6 +371,9 @@ impl OsRepoWatch {
             }
             return;
         };
+        if *inv {
+            return;
+        }
         let dir_ev = |b: u32| (mask & libc::IN_ISDIR) != 0 && (mask & b) != 0;
         let mut hl = false;
         if (mask & libc::IN_ISDIR) == 0 {

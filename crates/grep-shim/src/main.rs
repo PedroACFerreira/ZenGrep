@@ -1083,9 +1083,7 @@ fn translate_to_zrg_with(
             Some("non_utf8_or_turkic_locale")
         );
         let fast_utf8 =
-            matches!(loc_lower.as_str(), "c.utf-8" | "c.utf8" | "posix.utf-8" | "posix.utf8")
-                || loc_lower.ends_with(".utf-8")
-                || loc_lower.ends_with(".utf8");
+            matches!(loc_lower.as_str(), "c.utf-8" | "c.utf8" | "posix.utf-8" | "posix.utf8");
         if !fast_utf8 {
             #[cfg(all(unix, not(target_os = "android")))]
             {

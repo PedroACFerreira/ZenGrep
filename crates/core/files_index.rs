@@ -19,10 +19,11 @@ use super::{
     HiArgs, IndexMode, IndexTarget, LoadedIndex, OwnedDirFd, QueryScope,
     RawRootDir, RootDirHandle, build_index_for_root_opts,
     dir_has_untracked_ignore_or_nested_git, dir_rel_cstr,
-    for_each_dot_git_supplement, promote_to_enclosing_git_root,
-    read_exact_at_file, rel_within_sub, resolve_and_gate_root_scope,
-    resolve_index_for_target_cached, root_dir_stat_is_rx,
-    should_trigger_async_refresh, spawn_background_index_build, stat_root_dir,
+    for_each_dot_git_supplement, index_built_within_secs,
+    promote_to_enclosing_git_root, read_exact_at_file, rel_within_sub,
+    resolve_and_gate_root_scope, resolve_index_for_target_cached,
+    root_dir_stat_is_rx, should_trigger_async_refresh,
+    spawn_background_index_build, stat_root_dir,
     zidx_scope::{
         ScopedTargetIndex, dir_allowed_by_globs, is_rel_or_descendant,
         truncate_path,
@@ -932,8 +933,8 @@ fn execute_verified_files_root(
         ) else {
             return Ok(None);
         };
-        if vr.saw_deleted_entry
-            || delta.saw_new_subdir
+        if ((vr.saw_deleted_entry || delta.saw_new_subdir)
+            && !index_built_within_secs(&vr.scoped.idx_root, 30))
             || should_trigger_async_refresh(
                 &vr.scoped.idx_root,
                 num_files,
@@ -943,7 +944,9 @@ fn execute_verified_files_root(
         {
             spawn_background_index_build(&vr.scoped.idx_root);
         }
-    } else if vr.saw_deleted_entry {
+    } else if vr.saw_deleted_entry
+        && !index_built_within_secs(&vr.scoped.idx_root, 30)
+    {
         spawn_background_index_build(&vr.scoped.idx_root);
     }
 
@@ -1831,7 +1834,7 @@ fn execute_compact_time_sort_root(
         });
     let mut disp_buf = PathBuf::with_capacity(192);
     let mut last_emit = Ok(true);
-    let max_threads = args.threads().min(16);
+    let max_threads = args.intra_file_threads().min(16);
     let visited = visit_files_by_time(
         idx,
         root_raw,

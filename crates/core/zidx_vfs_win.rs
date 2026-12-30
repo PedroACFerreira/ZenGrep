@@ -831,14 +831,26 @@ pub(in crate::trigram_index) fn open_indexed_dir_owned(
 }
 
 #[inline]
+pub(in crate::trigram_index) fn open_indexed_dir_result(
+    idx: &LoadedIndex,
+    root: RawRootDir<'_>,
+    drec: &DiskDirRec,
+) -> io::Result<OwnedDirFd> {
+    let drel = idx
+        .str_at(drec.rel_off, drec.rel_len())
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    let dir_cstr = super::dir_rel_cstr(idx, drec)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    open_indexed_dir_owned(root, dir_cstr, drel, drec.is_follow_only())
+}
+
+#[inline]
 pub(in crate::trigram_index) fn open_indexed_dir_guard(
     idx: &LoadedIndex,
     root: RawRootDir<'_>,
     drec: &DiskDirRec,
 ) -> Option<OwnedDirFd> {
-    let drel = idx.str_at(drec.rel_off, drec.rel_len())?;
-    let dir_cstr = super::dir_rel_cstr(idx, drec)?;
-    open_indexed_dir_owned(root, dir_cstr, drel, drec.is_follow_only()).ok()
+    open_indexed_dir_result(idx, root, drec).ok()
 }
 
 /// Per-worker directory handle cache querying live MFT metadata per file (`GetFileInformationByHandle`).

@@ -1941,13 +1941,14 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
         &["-P", r"foo[\t- ]bar", "ctx_prec.txt"][..],
         &["-P", r"[\t-~]+", "ctx_prec.txt"][..],
     ] {
+        let force = !args.contains(&"-P") || cfg!(feature = "pcre2");
         assert_same(
             &run_prog_lc(
                 &lay.grep,
                 Some(dir.path()),
                 &lay.path,
                 "C.UTF-8",
-                true,
+                force,
                 args,
             ),
             &run_prog_lc(
@@ -1962,4 +1963,51 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
             &format!("w17 parity {args:?}"),
         );
     }
+
+    // Wave 18 parity: uninstalled `*.UTF-8` locale fallback + PCRE2 `(?#\)` comment caret on invalid UTF-8.
+    let utf8_file = dir.path().join("cafe.txt");
+    fs::write(&utf8_file, "caf\u{00e9}\n").unwrap();
+    assert_same(
+        &run_prog_lc(
+            &lay.grep,
+            Some(dir.path()),
+            &lay.path,
+            "xx_YY.UTF-8",
+            false,
+            &["-c", "^....$", "cafe.txt"],
+        ),
+        &run_prog_lc(
+            &lay.sys,
+            Some(dir.path()),
+            &lay.path,
+            "xx_YY.UTF-8",
+            false,
+            &["-c", "^....$", "cafe.txt"],
+        ),
+        true,
+        "w18 uninstalled *.UTF-8 locale fallback",
+    );
+    let bad_utf8 = dir.path().join("bad_utf8_caret.bin");
+    fs::write(&bad_utf8, b"\xfffoo\n").unwrap();
+    let force_pcre = cfg!(feature = "pcre2");
+    assert_same(
+        &run_prog_lc(
+            &lay.grep,
+            Some(dir.path()),
+            &lay.path,
+            "C.UTF-8",
+            force_pcre,
+            &["-a", "-P", r"(?#\)^foo", "bad_utf8_caret.bin"],
+        ),
+        &run_prog_lc(
+            &lay.sys,
+            Some(dir.path()),
+            &lay.path,
+            "C.UTF-8",
+            false,
+            &["-a", "-P", r"(?#\)^foo", "bad_utf8_caret.bin"],
+        ),
+        true,
+        "w18 pcre2 comment caret after invalid utf-8",
+    );
 }
