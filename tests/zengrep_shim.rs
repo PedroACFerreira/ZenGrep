@@ -1679,19 +1679,47 @@ fn shim_force_zrg_probe_cache_and_small_file_delegation() {
         (Some(0), &b"abab\n"[..])
     );
 
-    let mut pipe_q_ch = Command::new(broken_zrg_dir.join("grep"))
+    // Piped `-q` and `-l` now stream in-process (`Done(0)`) even while the pipe writer stays open and `zrg` is broken!
+    for (flag, expected_out) in
+        [("-q", &b""[..]), ("-l", &b"(standard input)\n"[..])]
+    {
+        let mut early_ch = Command::new(broken_zrg_dir.join("grep"))
+            .current_dir(dir.path())
+            .env("PATH", lay.sys.parent().unwrap())
+            .env("ZRG_CACHE_DIR", &pcache)
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args([flag, "abab"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut hold_open = early_ch.stdin.take().unwrap();
+        hold_open.write_all(b"abab\n").unwrap();
+        hold_open.flush().unwrap();
+        // Wait BEFORE dropping `hold_open` to prove `grep -q` / `grep -l` exits immediately without waiting for pipe EOF!
+        let st = early_ch.wait().unwrap();
+        assert_eq!(st.code(), Some(0), "streaming piped {flag} failed");
+        drop(hold_open);
+        let mut out_bytes = Vec::new();
+        early_ch.stdout.take().unwrap().read_to_end(&mut out_bytes).unwrap();
+        assert_eq!(&out_bytes[..], expected_out);
+    }
+
+    // `-m1` (without `-a`) on piped stdin still delegates to `zrg` (`exit 77` on broken `zrg`) for binary-notice parity.
+    let mut pipe_m1_ch = Command::new(broken_zrg_dir.join("grep"))
         .current_dir(dir.path())
         .env("PATH", lay.sys.parent().unwrap())
         .env("ZRG_CACHE_DIR", &pcache)
         .env("ZRG_TELEMETRY", "0")
         .env("LC_ALL", "C.UTF-8")
-        .args(["-q", "abab"])
+        .args(["-m1", "abab"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
-    pipe_q_ch.stdin.take().unwrap().write_all(b"abab\n").unwrap();
-    assert_eq!(pipe_q_ch.wait().unwrap().code(), Some(77));
+    pipe_m1_ch.stdin.take().unwrap().write_all(b"abab\n").unwrap();
+    assert_eq!(pipe_m1_ch.wait().unwrap().code(), Some(77));
 
     // 4. Explicit large-file `-I` (`--binary-files=without-match`) accelerates via `zrg`.
     #[cfg(feature = "pcre2")]
@@ -2575,4 +2603,138 @@ fn shim_wave2_zero_handoff_ere_null_data_stdin_pat_and_inproc() {
         false,
         "big piped stdin ForwardStdin handoff",
     );
+}
+
+#[test]
+fn round1_bracket_collating_and_inproc_word_recursive_parity() {
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_round1_parity");
+    let Some(lay) = layout(&dir) else { return };
+
+    let f1 = dir.path().join("f1.txt");
+    let f2 = dir.path().join("f2.txt");
+    fs::write(
+        &f1,
+        "foobar foo\n-foo-\nfoo_bar\nbar\na.b_c-d\na:b/c\na=b+c\ncafé\n",
+    )
+    .unwrap();
+    fs::write(&f2, "only_f2 foo\n::\n").unwrap();
+
+    // 1. Outer `[._-]`, `[:/]`, `[::]`, `[=+-]`, `[.a.]`, `[=a=]` and inner `[[.a.]]`, `[[.a.]-[.c.]]`, C-locale `[[=a=]]`
+    // accelerate natively (`ZRG_REAL_GREP=/bin/false`) with exact GNU grep parity!
+    let native_pats = [
+        ("C.UTF-8", "-E", "[._-]+"),
+        ("C.UTF-8", "-E", "[:/]+"),
+        ("C.UTF-8", "-E", "[::]+"),
+        ("C.UTF-8", "-E", "[=+-]+"),
+        ("C.UTF-8", "-E", "[.a.]"),
+        ("C.UTF-8", "-E", "[=a=]"),
+        ("C.UTF-8", "-E", "[[.a.]]"),
+        ("C.UTF-8", "-E", "[[.a.]-[.c.]]"),
+        ("C", "-E", "[[=a=]]"),
+        ("C.UTF-8", "-G", "[._-]"),
+    ];
+    for (loc, fl, pat) in native_pats {
+        let got = Command::new(&lay.grep)
+            .current_dir(dir.path())
+            .env("PATH", &lay.path)
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", loc)
+            .args([fl, pat, "f1.txt", "f2.txt"])
+            .output()
+            .unwrap();
+        let exp = Command::new(&lay.sys)
+            .current_dir(dir.path())
+            .env("LC_ALL", loc)
+            .args([fl, pat, "f1.txt", "f2.txt"])
+            .output()
+            .unwrap();
+        assert_eq!(got.status.code(), exp.status.code(), "{loc} {fl} {pat}");
+        assert_eq!(got.stdout, exp.stdout, "stdout {loc} {fl} {pat}");
+    }
+
+    // Invalid outer `[:a:]` and `[:a:b:]` still exit 2 cleanly via GNU grep diagnostic parity:
+    for bad in ["[:a:]", "[:a:b:]"] {
+        let got = Command::new(&lay.grep)
+            .current_dir(dir.path())
+            .env("PATH", &lay.path)
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args(["-E", bad, "f1.txt"])
+            .output()
+            .unwrap();
+        let exp = Command::new(&lay.sys)
+            .current_dir(dir.path())
+            .env("LC_ALL", "C.UTF-8")
+            .args(["-E", bad, "f1.txt"])
+            .output()
+            .unwrap();
+        assert_eq!(got.status.code(), Some(2));
+        assert_eq!(got.status.code(), exp.status.code());
+    }
+
+    // 2. `inproc` `-w` (`foobar foo`, `-foo-`, `^foo`, `bar$`) and `-rn` on 1 and 2 regular files
+    // succeed even when `zrg` is broken, and non-ASCII UTF-8 `-w` falls back cleanly to working `zrg`!
+    let broken_dir = dir.path().join("broken_zrg");
+    fs::create_dir_all(&broken_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::os::unix::fs::symlink(&lay.grep, broken_dir.join("grep"))
+            .unwrap();
+        let fake = broken_dir.join("zrg");
+        fs::write(&fake, "#!/bin/sh\nexit 88\n").unwrap();
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let ascii_f = dir.path().join("ascii_only.txt");
+    fs::write(&ascii_f, "foobar foo\n-foo-\nfoo_bar\nfoo\nbar\n").unwrap();
+
+    for args in [
+        &["-w", "foo", "ascii_only.txt"][..],
+        &["-wi", "FOO", "ascii_only.txt"][..],
+        &["-w", "^foo", "ascii_only.txt"][..],
+        &["-w", "foo$", "ascii_only.txt"][..],
+        &["-rn", "foo", "ascii_only.txt"][..],
+        &["-rn", "foo", "ascii_only.txt", "f2.txt"][..],
+    ] {
+        let got = Command::new(broken_dir.join("grep"))
+            .current_dir(dir.path())
+            .env("PATH", lay.sys.parent().unwrap())
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap();
+        let exp = Command::new(&lay.sys)
+            .current_dir(dir.path())
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(got.status.code(), exp.status.code(), "inproc {args:?}");
+        assert_eq!(got.stdout, exp.stdout, "inproc stdout {args:?}");
+    }
+
+    // Non-ASCII UTF-8 input with `-w` (`café` vs `caf`) falls back cleanly to `zrg` for Unicode word boundaries:
+    let utf8_got = Command::new(&lay.grep)
+        .current_dir(dir.path())
+        .env("PATH", &lay.path)
+        .env("ZRG_REAL_GREP", "/bin/false")
+        .env("ZRG_TELEMETRY", "0")
+        .env("LC_ALL", "C.UTF-8")
+        .args(["-w", "caf", "f1.txt"])
+        .output()
+        .unwrap();
+    let utf8_exp = Command::new(&lay.sys)
+        .current_dir(dir.path())
+        .env("LC_ALL", "C.UTF-8")
+        .args(["-w", "caf", "f1.txt"])
+        .output()
+        .unwrap();
+    assert_eq!(utf8_got.status.code(), utf8_exp.status.code());
+    assert_eq!(utf8_got.stdout, utf8_exp.stdout);
 }

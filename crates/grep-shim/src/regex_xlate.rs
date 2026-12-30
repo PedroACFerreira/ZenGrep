@@ -240,11 +240,11 @@ fn copy_bracket_expr(
         Atom,
     }
 
-    if matches!(pat.as_bytes().get(start + 1), Some(b':' | b'.' | b'=')) {
-        return None;
-    }
     let end = find_bracket_close(pat, start, false)?;
     let (mut body, mut state) = (&pat[start + 1..end - 1], State::Start);
+    if body.len() >= 3 && body.starts_with(':') && body.ends_with(':') {
+        return None;
+    }
     let negated = body.starts_with('^');
     let non_ascii = !body.is_ascii();
     let (from, mut has_range, mut only_digit_ranges) = (out.len(), false, true);
@@ -260,8 +260,63 @@ fn copy_bracket_expr(
         body = r;
     }
     while !body.is_empty() {
-        if body.starts_with("[.") || body.starts_with("[=") {
-            return None;
+        if let Some(after) = body.strip_prefix("[.") {
+            let (elem, rest) = after.split_once(".]")?;
+            if elem.len() != 1 || !elem.is_ascii() {
+                return None;
+            }
+            let c = elem.as_bytes()[0] as char;
+            body = rest;
+            if let State::Dash(s) = state {
+                if !s.is_ascii()
+                    || s > c
+                    || (icase && s.to_ascii_uppercase() > c.to_ascii_uppercase())
+                {
+                    return None;
+                }
+                if !allow_ranges {
+                    let is_digit = s.is_ascii_digit() && c.is_ascii_digit();
+                    let intra_alpha = (s.is_ascii_lowercase() && c.is_ascii_lowercase())
+                        || (s.is_ascii_uppercase() && c.is_ascii_uppercase());
+                    if !(is_digit || intra_alpha) {
+                        if cfg!(all(unix, not(target_os = "illumos"), not(target_os = "solaris"))) {
+                            has_cross_range = true;
+                        } else {
+                            return None;
+                        }
+                    } else if negated || !is_digit {
+                        if cfg!(not(unix)) {
+                            return None;
+                        }
+                        has_locale = true;
+                    }
+                }
+                only_digit_ranges &= s.is_ascii_digit() && c.is_ascii_digit();
+                state = State::Atom;
+            } else {
+                state = State::Single(c);
+            }
+            if matches!(c, '[' | '\\' | '&' | '~' | '-') {
+                out.push('\\');
+            }
+            out.push(c);
+            continue;
+        }
+        if let Some(after) = body.strip_prefix("[=") {
+            if !allow_classes || matches!(state, State::Dash(_)) {
+                return None;
+            }
+            let (elem, rest) = after.split_once("=]")?;
+            if elem.len() != 1 || !elem.is_ascii() || (rest.starts_with('-') && rest.len() > 1) {
+                return None;
+            }
+            let c = elem.as_bytes()[0] as char;
+            if matches!(c, '[' | '\\' | '&' | '~' | '-') {
+                out.push('\\');
+            }
+            out.push(c);
+            (state, body) = (State::Atom, rest);
+            continue;
         }
         if let Some(after) = body.strip_prefix("[:") {
             let (cls, rest) = after.split_once(":]")?;
@@ -875,16 +930,19 @@ pub(crate) fn posix_to_rust_regex(
 }
 
 pub(crate) fn pattern_may_match_empty(pat: &str) -> bool {
-    const EMPTY_TOKENS: &[&str] = &[
+    const PAT_EMPTY_TOKENS: &[&str] = &[
         "{0", "{,", r"\{0", r"\{,", "()", r"\(\)", r"\b", r"\B", r"\<", r"\>", "[[:<:]]",
         "[[:>:]]", r"\`", r"\'", r"\A", r"\Z", r"\z", r"\G", r"\K", r"\Q", "(?=", "(?!", "(?<=",
         "(?<!", r"\|", "(|", "|)", "||",
     ];
-    pat.is_empty()
-        || pat.starts_with('|')
-        || pat.ends_with('|')
-        || pat.contains(['*', '?', '^', '$'])
-        || EMPTY_TOKENS.iter().any(|tok| pat.contains(tok))
+    if pat.is_empty() || PAT_EMPTY_TOKENS.iter().any(|tok| pat.contains(tok)) {
+        return true;
+    }
+    pat.split('|').any(|b| {
+        b.trim_matches(['^', '$']).is_empty()
+            || b.contains(['*', '?'])
+            || (b.contains(['(', ')']) && b.contains(['^', '$']))
+    })
 }
 
 fn fold_ascii_bracket_body(body: &str) -> Option<String> {

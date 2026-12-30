@@ -974,6 +974,7 @@ struct InprocPlan {
     ignore_case: bool,
     invert_match: bool,
     line_regexp: bool,
+    word_regexp: bool,
     count_only: bool,
     files_with_matches: bool,
     quiet: bool,
@@ -1940,12 +1941,10 @@ fn build_inproc_plan(
 ) -> Option<InprocPlan> {
     if force_zrg
         || !check_stdio
-        || opts.recursive
         || has_context
         || tty_auto_color
         || opts.color_when.as_deref() == Some("always")
         || opts.only_matching
-        || opts.word_regexp
         || opts.files_without_match
         || opts.null_data
         || (opts.null_path && !opts.files_with_matches)
@@ -1962,9 +1961,13 @@ fn build_inproc_plan(
         }
         push_inproc_pattern(p, flavor, opts.ignore_case, &mut lit_pats)?;
     }
+    let max_count = match opts.max_count.as_deref() {
+        Some(s) => Some(s.parse::<u64>().ok().filter(|&v| v > 0)?),
+        None => None,
+    };
     let limit: u64 = if !opts.ignore_case { 524_288 } else { 262_144 };
     let stdin_mode = if paths.len() == 1 && paths[0] == "-" {
-        if !opts.stdin_pat_indices.is_empty() {
+        if opts.recursive || !opts.stdin_pat_indices.is_empty() {
             return None;
         }
         if let Some(rem) = stdin_rem {
@@ -1973,9 +1976,10 @@ fn build_inproc_plan(
             }
             StdinMode::Seekable
         } else if !opts.line_buffered
-            && !opts.quiet
-            && !opts.files_with_matches
-            && opts.max_count.is_none()
+            && (opts.binary_handling == BinaryHandling::Text
+                || (max_count.is_none()
+                    && (opts.binary_handling != BinaryHandling::WithoutMatch
+                        || (!opts.quiet && !opts.files_with_matches))))
         {
             StdinMode::Piped
         } else {
@@ -2002,10 +2006,6 @@ fn build_inproc_plan(
     } else {
         return None;
     };
-    let max_count = match opts.max_count.as_deref() {
-        Some(s) => Some(s.parse::<u64>().ok()?),
-        None => None,
-    };
     Some(InprocPlan {
         patterns: lit_pats,
         paths: paths.to_vec(),
@@ -2013,6 +2013,7 @@ fn build_inproc_plan(
         ignore_case: opts.ignore_case,
         invert_match: opts.invert_match,
         line_regexp: opts.line_regexp,
+        word_regexp: opts.word_regexp,
         count_only: opts.count_only,
         files_with_matches: opts.files_with_matches,
         quiet: opts.quiet,
@@ -2028,7 +2029,20 @@ fn build_inproc_plan(
 
 #[cfg(unix)]
 #[inline]
-fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {
+fn is_ascii_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[cfg(unix)]
+#[inline]
+fn has_word_bounds(line: &[u8], idx: usize, end: usize) -> bool {
+    (idx == 0 || !is_ascii_word_byte(line[idx - 1]))
+        && (end == line.len() || !is_ascii_word_byte(line[end]))
+}
+
+#[cfg(unix)]
+#[inline]
+fn contains_subslice_word(hay: &[u8], needle: &[u8], word: bool) -> bool {
     let n = needle.len();
     if n > hay.len() {
         return false;
@@ -2039,7 +2053,10 @@ fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {
     let mut pos = 0;
     while let Some(rel) = hay[pos..=end].iter().position(|&b| b == first) {
         let idx = pos + rel;
-        if hay[idx + n - 1] == last && hay[idx + 1..idx + n - 1] == needle[1..n - 1] {
+        if hay[idx + n - 1] == last
+            && hay[idx + 1..idx + n - 1] == needle[1..n - 1]
+            && (!word || has_word_bounds(hay, idx, idx + n))
+        {
             return true;
         }
         pos = idx + 1;
@@ -2049,7 +2066,7 @@ fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {
 
 #[cfg(unix)]
 #[inline]
-fn contains_subslice_icase(hay: &[u8], needle_lower: &[u8]) -> bool {
+fn contains_subslice_icase_word(hay: &[u8], needle_lower: &[u8], word: bool) -> bool {
     let n = needle_lower.len();
     if n > hay.len() {
         return false;
@@ -2063,6 +2080,7 @@ fn contains_subslice_icase(hay: &[u8], needle_lower: &[u8]) -> bool {
         let idx = pos + rel;
         if hay[idx + n - 1].to_ascii_lowercase() == last_lo
             && hay[idx + 1..idx + n - 1].eq_ignore_ascii_case(&needle_lower[1..n - 1])
+            && (!word || has_word_bounds(hay, idx, idx + n))
         {
             return true;
         }
@@ -2095,7 +2113,13 @@ enum InprocOutcome {
 
 #[cfg(unix)]
 #[inline]
-fn match_inproc_pat(line: &[u8], pat: &InprocPat, line_regexp: bool, ignore_case: bool) -> bool {
+fn match_inproc_pat(
+    line: &[u8],
+    pat: &InprocPat,
+    line_regexp: bool,
+    word_regexp: bool,
+    ignore_case: bool,
+) -> bool {
     let n = pat.bytes.len();
     if line_regexp || (pat.anchor_start && pat.anchor_end) {
         return if ignore_case {
@@ -2108,30 +2132,52 @@ fn match_inproc_pat(line: &[u8], pat: &InprocPat, line_regexp: bool, ignore_case
         return false;
     }
     if pat.anchor_start {
-        return if ignore_case {
+        let eq = if ignore_case {
             line[..n].eq_ignore_ascii_case(&pat.bytes)
         } else {
             &line[..n] == pat.bytes.as_slice()
         };
+        return eq && (!word_regexp || has_word_bounds(line, 0, n));
     }
     if pat.anchor_end {
-        let tail = &line[line.len() - n..];
-        return if ignore_case {
+        let idx = line.len() - n;
+        let tail = &line[idx..];
+        let eq = if ignore_case {
             tail.eq_ignore_ascii_case(&pat.bytes)
         } else {
             tail == pat.bytes.as_slice()
         };
+        return eq && (!word_regexp || has_word_bounds(line, idx, line.len()));
     }
     if ignore_case {
-        contains_subslice_icase(line, &pat.bytes)
+        contains_subslice_icase_word(line, &pat.bytes, word_regexp)
     } else {
-        contains_subslice(line, &pat.bytes)
+        contains_subslice_word(line, &pat.bytes, word_regexp)
     }
 }
 
 #[cfg(unix)]
 fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome {
     let t0 = is_telemetry_enabled().then(Instant::now);
+    let abort_write = |err: std::io::Error| -> ! {
+        let msg = err.to_string();
+        report(format_args!(
+            "{}: write error: {}",
+            argv0.to_string_lossy(),
+            strip_os_error_suffix(&msg)
+        ));
+        std::process::exit(2);
+    };
+    let arm_sigpipe = || {
+        let flags = PRE_RT_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+        unsafe {
+            libc::signal(
+                libc::SIGPIPE,
+                if (flags & 0b001) != 0 { libc::SIG_IGN } else { libc::SIG_DFL },
+            );
+        }
+    };
+
     let mut inputs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(plan.paths.len());
     match plan.stdin_mode {
         StdinMode::Seekable => {
@@ -2143,6 +2189,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
             let read_ok = std::io::stdin().lock().take(262_145).read_to_end(&mut buf).is_ok();
             if !read_ok
                 || buf.len() > 262_144
+                || (plan.word_regexp && !plan.is_c_locale && !buf.is_ascii())
                 || (!plan.binary_text
                     && (buf.contains(&0)
                         || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
@@ -2154,11 +2201,106 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
             }
             inputs.push(("(standard input)", buf));
         }
+        StdinMode::Piped if plan.quiet || plan.files_with_matches => {
+            let mut buf = Vec::with_capacity(8192);
+            let mut chunk = [0u8; 8192];
+            let mut scan_pos = 0usize;
+            let mut stdin = std::io::stdin().lock();
+            loop {
+                let n = match stdin.read(&mut chunk) {
+                    Ok(n) => n,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => return InprocOutcome::ForwardStdin(buf),
+                };
+                if n > 0 {
+                    buf.extend_from_slice(&chunk[..n]);
+                    if buf.len() > 262_144
+                        || (plan.word_regexp && !plan.is_c_locale && !chunk[..n].is_ascii())
+                        || (!plan.binary_text && chunk[..n].contains(&0))
+                    {
+                        return InprocOutcome::ForwardStdin(buf);
+                    }
+                }
+                while scan_pos < buf.len() {
+                    let line_end = match buf[scan_pos..].iter().position(|&b| b == b'\n') {
+                        Some(rel) => scan_pos + rel,
+                        None if n == 0 => buf.len(),
+                        None => break,
+                    };
+                    let line = &buf[scan_pos..line_end];
+                    scan_pos = (line_end + 1).min(buf.len());
+                    if !plan.binary_text
+                        && !plan.is_c_locale
+                        && !line.is_ascii()
+                        && std::str::from_utf8(line).is_err()
+                    {
+                        return InprocOutcome::ForwardStdin(buf);
+                    }
+                    let raw_hit = plan.patterns.iter().any(|p| {
+                        match_inproc_pat(
+                            line,
+                            p,
+                            plan.line_regexp,
+                            plan.word_regexp,
+                            plan.ignore_case,
+                        )
+                    });
+                    let matched = if plan.invert_match { !raw_hit } else { raw_hit };
+                    if matched {
+                        drop(stdin);
+                        arm_sigpipe();
+                        if !plan.quiet {
+                            let mut stdout = std::io::stdout().lock();
+                            let mut out_buf = Vec::with_capacity(20);
+                            if plan.show_filename || plan.files_with_matches {
+                                out_buf.extend_from_slice(b"(standard input)");
+                                out_buf.push(if plan.null_path { 0 } else { b'\n' });
+                            }
+                            if let Err(e) = stdout.write_all(&out_buf).and_then(|()| stdout.flush())
+                            {
+                                abort_write(e);
+                            }
+                        }
+                        if let Some(start) = t0 {
+                            let wall_us =
+                                u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                            let (cpu_us, rss_kib) = rusage_cpu_rss_kib(libc::RUSAGE_SELF);
+                            append_telemetry_row(
+                                prog,
+                                "single_or_seq",
+                                wall_us,
+                                cpu_us,
+                                rss_kib,
+                                1,
+                            );
+                        }
+                        return InprocOutcome::Done(0);
+                    }
+                }
+                if n == 0 {
+                    drop(stdin);
+                    arm_sigpipe();
+                    let mut stdout = std::io::stdout().lock();
+                    if let Err(e) = stdout.flush() {
+                        abort_write(e);
+                    }
+                    drop(stdout);
+                    if let Some(start) = t0 {
+                        let wall_us =
+                            u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        let (cpu_us, rss_kib) = rusage_cpu_rss_kib(libc::RUSAGE_SELF);
+                        append_telemetry_row(prog, "single_or_seq", wall_us, cpu_us, rss_kib, 0);
+                    }
+                    return InprocOutcome::Done(1);
+                }
+            }
+        }
         StdinMode::Piped => {
             let mut buf = Vec::with_capacity(8192);
             let read_ok = std::io::stdin().lock().take(262_145).read_to_end(&mut buf).is_ok();
             if !read_ok
                 || buf.len() > 262_144
+                || (plan.word_regexp && !plan.is_c_locale && !buf.is_ascii())
                 || (!plan.binary_text
                     && (buf.contains(&0)
                         || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
@@ -2186,6 +2328,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                 }
                 total = total.saturating_add(buf.len());
                 if total > cap
+                    || (plan.word_regexp && !plan.is_c_locale && !buf.is_ascii())
                     || (!plan.binary_text
                         && (buf.contains(&0)
                             || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
@@ -2197,25 +2340,10 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
         }
     }
 
-    let flags = PRE_RT_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
-    unsafe {
-        libc::signal(
-            libc::SIGPIPE,
-            if (flags & 0b001) != 0 { libc::SIG_IGN } else { libc::SIG_DFL },
-        );
-    }
+    arm_sigpipe();
 
     let mut out_buf = Vec::with_capacity(4096);
     let mut stdout = std::io::stdout().lock();
-    let abort_write = |err: std::io::Error| -> ! {
-        let msg = err.to_string();
-        report(format_args!(
-            "{}: write error: {}",
-            argv0.to_string_lossy(),
-            strip_os_error_suffix(&msg)
-        ));
-        std::process::exit(2);
-    };
     let mut total_matches = 0u64;
     let mut any_match = false;
 
@@ -2238,10 +2366,9 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                     }
                 };
                 let line = &data[line_start..line_end];
-                let raw_hit = plan
-                    .patterns
-                    .iter()
-                    .any(|p| match_inproc_pat(line, p, plan.line_regexp, plan.ignore_case));
+                let raw_hit = plan.patterns.iter().any(|p| {
+                    match_inproc_pat(line, p, plan.line_regexp, plan.word_regexp, plan.ignore_case)
+                });
                 let matched = if plan.invert_match { !raw_hit } else { raw_hit };
                 if !matched {
                     continue;

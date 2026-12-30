@@ -691,7 +691,7 @@ impl HiArgs {
         {
             return None;
         }
-        if self.paths.paths.is_empty() || self.paths.paths.len() > 16 {
+        if self.paths.paths.is_empty() || self.paths.paths.len() > 64 {
             tel::record_index_miss(tel::MISS_MULTI_OR_FILE);
             return None;
         }

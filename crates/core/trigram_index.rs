@@ -107,7 +107,7 @@ type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 
 pub(crate) const AUTO_INDEX_MIN_FILES: usize = 8;
 pub(crate) const AUTO_INDEX_MIN_BYTES: u64 = 256 * 1024;
-pub(crate) const AUTO_INDEX_MIN_MILLIS: u128 = 30;
+pub(crate) const AUTO_INDEX_MIN_MILLIS: u128 = 2;
 const REFRESH_DIRTY_THRESHOLD: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
