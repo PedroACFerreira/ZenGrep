@@ -13,12 +13,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[cfg(target_os = "linux")]
-use super::imp::is_missing;
 use super::imp::{
-    MAX_DIRTY_DIRS, MAX_NEW_DIRS, external_ignore_paths, is_ignore_or_git,
-    verify_and_compare_dirs, walk_unindexed_tree,
+    MAX_DIRTY_DIRS, MAX_NEW_DIRS, is_ignore_or_git, verify_and_compare_dirs,
+    walk_unindexed_tree,
 };
+#[cfg(target_os = "linux")]
+use super::imp::{external_ignore_paths, is_missing};
 use crate::trigram_index::{LoadedIndex, ignore_stamps_match};
 
 #[inline]
@@ -27,6 +27,7 @@ fn mark_dirty(dirty: &mut BTreeSet<u32>, di: u32, inv: &mut bool) {
     *inv |= dirty.len() > MAX_DIRTY_DIRS;
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Default, PartialEq, Eq)]
 enum ExternalState {
     #[default]
@@ -526,20 +527,6 @@ extern "C" fn on_fsevents(
 }
 
 #[cfg(target_os = "macos")]
-fn canon_anc_dir(mut p: &Path) -> Option<PathBuf> {
-    loop {
-        if let Ok(c) = fs::canonicalize(p) {
-            return if c.is_dir() {
-                Some(c)
-            } else {
-                Some(c.parent()?.to_path_buf())
-            };
-        }
-        p = p.parent()?;
-    }
-}
-
-#[cfg(target_os = "macos")]
 const FSEVENT_CREATE_FLAG_NO_DEFER: u32 = 0x0000_0002;
 #[cfg(target_os = "macos")]
 const FSEVENT_CREATE_FLAG_WATCH_ROOT: u32 = 0x0000_0004;
@@ -670,8 +657,6 @@ pub(super) struct OsRepoWatch {
     rx: OwnedFd,
     cdir_canon: PathBuf,
     zidx_name: Vec<u8>,
-    ext_roots: Vec<PathBuf>,
-    ext_state: ExternalState,
     new_dirs: HashSet<PathBuf>,
 }
 
@@ -704,37 +689,15 @@ impl OsRepoWatch {
         r_id: &mut (u64, u64),
     ) -> Result<Self, bool> {
         let cdir_canon = fs::canonicalize(cdir).map_err(|_| false)?;
-        let reads = ignore::gitignore::WalkIgnoreObserverGuard::start();
-        let ext_ps = external_ignore_paths(root, idx);
         if !idx.matches_live_external_ignores(root) {
             return Err(true);
         }
-        let (mut ext_roots, mut ext_ok) = (Vec::new(), ext_ps.is_some());
-        for p in ext_ps
-            .unwrap_or_default()
-            .into_iter()
-            .chain(reads.snapshot().into_keys())
-        {
-            match canon_anc_dir(&p) {
-                Some(d) if d != root && !d.starts_with(root) => {
-                    ext_roots.push(d)
-                }
-                Some(_) => {}
-                None => ext_ok = false,
-            }
-        }
-        ext_roots.sort();
-        ext_roots.dedup();
-        let mut wps = ext_roots.clone();
-        wps.extend([root.to_path_buf(), cdir_canon.clone()]);
+        // Only watch `root` and `cdir_canon` via recursive FSEvents (never `/` or `$HOME`,
+        // which would wake the watcher on every unrelated write across the entire Mac disk).
+        let mut wps = vec![root.to_path_buf(), cdir_canon.clone()];
         wps.sort();
         wps.dedup();
         let (stream, queue, sink, rx) = start_fsevents(&wps).ok_or(false)?;
-        let ext_state = if ext_ok {
-            ExternalState::Matching
-        } else {
-            ExternalState::Unwatchable
-        };
         let mut w = Self {
             stream,
             queue,
@@ -742,8 +705,6 @@ impl OsRepoWatch {
             rx,
             cdir_canon,
             zidx_name,
-            ext_roots,
-            ext_state,
             new_dirs: HashSet::new(),
         };
         let v = verify_and_compare_dirs(root, idx, |_, _| Ok(Some(())))?;
@@ -776,15 +737,9 @@ impl OsRepoWatch {
         idx: &LoadedIndex,
         inv: &mut bool,
     ) -> bool {
-        if self.ext_state == ExternalState::Matching {
-            return true;
-        }
         if !idx.matches_live_external_ignores(root) {
             *inv = true;
             return false;
-        }
-        if self.ext_state == ExternalState::Unknown {
-            self.ext_state = ExternalState::Matching;
         }
         true
     }
@@ -847,11 +802,6 @@ impl OsRepoWatch {
                 let b = rc.as_os_str().as_bytes();
                 *replaced |= b.is_empty() || b == self.zidx_name.as_slice();
             }
-            if self.ext_state == ExternalState::Matching
-                && self.ext_roots.iter().any(|r| under(r).is_some())
-            {
-                self.ext_state = ExternalState::Unknown;
-            }
             if let Some(rp) = under(root) {
                 self.on_repo_event(root, idx, rp, fl, dirty, inv);
                 if *inv {
@@ -876,9 +826,6 @@ impl OsRepoWatch {
             return mark_dirty(dirty, 0, inv);
         }
         if rel == ".git" || rel.starts_with(".git/") {
-            if self.ext_state == ExternalState::Matching {
-                self.ext_state = ExternalState::Unknown;
-            }
             *inv |= matches!(rel, ".git" | ".git/info")
                 || rel.starts_with(".git/info/");
             return;

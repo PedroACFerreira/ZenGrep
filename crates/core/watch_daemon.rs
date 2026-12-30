@@ -1086,6 +1086,7 @@ mod imp {
 
     /// Every path that decides [`LoadedIndex::matches_live_external_ignores`], as far as it can be told
     /// without reading the files. `None` when a `.git` leads nowhere, as what would mend it is unknown.
+    #[cfg(target_os = "linux")]
     pub(super) fn external_ignore_paths(
         canon_root: &Path,
         idx: &LoadedIndex,

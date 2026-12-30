@@ -1154,11 +1154,15 @@ fn translate_to_zrg_with(
                             r"\B",
                             r"\s",
                             r"\S",
-                            "[[:digit:]]",
-                            "[[:xdigit:]]",
-                            "[[:<:]]",
-                            "[[:>:]]",
-                            "[[:word:]]",
+                            "[:digit:]",
+                            "[:xdigit:]",
+                            "[:<:]",
+                            "[:>:]",
+                            "[:word:]",
+                            "[:alpha:]",
+                            "[:alnum:]",
+                            "[:upper:]",
+                            "[:lower:]",
                         ]
                         .iter()
                         .any(|esc| p.contains(esc)))

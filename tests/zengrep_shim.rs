@@ -2010,4 +2010,24 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
         true,
         "w18 pcre2 comment caret after invalid utf-8",
     );
+    assert_same(
+        &run_prog_lc(
+            &lay.grep,
+            Some(dir.path()),
+            &lay.path,
+            "C.UTF-8",
+            false,
+            &["-c", "-P", "[[:alpha:]]{4}", "cafe.txt"],
+        ),
+        &run_prog_lc(
+            &lay.sys,
+            Some(dir.path()),
+            &lay.path,
+            "C.UTF-8",
+            false,
+            &["-c", "-P", "[[:alpha:]]{4}", "cafe.txt"],
+        ),
+        true,
+        "w19 pcre2 posix class non-c locale parity",
+    );
 }
