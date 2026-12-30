@@ -1425,9 +1425,10 @@ fn shim_force_zrg_probe_cache_and_small_file_delegation() {
     let zrg = zrg_bin(&dir);
     let shim = ensure_shim(&zrg);
 
-    // 1. `ZRG_FORCE_SHIM_ZRG=1` refuses delegation loudly with exit 99.
+    // 1. `ZRG_FORCE_SHIM_ZRG=1` accelerates valid BRE backreferences (`\(ab\)\1`) natively
+    //    and refuses invalid unbound backreferences (`\1`) loudly with exit 99.
     write_tree(dir.path(), &[("small.txt", "abab\n")]);
-    let refused = run_prog_lc(
+    let native_br = run_prog_lc(
         &lay.grep,
         Some(dir.path()),
         &lay.path,
@@ -1435,10 +1436,22 @@ fn shim_force_zrg_probe_cache_and_small_file_delegation() {
         true,
         &[r"\(ab\)\1", "small.txt"],
     );
+    assert_eq!(
+        (native_br.status.code(), &native_br.stdout[..]),
+        (Some(0), &b"abab\n"[..])
+    );
+    let refused = run_prog_lc(
+        &lay.grep,
+        Some(dir.path()),
+        &lay.path,
+        "C.UTF-8",
+        true,
+        &[r"\1", "small.txt"],
+    );
     assert_eq!(refused.status.code(), Some(99));
     assert!(
         String::from_utf8_lossy(&refused.stderr)
-            .contains("zrg-grep-shim: ZRG_FORCE_SHIM_ZRG=1 refused delegation (bre_complex)"),
+            .contains("zrg-grep-shim: ZRG_FORCE_SHIM_ZRG=1 refused delegation (bre_complex"),
         "stderr={}",
         String::from_utf8_lossy(&refused.stderr)
     );
@@ -2129,6 +2142,18 @@ fn shim_utf8_locale_classes_gnu_escapes_icase_and_only_matching_parity() {
         &["-aEio", "ı", mixed_s],
         &["-aEio", "ſ", mixed_s],
         &["-aEio", "K", mixed_s],
+        &["-a", "*abc", mixed_s],
+        &["-a", "^*abc", mixed_s],
+        &["-a", r"\(*abc\)", mixed_s],
+        &["-a", "**abc", mixed_s],
+        &["-a", r"\(\)abc", mixed_s],
+        &["-aE", "()abc", mixed_s],
+        &["-aE", "(^|$)ab", mixed_s],
+        &["-a", r"\(a\)\1", mixed_s],
+        &["-aE", r"(a)\1", mixed_s],
+        &["-aEo", r"(a)\1", mixed_s],
+        &["-aE", "[ -~]+", mixed_s],
+        &["-aE", "[!-~]+", mixed_s],
     ];
 
     for &lc in &locales {
@@ -2145,18 +2170,32 @@ fn shim_utf8_locale_classes_gnu_escapes_icase_and_only_matching_parity() {
         }
     }
 
-    // Critical delegation invariants: backreferences (`\(ab\)\1`) and `{[` MUST still delegate.
+    // BRE/ERE backreferences (`\(ab\)\1`, `(ab)\1`) accelerate natively, while unbound `\1` and `{[` delegate.
+    for ok_backref in
+        [&[r"\(ab\)\1", mixed_s][..], &["-E", r"(ab)\1", mixed_s][..]]
+    {
+        let got = run_prog_lc(
+            &lay.grep, None, &lay.path, "C.UTF-8", true, ok_backref,
+        );
+        let exp = run_prog_lc(
+            &lay.sys, None, &lay.path, "C.UTF-8", false, ok_backref,
+        );
+        assert_eq!(
+            (got.status.code(), &got.stdout),
+            (exp.status.code(), &exp.stdout)
+        );
+    }
     let br_backref = run_prog_lc(
         &lay.grep,
         None,
         &lay.path,
         "C.UTF-8",
         true,
-        &[r"\(ab\)\1", mixed_s],
+        &[r"\1", mixed_s],
     );
     assert_eq!(br_backref.status.code(), Some(99));
     assert!(
-        String::from_utf8_lossy(&br_backref.stderr).contains("(bre_complex)"),
+        String::from_utf8_lossy(&br_backref.stderr).contains("(bre_complex"),
         "stderr={}",
         String::from_utf8_lossy(&br_backref.stderr)
     );
@@ -2177,5 +2216,107 @@ fn shim_utf8_locale_classes_gnu_escapes_icase_and_only_matching_parity() {
             run_prog_lc(&lay.sys, None, &lay.path, "C.UTF-8", false, bad);
         assert_eq!(got.status.code(), Some(2), "{bad:?}");
         assert_eq!(got.status.code(), exp.status.code(), "{bad:?}");
+    }
+    if has_en_us {
+        let got = run_prog_lc(
+            &lay.grep,
+            None,
+            &lay.path,
+            "en_US.UTF-8",
+            false,
+            &["-E", "[A-z]", mixed_s],
+        );
+        let exp = run_prog_lc(
+            &lay.sys,
+            None,
+            &lay.path,
+            "en_US.UTF-8",
+            false,
+            &["-E", "[A-z]", mixed_s],
+        );
+        assert_eq!(got.status.code(), exp.status.code());
+    }
+
+    // POSIX bracket `--include` / `--exclude` globs + zero-handoff in-process small-file path:
+    let glob_dir = dir.path().join("glob_inc");
+    write_tree(
+        &glob_dir,
+        &[
+            ("foo.c", "needle_one\nother\n"),
+            ("bar.h", "NEEDLE_ONE\n"),
+            ("skip.1.c", "needle_one\n"),
+            ("ignore.rs", "needle_one\n"),
+        ],
+    );
+    let glob_s = glob_dir.to_str().unwrap();
+    for inc_args in [
+        &[
+            "-rn",
+            "--include=*.[ch]",
+            "--exclude=*.[0-9].c",
+            "needle_one",
+            glob_s,
+        ][..],
+        &["-rni", "--include=*.[[:alpha:]]", "needle_one", glob_s],
+    ] {
+        let mut got =
+            run_prog_lc(&lay.grep, None, &lay.path, "C.UTF-8", true, inc_args);
+        let mut exp =
+            run_prog_lc(&lay.sys, None, &lay.path, "C.UTF-8", false, inc_args);
+        let sort_lines = |b: &mut Vec<u8>| {
+            let mut ls: Vec<Vec<u8>> = b
+                .split(|&c| c == b'\n')
+                .filter(|l| !l.is_empty())
+                .map(|l| l.to_vec())
+                .collect();
+            ls.sort();
+            *b = ls.join(&b'\n');
+        };
+        sort_lines(&mut got.stdout);
+        sort_lines(&mut exp.stdout);
+        assert_eq!(
+            (got.status.code(), &got.stdout),
+            (exp.status.code(), &exp.stdout),
+            "{inc_args:?}"
+        );
+    }
+
+    // Verify small files NEVER hand off to `/usr/bin/grep` even when telemetry is OFF (`ZRG_REAL_GREP=/bin/false`):
+    let f_c = glob_dir.join("foo.c");
+    let f_h = glob_dir.join("bar.h");
+    for inproc_args in [
+        &["-n", "needle_one", f_c.to_str().unwrap()][..],
+        &["-inb", "needle_one", f_c.to_str().unwrap(), f_h.to_str().unwrap()],
+        &["-c", "needle_one", f_c.to_str().unwrap(), f_h.to_str().unwrap()],
+        &[
+            "-lZ",
+            "-i",
+            "needle_one",
+            f_c.to_str().unwrap(),
+            f_h.to_str().unwrap(),
+        ],
+        &["-vx", "other", f_c.to_str().unwrap()],
+    ] {
+        let got = Command::new(&lay.grep)
+            .env("PATH", &lay.path)
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args(inproc_args)
+            .output()
+            .unwrap();
+        let exp = run_prog_lc(
+            &lay.sys,
+            None,
+            &lay.path,
+            "C.UTF-8",
+            false,
+            inproc_args,
+        );
+        assert_eq!(
+            (got.status.code(), &got.stdout),
+            (exp.status.code(), &exp.stdout),
+            "{inproc_args:?}"
+        );
     }
 }

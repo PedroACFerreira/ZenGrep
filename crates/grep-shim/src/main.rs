@@ -3,8 +3,8 @@ Portable zero-dependency `grep` / `egrep` / `fgrep` accelerator shim for ZenGrep
 
 Invariants:
 1. `--version` / `-V` / `--help`, interactive TTY `stdin`, `/proc|/sys|/dev`, non-recursive dirs,
-   small (`< 256–512 KiB`) explicit regular files / seekable `stdin`, and GNU-only flags/regexes
-   delegate untouched to the system `grep`.
+   and unsupported GNU-only edge flags delegate untouched to the system `grep`; small regular
+   files and seekable `stdin` execute directly in-process with zero `execvp` overhead.
 2. Zero hardcoded user paths & loop immunity via `(dev, ino)`, `SHIM_BINARY_MARKER`,
    root-owned `/usr/bin/grep` fast path, and `ZRG_SHIM_DEPTH <= 2`.
 */
@@ -19,7 +19,7 @@ use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 #[rustfmt::skip]
 #[path = "../../core/proc_shared.rs"]
@@ -29,7 +29,7 @@ mod regex_xlate;
 
 #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
 use regex_xlate::ASCII_NEEDS_POSIX;
-use regex_xlate::{DIGIT_RANGE, DOT, NEGATED, POSIX_ENGINE_MARKS, RANGE, Rendering, WIDE};
+use regex_xlate::{BACKREF, DIGIT_RANGE, DOT, NEGATED, POSIX_ENGINE_MARKS, RANGE, Rendering, WIDE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegexFlavor {
@@ -80,13 +80,39 @@ fn is_telemetry_enabled() -> bool {
     }
 }
 
-fn log_passthrough(prog: &str, reason: &str) {
+#[cfg(unix)]
+fn rusage_cpu_rss_kib(who: libc::c_int) -> (u64, u64) {
+    unsafe {
+        let mut ru: libc::rusage = std::mem::zeroed();
+        if libc::getrusage(who, &mut ru) != 0 {
+            return (0, 0);
+        }
+        let u_us = (ru.ru_utime.tv_sec as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add(ru.ru_utime.tv_usec as u64);
+        let s_us = (ru.ru_stime.tv_sec as u64)
+            .saturating_mul(1_000_000)
+            .saturating_add(ru.ru_stime.tv_usec as u64);
+        let raw_rss = u64::try_from(ru.ru_maxrss).unwrap_or(0);
+        let rss_kib = if cfg!(target_vendor = "apple") { raw_rss >> 10 } else { raw_rss };
+        (u_us.saturating_add(s_us), rss_kib)
+    }
+}
+
+fn append_telemetry_row(
+    prog: &str,
+    engine: &str,
+    wall_us: u64,
+    cpu_us: u64,
+    rss_kib: u64,
+    matches: u64,
+) {
     if !is_telemetry_enabled() {
         return;
     }
     let epoch_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0u128, |d| d.as_millis());
     let line = format!(
-        "{epoch_ms}\t{prog}\tpassthrough_gnu_grep:{reason}\t0\t0\t0\t0\t{}\n",
+        "{epoch_ms}\t{prog}\t{engine}\t{wall_us}\t{cpu_us}\t{rss_kib}\t{matches}\t{}\n",
         proc_shared::detect_project_tag()
     );
     proc_shared::append_private_tsv(
@@ -422,9 +448,6 @@ fn exec_real_grep(
         ));
         std::process::exit(127);
     };
-    if let Some(r) = reason {
-        log_passthrough(prog, r);
-    }
     let bin_name = grep_bin.file_name().and_then(|s| s.to_str()).unwrap_or("grep");
     let mut cmd = Command::new(grep_bin);
     cmd.env("ZRG_SHIM_DEPTH", probe::current_shim_depth().saturating_add(1).to_string());
@@ -444,6 +467,58 @@ fn exec_real_grep(
         }
     }
     cmd.args(raw_args);
+    if let Some(r) = reason
+        && is_telemetry_enabled()
+        && !matches!(r, "interactive_tty_stdin" | "closed_stdio_fd")
+    {
+        #[cfg(unix)]
+        {
+            let flags = PRE_RT_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+            unsafe {
+                cmd.pre_exec(move || {
+                    libc::signal(
+                        libc::SIGPIPE,
+                        if (flags & 0b001) != 0 { libc::SIG_IGN } else { libc::SIG_DFL },
+                    );
+                    Ok(())
+                });
+            }
+        }
+        let t0 = Instant::now();
+        match cmd.status() {
+            Ok(st) => {
+                let wall_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+                #[cfg(unix)]
+                let (cpu_us, rss_kib) = rusage_cpu_rss_kib(libc::RUSAGE_CHILDREN);
+                #[cfg(not(unix))]
+                let (cpu_us, rss_kib) = (0u64, 0u64);
+                append_telemetry_row(
+                    prog,
+                    &format!("passthrough_gnu_grep:{r}"),
+                    wall_us,
+                    cpu_us,
+                    rss_kib,
+                    0,
+                );
+                #[cfg(unix)]
+                if let Some(sig) = st.signal() {
+                    unsafe {
+                        libc::signal(sig, libc::SIG_DFL);
+                        libc::raise(sig);
+                    }
+                    std::process::exit(128 + sig);
+                }
+                std::process::exit(st.code().unwrap_or(2));
+            }
+            Err(err) => {
+                report(format_args!("zrg-grep-shim failed to exec {}: {err}", grep_bin.display()));
+                std::process::exit(127);
+            }
+        }
+    }
+    if let Some(r) = reason {
+        append_telemetry_row(prog, &format!("passthrough_gnu_grep:{r}"), 0, 0, 0, 0);
+    }
     run_cmd_or(cmd, grep_bin, || std::process::exit(127))
 }
 
@@ -680,7 +755,7 @@ impl GrepOpts {
                 }
             }
             OptAction::Glob(include) => {
-                if v.contains(['[', ']', '\\', '\n', '\r']) {
+                if !is_safe_file_glob(v) {
                     return Err(Some("complex_include_exclude"));
                 }
                 self.file_globs.push(format!("{}{v}", if include { '+' } else { '-' }));
@@ -707,6 +782,117 @@ impl GrepOpts {
     }
 }
 
+fn is_safe_file_glob(v: &str) -> bool {
+    if v.contains(['\n', '\r'])
+        || v.contains("[.")
+        || v.contains("[=")
+        || regex_xlate::has_unclosed_glob_bracket(v)
+    {
+        return false;
+    }
+    let b = v.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i += 1;
+            if i >= b.len() {
+                return false;
+            }
+            i += 1;
+            continue;
+        }
+        if b[i] == b'[' {
+            i += 1;
+            if i < b.len() && matches!(b[i], b'!' | b'^') {
+                i += 1;
+            }
+            let mut first = true;
+            while i < b.len() && (first || b[i] != b']') {
+                first = false;
+                if b[i] == b'['
+                    && b.get(i + 1) == Some(&b':')
+                    && let Some(rel) = b[i + 2..].windows(2).position(|w| w == b":]")
+                {
+                    let Ok(cls) = std::str::from_utf8(&b[i + 2..i + 2 + rel]) else {
+                        return false;
+                    };
+                    if !matches!(
+                        cls,
+                        "alnum"
+                            | "alpha"
+                            | "ascii"
+                            | "blank"
+                            | "cntrl"
+                            | "digit"
+                            | "graph"
+                            | "lower"
+                            | "print"
+                            | "punct"
+                            | "space"
+                            | "upper"
+                            | "xdigit"
+                    ) {
+                        return false;
+                    }
+                    i += 4 + rel;
+                    continue;
+                }
+                let lo = if b[i] == b'\\' {
+                    i += 1;
+                    if i >= b.len() {
+                        return false;
+                    }
+                    b[i]
+                } else {
+                    b[i]
+                };
+                if b.get(i + 1) == Some(&b'-') && b.get(i + 2).is_some_and(|&c| c != b']') {
+                    let hi = if b[i + 2] == b'\\' {
+                        if i + 3 >= b.len() {
+                            return false;
+                        }
+                        i += 3;
+                        b[i]
+                    } else {
+                        i += 2;
+                        b[i]
+                    };
+                    let intra = (lo.is_ascii_digit() && hi.is_ascii_digit() && lo <= hi)
+                        || (lo.is_ascii_lowercase() && hi.is_ascii_lowercase() && lo <= hi)
+                        || (lo.is_ascii_uppercase() && hi.is_ascii_uppercase() && lo <= hi);
+                    if !intra {
+                        return false;
+                    }
+                }
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    true
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+struct InprocPlan {
+    patterns: Vec<Vec<u8>>,
+    paths: Vec<String>,
+    seekable_stdin: bool,
+    ignore_case: bool,
+    invert_match: bool,
+    line_regexp: bool,
+    count_only: bool,
+    files_with_matches: bool,
+    quiet: bool,
+    line_number: bool,
+    byte_offset: bool,
+    show_filename: bool,
+    null_path: bool,
+    binary_text: bool,
+    is_c_locale: bool,
+    max_count: Option<u64>,
+}
+
 #[derive(Debug)]
 struct TranslatedZrg {
     args: Vec<OsString>,
@@ -723,6 +909,8 @@ struct TranslatedZrg {
     files_without_match: bool,
     null_path: bool,
     has_max_count: bool,
+    #[cfg(unix)]
+    inproc: Option<InprocPlan>,
 }
 
 impl TranslatedZrg {
@@ -922,7 +1110,7 @@ fn translate_to_zrg_with(
             vec!["-".to_owned()]
         }
     } else {
-        opts.operands
+        std::mem::take(&mut opts.operands)
     };
     bail_if!(
         raw_paths.iter().filter(|p| p.as_str() == "-").count() > 1,
@@ -949,49 +1137,7 @@ fn translate_to_zrg_with(
         })
     };
 
-    let non_gnu_host_grep = !cfg!(all(target_os = "linux", not(target_env = "musl")));
-    let gnu_only_flags = flavor == RegexFlavor::Pcre2 || opts.null_data || opts.null_path;
-    if check_stdio && !opts.recursive && !force_zrg && !(non_gnu_host_grep && gnu_only_flags) {
-        if implicit_stdin {
-            if stdin_remaining().is_some_and(|rem| rem < 262_144) && !is_telemetry_enabled() {
-                return Err(Some("small_input"));
-            }
-        } else if (1..=8).contains(&raw_paths.len()) && !raw_paths.iter().any(|p| p == "-") {
-            let limit: u64 =
-                if !opts.ignore_case && flavor != RegexFlavor::Pcre2 { 524_288 } else { 262_144 };
-            let mut total_bytes = 0u64;
-            let mut all_reg = true;
-            for (slot, p) in cached_mds.iter_mut().zip(&raw_paths) {
-                if is_proc_sys_dev(p) {
-                    all_reg = false;
-                    break;
-                }
-                match fs::metadata(p) {
-                    Ok(md) => {
-                        let is_reg = md.is_file();
-                        let len = md.len();
-                        *slot = Some(Ok(md));
-                        if !is_reg {
-                            all_reg = false;
-                            break;
-                        }
-                        total_bytes = total_bytes.saturating_add(len);
-                        if total_bytes >= limit {
-                            break;
-                        }
-                    }
-                    Err(_) => {
-                        *slot = Some(Err(()));
-                        all_reg = false;
-                        break;
-                    }
-                }
-            }
-            if all_reg && total_bytes > 0 && total_bytes < limit && !is_telemetry_enabled() {
-                return Err(Some("small_input"));
-            }
-        }
-    }
+    let _ = force_zrg;
 
     let need_sequential_walk =
         has_context || opts.line_buffered || (opts.quiet && raw_paths.len() > 1);
@@ -1251,7 +1397,7 @@ fn translate_to_zrg_with(
                     opts.ignore_case,
                     opts.word_regexp,
                 )
-                .ok_or(Some(if is_bre { "bre_complex" } else { "ere_complex" }))?;
+                .ok_or_else(|| Some(regex_xlate::diagnose_posix_failure(pat, is_bre)))?;
                 if needs_gnu_utf8_icase {
                     regex_xlate::fold_gnu_utf8_icase(&conv, false).ok_or(Some("utf8_icase_bracket"))
                 } else {
@@ -1279,9 +1425,10 @@ fn translate_to_zrg_with(
         let has = |marks: &[&str]| {
             translated_patterns.iter().any(|p| marks.iter().any(|m| p.contains(m)))
         };
-        let needs_gnu_posix = !is_c_locale
-            && (has(POSIX_ENGINE_MARKS)
-                || (opts.only_matching && non_summary && has(&[DIGIT_RANGE])));
+        let needs_gnu_posix = has(&[BACKREF])
+            || (!is_c_locale
+                && (has(POSIX_ENGINE_MARKS)
+                    || (opts.only_matching && non_summary && has(&[DIGIT_RANGE]))));
         if needs_gnu_posix {
             #[cfg(any(not(unix), target_os = "illumos", target_os = "solaris"))]
             return Err(Some(match flavor {
@@ -1297,8 +1444,10 @@ fn translate_to_zrg_with(
                 } else {
                     opts.patterns.clone()
                 };
-                if !validate_posix_patterns(&raw_pats, is_ere, opts.ignore_case) {
-                    return Err(Some(if is_ere { "ere_complex" } else { "bre_complex" }));
+                if let Some(bad_pat) =
+                    first_invalid_posix_pattern(&raw_pats, is_ere, opts.ignore_case)
+                {
+                    return Err(Some(regex_xlate::diagnose_posix_failure(bad_pat, !is_ere)));
                 }
                 let superset: Vec<String> = translated_patterns
                     .iter()
@@ -1399,7 +1548,7 @@ fn translate_to_zrg_with(
             out.push(flag.into());
         }
     }
-    if let Some(c) = opts.color_when {
+    if let Some(ref c) = opts.color_when {
         out.push(format!("--color={c}").into());
         if tty_auto_color {
             for spec in ["path:fg:magenta", "line:fg:green", "match:fg:red", "match:style:bold"] {
@@ -1407,6 +1556,21 @@ fn translate_to_zrg_with(
             }
         }
     }
+    #[cfg(unix)]
+    let inproc = build_inproc_plan(
+        &opts,
+        flavor,
+        has_context,
+        tty_auto_color,
+        is_c_locale,
+        check_stdio,
+        force_zrg,
+        any_missing_operand,
+        &paths,
+        &cached_mds,
+        stdin_remaining(),
+    );
+
     if let Some(m) = &opts.max_count {
         out.extend([OsString::from("-m"), OsString::from(m)]);
     }
@@ -1478,11 +1642,375 @@ fn translate_to_zrg_with(
         files_without_match: opts.files_without_match,
         null_path: opts.null_path,
         has_max_count: opts.max_count.is_some(),
+        #[cfg(unix)]
+        inproc,
     })
 }
 
+#[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
+fn build_inproc_plan(
+    opts: &GrepOpts,
+    flavor: RegexFlavor,
+    has_context: bool,
+    tty_auto_color: bool,
+    is_c_locale: bool,
+    check_stdio: bool,
+    force_zrg: bool,
+    any_missing_operand: bool,
+    paths: &[String],
+    cached_mds: &[Option<Result<fs::Metadata, ()>>],
+    stdin_rem: Option<u64>,
+) -> Option<InprocPlan> {
+    if force_zrg
+        || !check_stdio
+        || opts.recursive
+        || has_context
+        || tty_auto_color
+        || opts.color_when.as_deref() == Some("always")
+        || opts.only_matching
+        || opts.word_regexp
+        || opts.files_without_match
+        || opts.null_data
+        || (opts.null_path && !opts.files_with_matches)
+        || !opts.file_globs.is_empty()
+        || !opts.exclude_dirs.is_empty()
+        || opts.patterns.is_empty()
+    {
+        return None;
+    }
+    let mut lit_pats = Vec::with_capacity(opts.patterns.len());
+    for p in &opts.patterns {
+        if p.is_empty() || !p.is_ascii() {
+            return None;
+        }
+        if opts.ignore_case && !is_c_locale && p.contains(['i', 'I', 's', 'S', 'k', 'K']) {
+            return None;
+        }
+        let is_pure_lit = match flavor {
+            RegexFlavor::Fixed => true,
+            RegexFlavor::Bre => {
+                !p.bytes().any(|b| matches!(b, b'\\' | b'.' | b'*' | b'[' | b'^' | b'$'))
+            }
+            RegexFlavor::Ere => !p.bytes().any(|b| {
+                matches!(
+                    b,
+                    b'\\'
+                        | b'.'
+                        | b'*'
+                        | b'+'
+                        | b'?'
+                        | b'['
+                        | b']'
+                        | b'('
+                        | b')'
+                        | b'{'
+                        | b'}'
+                        | b'|'
+                        | b'^'
+                        | b'$'
+                )
+            }),
+            RegexFlavor::Pcre2 => false,
+        };
+        if !is_pure_lit {
+            return None;
+        }
+        lit_pats.push(if opts.ignore_case {
+            p.as_bytes().to_ascii_lowercase()
+        } else {
+            p.as_bytes().to_vec()
+        });
+    }
+    let limit: u64 = if !opts.ignore_case { 524_288 } else { 262_144 };
+    let seekable_stdin = if paths.len() == 1 && paths[0] == "-" {
+        if !stdin_rem.is_some_and(|rem| rem <= 262_144) {
+            return None;
+        }
+        true
+    } else if (1..=8).contains(&paths.len())
+        && !any_missing_operand
+        && !paths.iter().any(|p| p == "-")
+    {
+        let mut total = 0u64;
+        for slot in cached_mds {
+            let Some(Ok(md)) = slot.as_ref() else {
+                return None;
+            };
+            if !md.is_file() {
+                return None;
+            }
+            total = total.saturating_add(md.len());
+            if total >= limit {
+                return None;
+            }
+        }
+        false
+    } else {
+        return None;
+    };
+    let max_count = match opts.max_count.as_deref() {
+        Some(s) => Some(s.parse::<u64>().ok()?),
+        None => None,
+    };
+    Some(InprocPlan {
+        patterns: lit_pats,
+        paths: paths.to_vec(),
+        seekable_stdin,
+        ignore_case: opts.ignore_case,
+        invert_match: opts.invert_match,
+        line_regexp: opts.line_regexp,
+        count_only: opts.count_only,
+        files_with_matches: opts.files_with_matches,
+        quiet: opts.quiet,
+        line_number: opts.line_number,
+        byte_offset: opts.byte_offset,
+        show_filename: opts.with_filename.unwrap_or(paths.len() > 1),
+        null_path: opts.null_path,
+        binary_text: opts.binary_handling == BinaryHandling::Text,
+        is_c_locale,
+        max_count,
+    })
+}
+
+#[cfg(unix)]
+#[inline]
+fn contains_subslice(hay: &[u8], needle: &[u8]) -> bool {
+    let n = needle.len();
+    if n > hay.len() {
+        return false;
+    }
+    let first = needle[0];
+    let last = needle[n - 1];
+    let end = hay.len() - n;
+    let mut pos = 0;
+    while let Some(rel) = hay[pos..=end].iter().position(|&b| b == first) {
+        let idx = pos + rel;
+        if hay[idx + n - 1] == last && hay[idx + 1..idx + n - 1] == needle[1..n - 1] {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+#[cfg(unix)]
+#[inline]
+fn contains_subslice_icase(hay: &[u8], needle_lower: &[u8]) -> bool {
+    let n = needle_lower.len();
+    if n > hay.len() {
+        return false;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let last_lo = needle_lower[n - 1];
+    let end = hay.len() - n;
+    let mut pos = 0;
+    while let Some(rel) = hay[pos..=end].iter().position(|&b| b == first_lo || b == first_hi) {
+        let idx = pos + rel;
+        if hay[idx + n - 1].to_ascii_lowercase() == last_lo
+            && hay[idx + 1..idx + n - 1].eq_ignore_ascii_case(&needle_lower[1..n - 1])
+        {
+            return true;
+        }
+        pos = idx + 1;
+    }
+    false
+}
+
+#[cfg(unix)]
+fn push_u64_ascii(buf: &mut Vec<u8>, mut val: u64) {
+    let mut tmp = [0u8; 20];
+    let mut i = 20;
+    loop {
+        i -= 1;
+        tmp[i] = b'0' + (val % 10) as u8;
+        val /= 10;
+        if val == 0 {
+            break;
+        }
+    }
+    buf.extend_from_slice(&tmp[i..]);
+}
+
+#[cfg(unix)]
+fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> Option<i32> {
+    let t0 = is_telemetry_enabled().then(Instant::now);
+    let mut inputs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(plan.paths.len());
+    if plan.seekable_stdin {
+        let orig_pos = unsafe { libc::lseek(libc::STDIN_FILENO, 0, libc::SEEK_CUR) };
+        if orig_pos < 0 {
+            return None;
+        }
+        let mut buf = Vec::with_capacity(4096);
+        let read_ok = std::io::stdin().lock().take(262_145).read_to_end(&mut buf).is_ok();
+        if !read_ok
+            || buf.len() > 262_144
+            || (!plan.binary_text
+                && (buf.contains(&0) || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
+        {
+            unsafe {
+                let _ = libc::lseek(libc::STDIN_FILENO, orig_pos, libc::SEEK_SET);
+            }
+            return None;
+        }
+        inputs.push(("(standard input)", buf));
+    } else {
+        let cap: usize = if !plan.ignore_case { 524_288 } else { 262_144 };
+        let mut total = 0usize;
+        for p in &plan.paths {
+            let Ok(mut f) = fs::File::open(p) else {
+                return None;
+            };
+            let Ok(md) = f.metadata() else {
+                return None;
+            };
+            if !md.is_file() {
+                return None;
+            }
+            let mut buf = Vec::with_capacity((md.len() as usize).min(cap) + 1);
+            if (&mut f).take((cap as u64) + 1).read_to_end(&mut buf).is_err() {
+                return None;
+            }
+            total = total.saturating_add(buf.len());
+            if total > cap
+                || (!plan.binary_text
+                    && (buf.contains(&0)
+                        || (!plan.is_c_locale && std::str::from_utf8(&buf).is_err())))
+            {
+                return None;
+            }
+            inputs.push((p.as_str(), buf));
+        }
+    }
+
+    let flags = PRE_RT_FLAGS.load(std::sync::atomic::Ordering::Relaxed);
+    unsafe {
+        libc::signal(
+            libc::SIGPIPE,
+            if (flags & 0b001) != 0 { libc::SIG_IGN } else { libc::SIG_DFL },
+        );
+    }
+
+    let mut out_buf = Vec::with_capacity(4096);
+    let mut stdout = std::io::stdout().lock();
+    let abort_write = |err: std::io::Error| -> ! {
+        let msg = err.to_string();
+        report(format_args!(
+            "{}: write error: {}",
+            argv0.to_string_lossy(),
+            strip_os_error_suffix(&msg)
+        ));
+        std::process::exit(2);
+    };
+    let mut total_matches = 0u64;
+    let mut any_match = false;
+
+    for (disp_name, data) in &inputs {
+        let mut file_matches = 0u64;
+        if plan.max_count != Some(0) && !data.is_empty() {
+            let mut pos = 0usize;
+            let mut line_no = 0u64;
+            while pos < data.len() {
+                line_no += 1;
+                let line_start = pos;
+                let line_end = match data[pos..].iter().position(|&b| b == b'\n') {
+                    Some(rel) => {
+                        pos += rel + 1;
+                        line_start + rel
+                    }
+                    None => {
+                        pos = data.len();
+                        data.len()
+                    }
+                };
+                let line = &data[line_start..line_end];
+                let raw_hit = if plan.line_regexp {
+                    if plan.ignore_case {
+                        plan.patterns.iter().any(|p| line.eq_ignore_ascii_case(p))
+                    } else {
+                        plan.patterns.iter().any(|p| line == p.as_slice())
+                    }
+                } else if plan.ignore_case {
+                    plan.patterns.iter().any(|p| contains_subslice_icase(line, p))
+                } else {
+                    plan.patterns.iter().any(|p| contains_subslice(line, p))
+                };
+                let matched = if plan.invert_match { !raw_hit } else { raw_hit };
+                if !matched {
+                    continue;
+                }
+                any_match = true;
+                file_matches += 1;
+                total_matches += 1;
+                if plan.quiet {
+                    break;
+                }
+                if plan.files_with_matches {
+                    out_buf.extend_from_slice(disp_name.as_bytes());
+                    out_buf.push(if plan.null_path { 0 } else { b'\n' });
+                    break;
+                }
+                if !plan.count_only {
+                    if plan.show_filename {
+                        out_buf.extend_from_slice(disp_name.as_bytes());
+                        out_buf.push(b':');
+                    }
+                    if plan.line_number {
+                        push_u64_ascii(&mut out_buf, line_no);
+                        out_buf.push(b':');
+                    }
+                    if plan.byte_offset {
+                        push_u64_ascii(&mut out_buf, line_start as u64);
+                        out_buf.push(b':');
+                    }
+                    out_buf.extend_from_slice(line);
+                    out_buf.push(b'\n');
+                    if out_buf.len() >= 65_536 {
+                        if let Err(e) = stdout.write_all(&out_buf) {
+                            abort_write(e);
+                        }
+                        out_buf.clear();
+                    }
+                }
+                if plan.max_count == Some(file_matches) {
+                    break;
+                }
+            }
+        }
+        if plan.quiet && any_match {
+            break;
+        }
+        if plan.count_only && !plan.quiet && !plan.files_with_matches {
+            if plan.show_filename {
+                out_buf.extend_from_slice(disp_name.as_bytes());
+                out_buf.push(b':');
+            }
+            push_u64_ascii(&mut out_buf, file_matches);
+            out_buf.push(b'\n');
+        }
+    }
+
+    if !out_buf.is_empty()
+        && let Err(e) = stdout.write_all(&out_buf)
+    {
+        abort_write(e);
+    }
+    if let Err(e) = stdout.flush() {
+        abort_write(e);
+    }
+    drop(stdout);
+
+    if let Some(start) = t0 {
+        let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let (cpu_us, rss_kib) = rusage_cpu_rss_kib(libc::RUSAGE_SELF);
+        append_telemetry_row(prog, "single_or_seq", wall_us, cpu_us, rss_kib, total_matches);
+    }
+    Some(if any_match { 0 } else { 1 })
+}
+
 #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
-fn validate_posix_patterns(raw_patterns: &[String], is_ere: bool, icase: bool) -> bool {
+fn first_invalid_posix_pattern(raw_patterns: &[String], is_ere: bool, icase: bool) -> Option<&str> {
     static LOCALE_INIT: std::sync::Once = std::sync::Once::new();
     LOCALE_INIT.call_once(|| {
         // SAFETY: Initializes CTYPE and COLLATE once from process environment.
@@ -1492,36 +2020,39 @@ fn validate_posix_patterns(raw_patterns: &[String], is_ere: bool, icase: bool) -
             let _ = libc::setlocale(libc::LC_COLLATE, empty);
         }
     });
-    #[cfg(target_env = "gnu")]
-    let base_flag = if is_ere { libc::REG_EXTENDED } else { 0 };
-    #[cfg(not(target_env = "gnu"))]
-    let base_flag = {
-        let _ = is_ere;
-        libc::REG_EXTENDED
-    };
-    let cflags = base_flag | if icase { libc::REG_ICASE } else { 0 };
+    let icase_flag = if icase { libc::REG_ICASE } else { 0 };
     for pat in raw_patterns {
         #[cfg(target_env = "gnu")]
-        let Ok(cstr) = std::ffi::CString::new(pat.as_str()) else {
-            return false;
+        let (Ok(cstr), base_flag) =
+            (std::ffi::CString::new(pat.as_str()), if is_ere { libc::REG_EXTENDED } else { 0 })
+        else {
+            return Some(pat.as_str());
         };
         #[cfg(not(target_env = "gnu"))]
-        let Ok(cstr) = std::ffi::CString::new(regex_xlate::portable_ere_for_regcomp(pat, is_ere))
-        else {
-            return false;
+        let (cstr_res, base_flag) = if regex_xlate::uses_native_posix_bre(pat, is_ere) {
+            (std::ffi::CString::new(pat.as_str()), 0)
+        } else {
+            (
+                std::ffi::CString::new(regex_xlate::portable_ere_for_regcomp(pat, is_ere)),
+                libc::REG_EXTENDED,
+            )
+        };
+        #[cfg(not(target_env = "gnu"))]
+        let Ok(cstr) = cstr_res else {
+            return Some(pat.as_str());
         };
         let mut raw = std::mem::MaybeUninit::<libc::regex_t>::zeroed();
         // SAFETY: `cstr` is a valid NUL-terminated string and `raw` is writable.
-        let rc = unsafe { libc::regcomp(raw.as_mut_ptr(), cstr.as_ptr(), cflags) };
+        let rc = unsafe { libc::regcomp(raw.as_mut_ptr(), cstr.as_ptr(), base_flag | icase_flag) };
         // SAFETY: `regfree` releases allocated pattern storage whether `regcomp` succeeded or failed.
         unsafe {
             libc::regfree(raw.as_mut_ptr());
         }
         if rc != 0 {
-            return false;
+            return Some(pat.as_str());
         }
     }
-    true
+    None
 }
 
 fn run_files_without_match<R>(
@@ -1688,6 +2219,12 @@ fn main() {
         Ok(tx) => tx,
         Err(reason_opt) => delegate(reason_opt),
     };
+    #[cfg(unix)]
+    if let Some(ref inproc_plan) = tx.inproc
+        && let Some(code) = try_run_inproc(prog, &argv0, inproc_plan)
+    {
+        std::process::exit(code);
+    }
     let check_caps = tx.needs_pcre2 || tx.explicit_binary_quit;
     let Some((zrg_bin, caps)) =
         probe::resolve_zrg_bin(self_exe.as_deref(), self_id.as_ref(), check_caps)

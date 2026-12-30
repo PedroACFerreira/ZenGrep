@@ -681,6 +681,25 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
     let (path, raw_rows) = load_event_rows();
     let (enabled, disp_path) =
         (is_telemetry_configured(), crate::doctor::redact_home_path(&path));
+    let mut passthrough_reasons: BTreeMap<String, usize> = BTreeMap::new();
+    let mut passthrough_walls_us: Vec<u64> = Vec::new();
+    let mut shim_passthrough_calls = 0usize;
+    for r in &raw_rows {
+        if let Some(why) = r.engine.strip_prefix("passthrough_gnu_grep:") {
+            shim_passthrough_calls += 1;
+            *passthrough_reasons.entry(why.to_owned()).or_insert(0) += 1;
+            if r.wall_us > 0 {
+                passthrough_walls_us.push(r.wall_us);
+            }
+        }
+    }
+    passthrough_walls_us.sort_unstable();
+    let passthrough_p50_ms = if passthrough_walls_us.is_empty() {
+        0.0
+    } else {
+        (passthrough_walls_us[(passthrough_walls_us.len() - 1) / 2] as f64)
+            / 1000.0
+    };
     let rows: Vec<&EventRow> = raw_rows
         .iter()
         .filter(|r| {
@@ -793,6 +812,13 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
     };
     let start_day = today_day.saturating_sub(13);
 
+    let shim_total = c_grep + shim_passthrough_calls;
+    let shim_hit_rate_pct = if shim_total > 0 {
+        (c_grep as f64) * 100.0 / (shim_total as f64)
+    } else {
+        100.0
+    };
+
     if as_json {
         let daily: Vec<serde_json::Value> = if rows.is_empty() {
             Vec::new()
@@ -810,10 +836,18 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
         for (k, v) in &extra_agents {
             agents_json.insert((*k).to_owned(), serde_json::Value::from(*v));
         }
+        let mut reasons_json = serde_json::Map::new();
+        for (k, v) in &passthrough_reasons {
+            reasons_json.insert(k.clone(), serde_json::Value::from(*v));
+        }
         return serde_json::to_string(&serde_json::json!({
             "schema_version": 1, "telemetry_enabled": enabled, "total_searches": rows.len(),
             "searches_24h": cnt_24h, "searches_7d": cnt_7d,
             "callers": { "rg": c_rg, "zrg": c_zrg, "grep_shim": c_grep },
+            "shim_passthroughs": shim_passthrough_calls,
+            "shim_hit_rate_pct": round2(shim_hit_rate_pct),
+            "measured_passthrough_p50_ms": round2(passthrough_p50_ms),
+            "passthrough_reasons": reasons_json,
             "agents": agents_json,
             "fast_paths": { "indexed": p_idx, "simd_large_file": p_simd_file, "stdin_or_file": p_seq, "walk": p_walk },
             "total_wall_ms": round2((total_wall_us as f64) / 1000.0),
@@ -884,6 +918,29 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
          Caller mix (est.): {agents_line}\nBinaries routed:   rg={c_rg}, zrg={c_zrg}, grep-shim={c_grep}\n\
          Fast paths hit:    repo index={p_idx}, large-file SIMD={p_simd_file}, stdin/file={p_seq}, dir walk={p_walk}\n"
     );
+    if shim_total > 0 {
+        let p50_note = if !passthrough_walls_us.is_empty() {
+            format!(", handoff p50 {passthrough_p50_ms:.2} ms")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            &mut out,
+            "Shim coverage:     {shim_hit_rate_pct:.2}% accelerated ({c_grep} native / {shim_passthrough_calls} handoffs{p50_note})"
+        );
+        if !passthrough_reasons.is_empty() {
+            let mut top: Vec<(&String, &usize)> =
+                passthrough_reasons.iter().collect();
+            top.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+            let summary = top
+                .into_iter()
+                .take(5)
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(&mut out, "Top handoffs:      {summary}");
+        }
+    }
     if max_rss_mib > 0.0 {
         let _ = writeln!(
             &mut out,

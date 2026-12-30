@@ -14,7 +14,7 @@ use std::{path::Path, sync::OnceLock};
 struct GnuGlobPat {
     raw: String,
     chars: Vec<char>,
-    has_qmark: bool,
+    needs_char_mode: bool,
 }
 
 struct GnuFileGlobs {
@@ -22,23 +22,130 @@ struct GnuFileGlobs {
     rules: Vec<(bool, Option<GnuGlobPat>)>,
 }
 
-fn wildcard_match<T: Copy + PartialEq>(
-    pat: &[T],
-    text: &[T],
-    qmark: T,
-    star: T,
-) -> bool {
+fn char_in_posix_class(cls: &str, ch: char) -> bool {
+    match cls {
+        "alnum" => ch.is_alphanumeric(),
+        "alpha" => ch.is_alphabetic(),
+        "ascii" => ch.is_ascii(),
+        "blank" => matches!(ch, ' ' | '\t'),
+        "cntrl" => ch.is_control(),
+        "digit" => ch.is_ascii_digit(),
+        "graph" => !ch.is_whitespace() && !ch.is_control(),
+        "lower" => ch.is_lowercase(),
+        "print" => ch == ' ' || (!ch.is_whitespace() && !ch.is_control()),
+        "punct" => ch.is_ascii_punctuation(),
+        "space" => ch.is_whitespace(),
+        "upper" => ch.is_uppercase(),
+        "xdigit" => ch.is_ascii_hexdigit(),
+        _ => false,
+    }
+}
+
+fn match_glob_bracket_char(
+    pat: &[char],
+    start: usize,
+    ch: char,
+) -> Option<(bool, usize)> {
+    let n = pat.len();
+    let mut i = start + 1;
+    let negated = i < n && matches!(pat[i], '!' | '^');
+    if negated {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < n {
+        if pat[i] == ']' && !first {
+            return Some((if negated { !matched } else { matched }, i + 1));
+        }
+        first = false;
+        if pat[i] == '['
+            && pat.get(i + 1) == Some(&':')
+            && let Some(rel) =
+                pat[i + 2..].windows(2).position(|w| w == [':', ']'])
+        {
+            let cls: String = pat[i + 2..i + 2 + rel].iter().collect();
+            if char_in_posix_class(&cls, ch) {
+                matched = true;
+            }
+            i += 4 + rel;
+            continue;
+        }
+        let lo = if pat[i] == '\\' {
+            i += 1;
+            *pat.get(i)?
+        } else {
+            pat[i]
+        };
+        if pat.get(i + 1) == Some(&'-')
+            && pat.get(i + 2).is_some_and(|&c| c != ']')
+        {
+            i += 2;
+            let hi = if pat[i] == '\\' {
+                i += 1;
+                *pat.get(i)?
+            } else {
+                pat[i]
+            };
+            if lo <= ch && ch <= hi {
+                matched = true;
+            }
+        } else if ch == lo {
+            matched = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn posix_glob_chars(pat: &[char], text: &[char]) -> bool {
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
     while ti < text.len() {
-        if pi < pat.len() && (pat[pi] == qmark || pat[pi] == text[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < pat.len() && pat[pi] == star {
-            star_pi = Some(pi);
-            pi += 1;
-            star_ti = ti;
-        } else if let Some(sp) = star_pi {
+        if pi < pat.len() {
+            match pat[pi] {
+                '*' => {
+                    star_pi = Some(pi);
+                    pi += 1;
+                    star_ti = ti;
+                    continue;
+                }
+                '?' => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                '[' => {
+                    if let Some((ok, next_pi)) =
+                        match_glob_bracket_char(pat, pi, text[ti])
+                    {
+                        if ok {
+                            pi = next_pi;
+                            ti += 1;
+                            continue;
+                        }
+                    } else if text[ti] == '[' {
+                        pi += 1;
+                        ti += 1;
+                        continue;
+                    }
+                }
+                '\\' if pi + 1 < pat.len() => {
+                    if pat[pi + 1] == text[ti] {
+                        pi += 2;
+                        ti += 1;
+                        continue;
+                    }
+                }
+                c if c == text[ti] => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        if let Some(sp) = star_pi {
             pi = sp + 1;
             star_ti += 1;
             ti = star_ti;
@@ -46,10 +153,16 @@ fn wildcard_match<T: Copy + PartialEq>(
             return false;
         }
     }
-    while pi < pat.len() && pat[pi] == star {
+    while pi < pat.len() && pat[pi] == '*' {
         pi += 1;
     }
     pi == pat.len()
+}
+
+fn posix_glob_bytes(pat: &[u8], text: &[u8]) -> bool {
+    let pat_chars: Vec<char> = pat.iter().map(|&b| char::from(b)).collect();
+    let text_chars: Vec<char> = text.iter().map(|&b| char::from(b)).collect();
+    posix_glob_chars(&pat_chars, &text_chars)
 }
 
 fn gnu_file_globs() -> Option<&'static GnuFileGlobs> {
@@ -70,7 +183,8 @@ fn gnu_file_globs() -> Option<&'static GnuFileGlobs> {
                 let matcher = (!pat.contains('/')).then(|| GnuGlobPat {
                     raw: pat.to_owned(),
                     chars: pat.chars().collect(),
-                    has_qmark: pat.contains('?'),
+                    needs_char_mode: !pat.is_ascii()
+                        || pat.contains(['?', '[', '\\']),
                 });
                 rules.push((is_inc, matcher));
             }
@@ -92,14 +206,17 @@ fn gnu_file_globs_allow(path: &Path) -> bool {
     let mut decision = None;
     for (is_inc, pat_opt) in &globs.rules {
         let Some(pat) = pat_opt else { continue };
-        let matched = if !pat.has_qmark || name_bytes.is_ascii() {
-            wildcard_match(pat.raw.as_bytes(), name_bytes, b'?', b'*')
+        let matched = if !pat.needs_char_mode && name_bytes.is_ascii() {
+            let chars = name_chars.get_or_insert_with(|| {
+                name_bytes.iter().map(|&b| char::from(b)).collect()
+            });
+            posix_glob_chars(&pat.chars, chars)
         } else if let Some(fname_str) = fname.to_str() {
             let chars =
                 name_chars.get_or_insert_with(|| fname_str.chars().collect());
-            wildcard_match(&pat.chars, chars, '?', '*')
+            posix_glob_chars(&pat.chars, chars)
         } else {
-            wildcard_match(pat.raw.as_bytes(), name_bytes, b'?', b'*')
+            posix_glob_bytes(pat.raw.as_bytes(), name_bytes)
         };
         if matched {
             decision = Some(*is_inc);

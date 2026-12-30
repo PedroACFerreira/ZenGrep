@@ -58,10 +58,15 @@ pub(crate) const WIDE: &str = "\0w";
 /// Before and after a locale-collated or non-ASCII `-i` bracket needing `GnuPosixRegex` on non-ASCII lines.
 pub(crate) const LOCALE: &str = "\0l";
 const LOCALE_END: &str = "\0L";
+/// Cross-category ASCII range in a collated locale (e.g. `[ -~]`), needing `GnuPosixRegex` on all lines.
+pub(crate) const CROSS_LOCALE: &str = "\0c";
+const CROSS_LOCALE_END: &str = "\0C";
+/// Backreference (`\1`..`\9`), verified on candidate lines by `GnuPosixRegex`.
+pub(crate) const BACKREF: &str = "\0R";
 /// Non-ASCII character under `-i` outside a bracket expression.
 pub(crate) const ICASE_NON_ASCII: &str = "\0I";
 const ICASE_NON_ASCII_END: &str = "\0i";
-/// Zero-width marker that `-i` pattern contains `\u{0130}`, `\u{0131}`, `\u{017F}`, or `\u{212A}`.
+/// Zero-width marker that `GnuPosixRegex` is also required on pure-ASCII lines.
 pub(crate) const ASCII_NEEDS_POSIX: &str = "\0A";
 /// GNU word/space shorthand escapes in UTF-8 locales (`\s`, `\S`, `\w`, `\W`, `\b`, `\B`, `\<`, `\>`).
 pub(crate) const GNU_S: &str = "\0s";
@@ -73,8 +78,20 @@ pub(crate) const GNU_NB: &str = "\0B";
 pub(crate) const GNU_LT: &str = "\0<";
 pub(crate) const GNU_GT: &str = "\0>";
 
-pub(crate) const POSIX_ENGINE_MARKS: &[&str] =
-    &[LOCALE, ICASE_NON_ASCII, GNU_S, GNU_NS, GNU_W, GNU_NW, GNU_B, GNU_NB, GNU_LT, GNU_GT];
+pub(crate) const POSIX_ENGINE_MARKS: &[&str] = &[
+    LOCALE,
+    CROSS_LOCALE,
+    BACKREF,
+    ICASE_NON_ASCII,
+    GNU_S,
+    GNU_NS,
+    GNU_W,
+    GNU_NW,
+    GNU_B,
+    GNU_NB,
+    GNU_LT,
+    GNU_GT,
+];
 
 /// How to spell what `.` and some bracket expressions match.
 ///
@@ -132,7 +149,7 @@ pub(crate) fn render(marked: &str, how: Rendering) -> String {
     out.push_str(parts.next().unwrap_or(""));
     for part in parts {
         let (mark, rest) = part.split_at(1);
-        let skip = matches!(mark, "l" | "I") || (superset && matches!(mark, "n" | "r"));
+        let skip = matches!(mark, "l" | "c" | "I") || (superset && matches!(mark, "n" | "r"));
         match (mark, how) {
             ("d", Rendering::Glibc { bytewise: true }) => {
                 out.extend(["(?:.|", PAST_UNICODE, "|", SURROGATE, ")"]);
@@ -140,7 +157,9 @@ pub(crate) fn render(marked: &str, how: Rendering) -> String {
             ("d", Rendering::Glibc { .. }) => out.extend(["(?:.|", PAST_UNICODE, ")"]),
             ("d", Rendering::NonAsciiSuperset) => out.push_str(r"(?:.|(?-u:[\x80-\xFF]))"),
             ("d", _) => out.push('.'),
-            ("n" | "r", Rendering::DfaSuperset) => out.push_str("(?:(?-u:.)*)"),
+            ("n" | "r" | "c", Rendering::DfaSuperset) => out.push_str("(?:(?-u:.)*)"),
+            ("c", _) => out.push_str("(?:(?-u:.)+)"),
+            ("R", _) => out.push_str("(?:(?-u:.)*)"),
             ("n", _) => out.push_str("(?:"),
             ("m", Rendering::Dfa | Rendering::Glibc { .. }) => {
                 out.extend(["|", PAST_UNICODE, ")"]);
@@ -229,7 +248,7 @@ fn copy_bracket_expr(
     let negated = body.starts_with('^');
     let non_ascii = !body.is_ascii();
     let (from, mut has_range, mut only_digit_ranges) = (out.len(), false, true);
-    let (mut has_wide, mut has_locale) = (non_ascii, false);
+    let (mut has_wide, mut has_locale, mut has_cross_range) = (non_ascii, false, false);
     out.push('[');
     if let Some(r) = body.strip_prefix('^') {
         out.push('^');
@@ -300,10 +319,16 @@ fn copy_bracket_expr(
                     let is_digit = s.is_ascii_digit() && c.is_ascii_digit();
                     let intra_alpha = (s.is_ascii_lowercase() && c.is_ascii_lowercase())
                         || (s.is_ascii_uppercase() && c.is_ascii_uppercase());
-                    if !(is_digit || intra_alpha) || ((negated || !is_digit) && cfg!(not(unix))) {
-                        return None;
-                    }
-                    if negated || !is_digit {
+                    if !(is_digit || intra_alpha) {
+                        if cfg!(all(unix, not(target_os = "illumos"), not(target_os = "solaris"))) {
+                            has_cross_range = true;
+                        } else {
+                            return None;
+                        }
+                    } else if negated || !is_digit {
+                        if cfg!(not(unix)) {
+                            return None;
+                        }
                         has_locale = true;
                     }
                 }
@@ -320,7 +345,9 @@ fn copy_bracket_expr(
     }
     out.push(']');
     if !allow_classes {
-        let (before, after) = if has_locale {
+        let (before, after) = if has_cross_range {
+            ("\0A\0c", CROSS_LOCALE_END)
+        } else if has_locale {
             (LOCALE, LOCALE_END)
         } else if negated {
             (NEGATED, NEGATED_END)
@@ -586,18 +613,20 @@ pub(crate) fn posix_to_rust_regex(
     word_regexp: bool,
 ) -> Option<String> {
     let (b, n, mut out) = (pat.as_bytes(), pat.len(), String::with_capacity(pat.len() + 8));
-    let (mut i, mut has_atom, mut bre_anchor_ok, mut groups) =
-        (0usize, false, true, Vec::<bool>::new());
-    let mark = |atom: &mut bool, stk: &mut [bool]| {
+    let (mut i, mut has_atom, mut bre_anchor_ok, mut bre_star_ok) = (0usize, false, true, is_bre);
+    let (mut total_groups, mut closed_mask, mut groups) = (0u16, 0u16, Vec::<(u16, bool)>::new());
+    let mark = |atom: &mut bool, stk: &mut [(u16, bool)]| {
         *atom = true;
-        if let Some(t) = stk.last_mut() {
+        if let Some((_, t)) = stk.last_mut() {
             *t = true;
         }
     };
 
     while i < n {
         let at_bre_start = bre_anchor_ok;
+        let at_bre_star_lit = bre_star_ok;
         bre_anchor_ok = false;
+        bre_star_ok = false;
         let (esc, ch, step) = if b[i] == b'\\' {
             let (nxt, len) = char_at(pat, i + 1)?;
             (true, nxt, 1 + len)
@@ -612,27 +641,38 @@ pub(crate) fn posix_to_rust_regex(
                 continue;
             }
             (e, '(') if e == is_bre => {
-                groups.push(false);
-                (has_atom, bre_anchor_ok) = (false, true);
+                total_groups = total_groups.saturating_add(1);
+                groups.push((total_groups, false));
+                (has_atom, bre_anchor_ok, bre_star_ok) = (false, true, is_bre);
                 out.push('(');
             }
             (e, ')') if e == is_bre => {
-                if !groups.pop()? {
-                    return None;
+                let (gid, group_had_atom) = groups.pop()?;
+                if (1..=9).contains(&gid) {
+                    closed_mask |= 1u16 << gid;
                 }
-                mark(&mut has_atom, &mut groups);
+                if group_had_atom {
+                    mark(&mut has_atom, &mut groups);
+                } else {
+                    has_atom = false;
+                }
                 out.push(')');
             }
             (e, '|') if e == is_bre => {
-                (has_atom, bre_anchor_ok) = (false, true);
+                (has_atom, bre_anchor_ok, bre_star_ok) = (false, true, is_bre);
                 out.push('|');
             }
             (false, '*') => {
-                if !has_atom {
-                    return None;
+                if is_bre && at_bre_star_lit {
+                    mark(&mut has_atom, &mut groups);
+                    out.push_str(r"\*");
+                } else {
+                    if !has_atom {
+                        return None;
+                    }
+                    has_atom = false;
+                    out.push('*');
                 }
-                has_atom = false;
-                out.push('*');
             }
             (e, '+' | '?') if e == is_bre => {
                 if !has_atom {
@@ -675,6 +715,9 @@ pub(crate) fn posix_to_rust_regex(
             }
             (false, '^') if !is_bre || at_bre_start => {
                 has_atom = false;
+                if is_bre && at_bre_star_lit {
+                    bre_star_ok = true;
+                }
                 out.push('^');
             }
             (false, '$')
@@ -687,11 +730,26 @@ pub(crate) fn posix_to_rust_regex(
             }
             (true, '`') => {
                 has_atom = false;
+                if is_bre && at_bre_star_lit {
+                    bre_star_ok = true;
+                }
                 out.push('^');
             }
             (true, '\'') => {
                 has_atom = false;
                 out.push('$');
+            }
+            (true, '1'..='9') => {
+                if !cfg!(all(unix, not(target_os = "illumos"), not(target_os = "solaris"))) {
+                    return None;
+                }
+                let d = (ch as u16) - (b'0' as u16);
+                if (closed_mask & (1u16 << d)) == 0 {
+                    return None;
+                }
+                mark(&mut has_atom, &mut groups);
+                out.push_str(ASCII_NEEDS_POSIX);
+                out.push_str(BACKREF);
             }
             (true, 's' | 'S' | 'w' | 'W') => {
                 if !allow_classes && cfg!(not(unix)) {
@@ -885,6 +943,15 @@ pub(crate) fn ere_escape_fixed(s: &str) -> String {
 }
 
 #[cfg(all(unix, not(target_env = "gnu"), not(target_os = "illumos"), not(target_os = "solaris")))]
+pub(crate) fn uses_native_posix_bre(pat: &str, is_ere: bool) -> bool {
+    !is_ere
+        && (1..=9).any(|d| pat.contains(&format!("\\{d}")))
+        && ![r"\|", r"\+", r"\?", r"\s", r"\S", r"\w", r"\W", r"\`", r"\'"]
+            .iter()
+            .any(|ext| pat.contains(ext))
+}
+
+#[cfg(all(unix, not(target_env = "gnu"), not(target_os = "illumos"), not(target_os = "solaris")))]
 pub(crate) fn portable_ere_for_regcomp(pat: &str, is_ere: bool) -> String {
     let mut out = String::with_capacity(pat.len() + 16);
     let b = pat.as_bytes();
@@ -967,6 +1034,11 @@ pub(crate) fn fold_gnu_utf8_icase(s: &str, is_fixed: bool) -> Option<String> {
                         out.push_str(ASCII_NEEDS_POSIX);
                     }
                     out.extend([LOCALE, brk, LOCALE_END]);
+                    rest = after_end;
+                }
+                'c' => {
+                    let (brk, after_end) = tail.split_once(CROSS_LOCALE_END)?;
+                    out.extend([ASCII_NEEDS_POSIX, CROSS_LOCALE, brk, CROSS_LOCALE_END]);
                     rest = after_end;
                 }
                 'n' => {
@@ -1088,6 +1160,25 @@ pub(crate) fn fold_gnu_utf8_icase(s: &str, is_fixed: bool) -> Option<String> {
     Some(out)
 }
 
+pub(crate) fn diagnose_posix_failure(pat: &str, is_bre: bool) -> &'static str {
+    if pat.contains("[.") || pat.contains("[=") {
+        return if is_bre { "bre_complex:collating_elem" } else { "ere_complex:collating_elem" };
+    }
+    if (1..=9).any(|d| pat.contains(&format!("\\{d}"))) {
+        return if is_bre { "bre_complex:backref" } else { "ere_complex:backref" };
+    }
+    if !is_bre && (pat.contains("{[") || pat.contains("{,") || pat.contains("{}")) {
+        return "ere_complex:ambiguous_brace";
+    }
+    if !is_bre && pat.starts_with(['*', '+', '?']) {
+        return "ere_complex:leading_quantifier";
+    }
+    if pat.contains('\\') {
+        return if is_bre { "bre_complex:escape_or_syntax" } else { "ere_complex:stray_or_syntax" };
+    }
+    if is_bre { "bre_complex:invalid_syntax" } else { "ere_complex:invalid_syntax" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1102,7 +1193,28 @@ mod tests {
     #[test]
     fn bre_ere_and_pcre2_digit_translation() {
         assert_eq!(bre_to_rust_regex("fn foo(x: i32)").as_deref(), Some(r"fn foo\(x: i32\)"));
-        assert_eq!(bre_to_rust_regex(r"\(ab\)\1"), None);
+        assert_eq!(bre_to_rust_regex(r"\1"), None);
+        assert_eq!(bre_to_rust_regex(r"\(a\1\)"), None);
+        #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
+        {
+            assert_eq!(
+                bre_to_rust_regex(r"\(ab\)\1").map(|m| render(&m, Rendering::Dfa)).as_deref(),
+                Some("(ab)(?:(?-u:.)*)")
+            );
+            assert_eq!(
+                ere_to_rust_regex(r"(ab)\1").map(|m| render(&m, Rendering::Dfa)).as_deref(),
+                Some("(ab)(?:(?-u:.)*)")
+            );
+        }
+        assert_eq!(bre_to_rust_regex("*foo").as_deref(), Some(r"\*foo"));
+        assert_eq!(bre_to_rust_regex("^*foo").as_deref(), Some(r"^\*foo"));
+        assert_eq!(bre_to_rust_regex(r"\(*foo\)").as_deref(), Some(r"(\*foo)"));
+        assert_eq!(bre_to_rust_regex(r"a\|*foo").as_deref(), Some(r"a|\*foo"));
+        assert_eq!(bre_to_rust_regex("**foo").as_deref(), Some(r"\**foo"));
+        assert_eq!(ere_to_rust_regex("(^|$)").as_deref(), Some("(^|$)"));
+        assert_eq!(ere_to_rust_regex("()foo").as_deref(), Some("()foo"));
+        assert_eq!(bre_to_rust_regex(r"\(\)foo").as_deref(), Some("()foo"));
+        assert_eq!(ere_to_rust_regex("()*foo"), None);
         assert_eq!(bre_to_rust_regex(r"\d+"), None);
         assert_eq!(bre_to_rust_regex("a^b$c").as_deref(), Some(r"a\^b\$c"));
         assert_eq!(bre_to_rust_regex("^head$").as_deref(), Some("^head$"));
@@ -1174,8 +1286,18 @@ mod tests {
                 .as_deref(),
             Some("[0-9][0-9A-Fa-f]")
         );
-        assert_eq!(posix_to_rust_regex("[!-~]", false, false, false, false, false), None);
-        assert_eq!(posix_to_rust_regex("[A-z]", false, false, false, false, false), None);
+        #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
+        {
+            let cross = posix_to_rust_regex("[!-~]", false, false, false, false, false).unwrap();
+            assert!(cross.contains(ASCII_NEEDS_POSIX) && cross.contains(CROSS_LOCALE));
+            assert_eq!(render(&cross, Rendering::Dfa), "(?:(?-u:.)+)");
+        }
+        #[cfg(any(not(unix), target_os = "illumos", target_os = "solaris"))]
+        {
+            assert_eq!(posix_to_rust_regex("[!-~]", false, false, false, false, false), None);
+            assert_eq!(posix_to_rust_regex("[A-z]", false, false, false, false, false), None);
+        }
+        assert_eq!(posix_to_rust_regex("[z-a]", false, false, false, false, false), None);
         assert_eq!(posix_to_rust_regex(r"\b+", false, true, true, false, false), None);
     }
 

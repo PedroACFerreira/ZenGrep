@@ -83,9 +83,9 @@ mod imp {
     #[derive(Debug)]
     struct GnuPosixSpec {
         id: u64,
-        patterns: Vec<CString>,
-        cflags: libc::c_int,
+        patterns: Vec<(CString, libc::c_int)>,
         word: bool,
+        whole_line: bool,
     }
 
     /// Locale-aware POSIX BRE/ERE line matcher backed by per-thread `libc::regex_t`
@@ -94,6 +94,15 @@ mod imp {
     #[derive(Clone, Debug)]
     pub(crate) struct GnuPosixRegex {
         spec: Arc<GnuPosixSpec>,
+    }
+
+    #[cfg(not(target_env = "gnu"))]
+    fn uses_native_posix_bre(pat: &str, is_ere: bool) -> bool {
+        !is_ere
+            && (1..=9).any(|d| pat.contains(&format!("\\{d}")))
+            && ![r"\|", r"\+", r"\?", r"\s", r"\S", r"\w", r"\W", r"\`", r"\'"]
+                .iter()
+                .any(|ext| pat.contains(ext))
     }
 
     #[cfg(not(target_env = "gnu"))]
@@ -170,12 +179,12 @@ mod imp {
 
     fn compile_spec(spec: &GnuPosixSpec) -> Result<Vec<CompiledRegex>, Error> {
         let mut compiled = Vec::with_capacity(spec.patterns.len());
-        for cpat in &spec.patterns {
+        for (cpat, cflags) in &spec.patterns {
             let mut raw = MaybeUninit::<libc::regex_t>::zeroed();
             // SAFETY: `cpat` is a valid NUL-terminated C string and `raw` points to
             // writable storage for `regex_t`.
             let rc = unsafe {
-                libc::regcomp(raw.as_mut_ptr(), cpat.as_ptr(), spec.cflags)
+                libc::regcomp(raw.as_mut_ptr(), cpat.as_ptr(), *cflags)
             };
             if rc != 0 {
                 let mut errbuf = [0 as libc::c_char; 256];
@@ -209,42 +218,55 @@ mod imp {
             word: bool,
             whole_line: bool,
         ) -> Result<GnuPosixRegex, Error> {
+            let icase_flag = if icase { libc::REG_ICASE } else { 0 };
             let mut c_patterns = Vec::with_capacity(raw_patterns.len());
+            let mut deferred_whole_line = false;
             for pat in raw_patterns {
+                let has_backref =
+                    (1..=9).any(|d| pat.contains(&format!("\\{d}")));
+                if whole_line && has_backref {
+                    deferred_whole_line = true;
+                }
                 #[cfg(target_env = "gnu")]
-                let effective = if whole_line {
-                    if is_ere {
-                        format!("^({pat})$")
+                let (effective, base_flag) = {
+                    let eff = if whole_line && !has_backref {
+                        if is_ere {
+                            format!("^({pat})$")
+                        } else {
+                            format!(r"^\({pat}\)$")
+                        }
                     } else {
-                        format!(r"^\({pat}\)$")
-                    }
-                } else {
-                    pat.clone()
+                        pat.clone()
+                    };
+                    (eff, if is_ere { libc::REG_EXTENDED } else { 0 })
                 };
                 #[cfg(not(target_env = "gnu"))]
-                let effective = {
-                    let ere = rewrite_portable_ere(pat, is_ere);
-                    if whole_line { format!("^({ere})$") } else { ere }
-                };
+                let (effective, base_flag) =
+                    if uses_native_posix_bre(pat, is_ere) {
+                        (pat.clone(), 0)
+                    } else {
+                        let ere = rewrite_portable_ere(pat, is_ere);
+                        let eff = if whole_line && !has_backref {
+                            format!("^({ere})$")
+                        } else {
+                            ere
+                        };
+                        (eff, libc::REG_EXTENDED)
+                    };
                 let cstr = CString::new(effective).map_err(|_| {
                     Error::new(ErrorKind::Regex(
                         "NUL byte in POSIX pattern".to_owned(),
                     ))
                 })?;
-                c_patterns.push(cstr);
+                c_patterns.push((cstr, base_flag | icase_flag));
             }
-            #[cfg(target_env = "gnu")]
-            let base_flag = if is_ere { libc::REG_EXTENDED } else { 0 };
-            #[cfg(not(target_env = "gnu"))]
-            let base_flag = libc::REG_EXTENDED;
-            let cflags = base_flag | if icase { libc::REG_ICASE } else { 0 };
 
             let id = NEXT_POSIX_SPEC_ID.fetch_add(1, Ordering::Relaxed);
             let spec = Arc::new(GnuPosixSpec {
                 id,
                 patterns: c_patterns,
-                cflags,
                 word: word && !whole_line,
+                whole_line: deferred_whole_line,
             });
             let initial = compile_spec(&spec)?;
             TLS_COMPILED.with(|slot| {
@@ -387,6 +409,15 @@ mod imp {
             line: &[u8],
             mut at: usize,
         ) -> Option<Match> {
+            if self.spec.whole_line {
+                if at > 0 {
+                    return None;
+                }
+                return self
+                    .exec_span(line, 0, line.len())
+                    .filter(|&(s, e)| s == 0 && e == line.len())
+                    .map(|(s, e)| Match::new(s, e));
+            }
             if !self.spec.word {
                 return self
                     .exec_span(line, at, line.len())
