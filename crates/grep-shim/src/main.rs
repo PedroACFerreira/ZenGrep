@@ -782,7 +782,7 @@ impl GrepOpts {
                     if !md.is_file() || md.len() > MAX_PAT_FILE {
                         return Err(Some("pattern_file_special_or_large"));
                     }
-                    let mut bytes = Vec::with_capacity((md.len() as usize).min(1 << 20) + 1);
+                    let mut bytes = Vec::with_capacity(md.len().min(1 << 20) as usize + 1);
                     let mut open_opts = fs::OpenOptions::new();
                     open_opts.read(true);
                     #[cfg(unix)]
@@ -988,6 +988,8 @@ enum InprocMatcher {
     Literals(Vec<InprocPat>),
     #[cfg(target_env = "gnu")]
     GnuPosix(Vec<GnuPosixRegex>),
+    /// All file operands were missing under `-s` (`--no-messages`) and pattern syntax is valid.
+    MissingOnly,
 }
 
 #[cfg(unix)]
@@ -1004,6 +1006,7 @@ struct InprocPlan {
     count_only: bool,
     files_with_matches: bool,
     quiet: bool,
+    no_messages: bool,
     line_number: bool,
     byte_offset: bool,
     show_filename: bool,
@@ -1958,7 +1961,7 @@ fn push_inproc_pattern(
 fn build_gnu_posix_matchers(
     opts: &GrepOpts,
     flavor: RegexFlavor,
-    is_c_locale: bool,
+    _is_c_locale: bool,
 ) -> Option<Vec<GnuPosixRegex>> {
     if !matches!(flavor, RegexFlavor::Bre | RegexFlavor::Ere)
         || !(1..=8).contains(&opts.patterns.len())
@@ -1977,11 +1980,9 @@ fn build_gnu_posix_matchers(
             return None;
         }
     }
-    if !is_c_locale {
-        unsafe {
-            libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
-            libc::setlocale(libc::LC_COLLATE, c"".as_ptr());
-        }
+    unsafe {
+        libc::setlocale(libc::LC_CTYPE, c"".as_ptr());
+        libc::setlocale(libc::LC_COLLATE, c"".as_ptr());
     }
     let mut cflags = libc::REG_NOSUB;
     if flavor == RegexFlavor::Ere {
@@ -2063,8 +2064,28 @@ fn build_inproc_plan(
         .patterns
         .iter()
         .all(|p| push_inproc_pattern(p, flavor, opts.ignore_case, &mut lit_pats).is_some());
+    let all_silent_missing = opts.no_messages
+        && !opts.recursive
+        && flavor != RegexFlavor::Pcre2
+        && (1..=8).contains(&paths.len())
+        && !paths.iter().any(|p| p == "-")
+        && cached_mds.len() == paths.len()
+        && cached_mds.iter().all(|s| matches!(s, Some(Err(()))));
     let matcher = if all_lit {
         InprocMatcher::Literals(lit_pats)
+    } else if all_silent_missing {
+        #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
+        if matches!(flavor, RegexFlavor::Bre | RegexFlavor::Ere)
+            && first_invalid_posix_pattern(
+                &opts.patterns,
+                flavor == RegexFlavor::Ere,
+                opts.ignore_case,
+            )
+            .is_some()
+        {
+            return None;
+        }
+        InprocMatcher::MissingOnly
     } else {
         #[cfg(target_env = "gnu")]
         {
@@ -2108,20 +2129,23 @@ fn build_inproc_plan(
             return None;
         }
     } else if (1..=8).contains(&paths.len())
-        && !any_missing_operand
+        && (!any_missing_operand || (opts.no_messages && !opts.recursive))
         && !paths.iter().any(|p| p == "-")
     {
         let mut total = 0u64;
         for slot in cached_mds {
-            let Some(Ok(md)) = slot.as_ref() else {
-                return None;
-            };
-            if !md.is_file() {
-                return None;
-            }
-            total = total.saturating_add(md.len());
-            if total >= limit {
-                return None;
+            match slot {
+                Some(Ok(md)) => {
+                    if !md.is_file() {
+                        return None;
+                    }
+                    total = total.saturating_add(md.len());
+                    if total >= limit {
+                        return None;
+                    }
+                }
+                Some(Err(())) if opts.no_messages && !opts.recursive => {}
+                _ => return None,
             }
         }
         StdinMode::None
@@ -2140,6 +2164,7 @@ fn build_inproc_plan(
         count_only: opts.count_only,
         files_with_matches: opts.files_with_matches,
         quiet: opts.quiet,
+        no_messages: opts.no_messages,
         line_number: opts.line_number,
         byte_offset: opts.byte_offset,
         show_filename: opts.with_filename.unwrap_or(paths.len() > 1),
@@ -2315,6 +2340,7 @@ fn match_inproc_line(plan: &InprocPlan, line: &[u8], cstr_buf: &mut Vec<u8>) -> 
             rxs.iter()
                 .any(|rx| unsafe { libc::regexec(&rx.0, ptr, 0, std::ptr::null_mut(), 0) == 0 })
         }
+        InprocMatcher::MissingOnly => false,
     }
 }
 
@@ -2343,6 +2369,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
     let stdin_cap: usize = if is_lit_matcher { 262_144 } else { 65_536 };
 
     let mut inputs: Vec<(&str, Vec<u8>)> = Vec::with_capacity(plan.paths.len());
+    let mut had_open_err = false;
     match plan.stdin_mode {
         StdinMode::Seekable => {
             let orig_pos = unsafe { libc::lseek(libc::STDIN_FILENO, 0, libc::SEEK_CUR) };
@@ -2478,15 +2505,22 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
             let mut total = 0usize;
             for p in &plan.paths {
                 let Ok(mut f) = fs::File::open(p) else {
+                    if plan.no_messages {
+                        had_open_err = true;
+                        continue;
+                    }
                     return InprocOutcome::Fallback;
                 };
+                if matches!(plan.matcher, InprocMatcher::MissingOnly) {
+                    return InprocOutcome::Fallback;
+                }
                 let Ok(md) = f.metadata() else {
                     return InprocOutcome::Fallback;
                 };
                 if !md.is_file() {
                     return InprocOutcome::Fallback;
                 }
-                let mut buf = Vec::with_capacity((md.len() as usize).min(cap) + 1);
+                let mut buf = Vec::with_capacity(md.len().min(cap as u64) as usize + 1);
                 if (&mut f).take((cap as u64) + 1).read_to_end(&mut buf).is_err() {
                     return InprocOutcome::Fallback;
                 }
@@ -2602,7 +2636,15 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
         let (cpu_us, rss_kib) = rusage_cpu_rss_kib(libc::RUSAGE_SELF);
         append_telemetry_row(prog, "single_or_seq", wall_us, cpu_us, rss_kib, total_matches);
     }
-    InprocOutcome::Done(if any_match { 0 } else { 1 })
+    InprocOutcome::Done(if plan.quiet && any_match {
+        0
+    } else if had_open_err {
+        2
+    } else if any_match {
+        0
+    } else {
+        1
+    })
 }
 
 #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]

@@ -2808,4 +2808,47 @@ fn round1_bracket_collating_and_inproc_word_recursive_parity() {
         assert_eq!(got.status.code(), exp.status.code(), "fallback zrg {args:?}");
         assert_eq!(got.stdout, exp.stdout, "fallback zrg stdout {args:?}");
     }
+
+    // Round 3: `-s` / `-qsi` with missing operands (such as `/etc/profile.d` `grepconf.sh -c` ->
+    // `grep -qsi "^COLOR.*none" /etc/GREP_COLORS`) executes in-process with exact exit codes,
+    // while invalid regexes under `-s` still report a diagnostic on stderr.
+    for args in [
+        &["-qsi", "^COLOR.*none", "missing_grep_colors"][..],
+        &["-s", "^PRELINKING=", "missing_prelink"],
+        &["-sc", "status", "missing_prelink"],
+        &["-sl", "status", "missing_prelink"],
+        &["-qsi", "status", "missing_prelink", "r2_ascii.txt"],
+        &["-qsi", "zzz_none", "missing_prelink", "r2_ascii.txt"],
+        &["-si", "status", "missing_prelink", "r2_ascii.txt"],
+    ] {
+        let got = Command::new(broken_dir.join("grep"))
+            .current_dir(dir.path())
+            .env("PATH", &broken_dir)
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap();
+        let exp = Command::new(&lay.sys)
+            .current_dir(dir.path())
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(got.status.code(), exp.status.code(), "silent missing {args:?}");
+        assert_eq!(got.stdout, exp.stdout, "silent missing stdout {args:?}");
+        assert!(got.stderr.is_empty(), "silent missing stderr {args:?}: {:?}", got.stderr);
+    }
+
+    let bad_s = Command::new(&lay.grep)
+        .current_dir(dir.path())
+        .env("PATH", &lay.path)
+        .env("ZRG_TELEMETRY", "0")
+        .env("LC_ALL", "C.UTF-8")
+        .args(["-s", "[unclosed", "missing_prelink"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_s.status.code(), Some(2));
+    assert!(!bad_s.stderr.is_empty(), "invalid regex under -s must still emit stderr");
 }

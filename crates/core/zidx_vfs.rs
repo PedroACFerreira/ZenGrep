@@ -1263,7 +1263,7 @@ fn read_bounded_owner_regular_raw(
     }
     let stamp =
         StatStamp::from_file(&f).unwrap_or_else(|| StatStamp::from_meta(&m));
-    let expected = m.len() as usize;
+    let expected = usize::try_from(m.len()).ok()?;
     let limit =
         if require_exact_len { (expected as u64) + 1 } else { max_bytes + 1 };
     let mut buf = Vec::with_capacity(expected);
@@ -2232,7 +2232,7 @@ fn is_superseded_zidx_magic(path: &Path) -> bool {
     }
     let mut magic = [0u8; 8];
     f.read_exact(&mut magic).is_ok()
-        && magic.starts_with(b"ZRGIDX")
+        && (magic.starts_with(b"ZRGIDX") || magic.starts_with(b"ZRGIDB"))
         && &magic != super::MAGIC
 }
 
