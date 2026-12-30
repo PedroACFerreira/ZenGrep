@@ -1585,7 +1585,7 @@ impl WalkParallel {
         let threads = self.threads();
         let mut stack = vec![];
         {
-            let mut visitor = builder.build();
+            let mut visitor = None;
             let mut paths = Vec::new().into_iter();
             std::mem::swap(&mut paths, &mut self.paths);
             // Send the initial set of root paths to the pool of workers. Note
@@ -1602,7 +1602,11 @@ impl WalkParallel {
                             Ok(root_device) => Some(root_device),
                             Err(err) => {
                                 let err = Error::Io(err).with_path(path);
-                                if visitor.visit(Err(err)).is_quit() {
+                                if visitor
+                                    .get_or_insert_with(|| builder.build())
+                                    .visit(Err(err))
+                                    .is_quit()
+                                {
                                     return;
                                 }
                                 continue;
@@ -1614,7 +1618,11 @@ impl WalkParallel {
                             (DirEntry::new_raw(dent, None), root_device)
                         }
                         Err(err) => {
-                            if visitor.visit(Err(err)).is_quit() {
+                            if visitor
+                                .get_or_insert_with(|| builder.build())
+                                .visit(Err(err))
+                                .is_quit()
+                            {
                                 return;
                             }
                             continue;
@@ -3227,10 +3235,10 @@ mod tests {
             .run(|| Box::new(|_| panic!("oops!")));
     }
 
-    // This should always panic and never hang. The first call to the visitor
-    // builder is used while processing the root paths. Previously, a panic on
-    // the third call occurred after the first worker had already been spawned,
-    // leaving it waiting indefinitely for workers that were never created.
+    // This should always panic and never hang. Previously, a panic on the last
+    // worker's `builder.build()` occurred after earlier workers had already
+    // been spawned, leaving them waiting indefinitely for workers that were
+    // never created.
     #[test]
     #[should_panic(expected = "builder panic")]
     fn panic_in_parallel_builder() {
@@ -3240,7 +3248,7 @@ mod tests {
         let mut builds = 0;
         WalkBuilder::new(td.path()).threads(2).build_parallel().run(|| {
             builds += 1;
-            if builds == 3 {
+            if builds == 2 {
                 panic!("builder panic");
             }
             Box::new(|_| WalkState::Continue)
@@ -3371,7 +3379,7 @@ mod tests {
                 WalkState::Continue
             })
         });
-        assert_eq!(builds.load(AtomicOrdering::SeqCst), 2);
+        assert_eq!(builds.load(AtomicOrdering::SeqCst), 1);
         assert_eq!(seen.load(AtomicOrdering::SeqCst), 1);
 
         mkdirp(td.path().join("sub1/nested"));

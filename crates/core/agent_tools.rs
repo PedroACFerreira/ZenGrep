@@ -1556,8 +1556,11 @@ fn sync_agent_skill_files(home: &Path, install: bool) -> usize {
                 }
             } else if fs::symlink_metadata(&skill_p)
                 .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-                && fs::read(&skill_p)
-                    .is_ok_and(|b| b == EMBEDDED_SKILL_MD.as_bytes())
+                && fs::read(&skill_p).is_ok_and(|b| {
+                    b == EMBEDDED_SKILL_MD.as_bytes()
+                        || b.starts_with(b"---\nname: zengrep\n")
+                        || b.starts_with(b"---\r\nname: zengrep\r\n")
+                })
                 && fs::remove_file(&skill_p).is_ok()
             {
                 let _ = fs::remove_dir(&skill_dir);
@@ -2077,7 +2080,14 @@ pub(crate) fn unwire_agent_wiring() -> anyhow::Result<usize> {
                     && !d.is_empty()
                     && !b.is_empty()
                 {
-                    manifest.insert(PathBuf::from(d), PathBuf::from(b));
+                    let (dp, bp) = (Path::new(d), Path::new(b));
+                    if dp.parent() == bp.parent()
+                        && bp.file_name().and_then(|n| n.to_str()).is_some_and(
+                            |n| n.ends_with(".stock") || n.contains(".bak."),
+                        )
+                    {
+                        manifest.insert(dp.to_path_buf(), bp.to_path_buf());
+                    }
                 }
             }
         }

@@ -572,6 +572,7 @@ struct GrepOpts {
     null_path: bool,
     null_data: bool,
     max_count: Option<String>,
+    context_ctx: Option<String>,
     before_ctx: Option<String>,
     after_ctx: Option<String>,
     color_when: Option<String>,
@@ -666,12 +667,14 @@ impl GrepOpts {
                 match slot {
                     NumSlot::MaxCount => self.max_count = Some(clamp_gnu_numeric_arg(v, u64::MAX)),
                     NumSlot::Context => {
-                        let c = norm_zero_ctx(v);
-                        self.before_ctx = c.clone();
-                        self.after_ctx = c;
+                        self.context_ctx = Some(clamp_gnu_numeric_arg(v, isize::MAX as u64));
                     }
-                    NumSlot::After => self.after_ctx = norm_zero_ctx(v),
-                    NumSlot::Before => self.before_ctx = norm_zero_ctx(v),
+                    NumSlot::After => {
+                        self.after_ctx = Some(clamp_gnu_numeric_arg(v, isize::MAX as u64));
+                    }
+                    NumSlot::Before => {
+                        self.before_ctx = Some(clamp_gnu_numeric_arg(v, isize::MAX as u64));
+                    }
                 }
             }
             OptAction::Glob(include) => {
@@ -811,9 +814,7 @@ fn translate_to_zrg_with(
         } else {
             let shorts = &s[1..];
             if !shorts.is_empty() && shorts.bytes().all(|b| b.is_ascii_digit()) {
-                let c = norm_zero_ctx(shorts);
-                opts.before_ctx = c.clone();
-                opts.after_ctx = c;
+                opts.context_ctx = Some(clamp_gnu_numeric_arg(shorts, isize::MAX as u64));
             } else {
                 for (idx, ch) in shorts.char_indices() {
                     let &(_, _, act) = OPT_TABLE
@@ -837,6 +838,10 @@ fn translate_to_zrg_with(
     }
 
     let flavor = opts.explicit_flavor.unwrap_or(RegexFlavor::Bre);
+    opts.before_ctx =
+        opts.before_ctx.take().or_else(|| opts.context_ctx.clone()).and_then(|s| norm_zero_ctx(&s));
+    opts.after_ctx =
+        opts.after_ctx.take().or_else(|| opts.context_ctx.take()).and_then(|s| norm_zero_ctx(&s));
     let has_context = opts.before_ctx.is_some() || opts.after_ctx.is_some();
 
     for (cond, reason) in [
@@ -1676,6 +1681,19 @@ mod tests {
         let c0_strs: Vec<&str> = c0.args.iter().map(|s| s.to_str().unwrap()).collect();
         assert!(
             c0_strs.contains(&"-B") && c0_strs.contains(&"--binary") && !c0_strs.contains(&"-A")
+        );
+        let a0_c2 =
+            translate_to_zrg("grep", &to_args(&["-A", "0", "-C", "2", "needle", "Cargo.toml"]))
+                .unwrap();
+        let a0_c2_strs: Vec<&str> = a0_c2.args.iter().map(|s| s.to_str().unwrap()).collect();
+        assert!(a0_c2_strs.windows(2).any(|w| w == ["-B", "2"]) && !a0_c2_strs.contains(&"-A"));
+        let a1_c3 =
+            translate_to_zrg("grep", &to_args(&["-A", "1", "-C", "3", "needle", "Cargo.toml"]))
+                .unwrap();
+        let a1_c3_strs: Vec<&str> = a1_c3.args.iter().map(|s| s.to_str().unwrap()).collect();
+        assert!(
+            a1_c3_strs.windows(2).any(|w| w == ["-A", "1"])
+                && a1_c3_strs.windows(2).any(|w| w == ["-B", "3"])
         );
         for delegated in [
             &["-ov", "needle", "Cargo.toml"][..],

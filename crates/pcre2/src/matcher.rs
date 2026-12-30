@@ -1009,11 +1009,17 @@ fn pcre2_pattern_is_single_line_safe(pat: &str) -> bool {
     let mut i = 0usize;
     while i < b.len() {
         match b[i] {
-            b'\n' | b'\r' => return false,
+            0..=0x1f if b[i] != b'\t' => return false,
             b'\\' => {
                 let Some(&esc) = b.get(i + 1) else {
                     return false;
                 };
+                if esc.is_ascii_digit()
+                    && (esc == b'0'
+                        || b.get(i + 2).is_some_and(u8::is_ascii_digit))
+                {
+                    return false;
+                }
                 let ok = matches!(
                     esc,
                     b'd' | b'w'
@@ -1037,13 +1043,16 @@ fn pcre2_pattern_is_single_line_safe(pat: &str) -> bool {
                 if b.get(i) == Some(&b'^') {
                     return false;
                 }
+                let bracket_start = i;
+                let mut prev_plain: Option<u8> = None;
                 if b.get(i) == Some(&b']') {
+                    prev_plain = Some(b']');
                     i += 1;
                 }
                 let mut closed = false;
                 while i < b.len() {
                     match b[i] {
-                        b'\n' | b'\r' => return false,
+                        0..=0x1f => return false,
                         b'[' if matches!(
                             b.get(i + 1),
                             Some(b':' | b'.' | b'=')
@@ -1069,6 +1078,7 @@ fn pcre2_pattern_is_single_line_safe(pat: &str) -> bool {
                             if !ok {
                                 return false;
                             }
+                            prev_plain = None;
                             i += 2;
                         }
                         b']' => {
@@ -1076,7 +1086,34 @@ fn pcre2_pattern_is_single_line_safe(pat: &str) -> bool {
                             closed = true;
                             break;
                         }
-                        _ => i += 1,
+                        b'-' => {
+                            if i == bracket_start
+                                || b.get(i + 1) == Some(&b']')
+                            {
+                                prev_plain = None;
+                                i += 1;
+                            } else {
+                                let Some(lo) = prev_plain else {
+                                    return false;
+                                };
+                                let Some(&hi) = b.get(i + 1) else {
+                                    return false;
+                                };
+                                if !(0x20..=0x7e).contains(&hi)
+                                    || matches!(hi, b'\\' | b'[')
+                                    || lo > hi
+                                {
+                                    return false;
+                                }
+                                prev_plain = None;
+                                i += 2;
+                            }
+                        }
+                        c => {
+                            prev_plain =
+                                (0x20..=0x7e).contains(&c).then_some(c);
+                            i += 1;
+                        }
                     }
                 }
                 if !closed {
@@ -1344,5 +1381,31 @@ mod tests {
             .build(r"\Qa+b")
             .unwrap();
         assert!(m_unclosed_q.is_match(b"a+b").unwrap());
+
+        for cross_nl_pat in [r"foo\12bar", r"foo[\t-~]bar", r"foo[\t- ]bar"] {
+            assert!(
+                !super::pcre2_pattern_is_single_line_safe(cross_nl_pat),
+                "{cross_nl_pat}"
+            );
+            let m_safe = RegexMatcherBuilder::new()
+                .utf(true)
+                .ucp(true)
+                .multi_line(true)
+                .line_terminator(Some(b'\n'))
+                .build(cross_nl_pat)
+                .unwrap();
+            assert!(
+                grep_matcher::Matcher::line_terminator(&m_safe).is_none(),
+                "{cross_nl_pat}"
+            );
+        }
+        for line_safe_pat in
+            [r"[a-zA-Z0-9_-]+", r"(a)\1", r"[ -~]+", r"[-a-z]+", r"[a-z-]+"]
+        {
+            assert!(
+                super::pcre2_pattern_is_single_line_safe(line_safe_pat),
+                "{line_safe_pat}"
+            );
+        }
     }
 }

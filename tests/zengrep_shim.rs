@@ -1929,4 +1929,37 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
         true,
         "--exclude-dir=a\\/",
     );
+
+    // Context precedence (`-A 1 -C 3`, `-A 0 -C 2`, `-B 0 -C 2`) + PCRE2 `\12` & `[\t- ]` line bounds.
+    let ctx_file = dir.path().join("ctx_prec.txt");
+    fs::write(&ctx_file, b"1\n2\n3\nMATCH\n5\n6\n7\nfoo\nbar\n").unwrap();
+    for args in [
+        &["-A", "1", "-C", "3", "MATCH", "ctx_prec.txt"][..],
+        &["-A", "0", "-C", "2", "MATCH", "ctx_prec.txt"][..],
+        &["-B", "0", "-C", "2", "MATCH", "ctx_prec.txt"][..],
+        &["-P", r"foo\12bar", "ctx_prec.txt"][..],
+        &["-P", r"foo[\t- ]bar", "ctx_prec.txt"][..],
+        &["-P", r"[\t-~]+", "ctx_prec.txt"][..],
+    ] {
+        assert_same(
+            &run_prog_lc(
+                &lay.grep,
+                Some(dir.path()),
+                &lay.path,
+                "C.UTF-8",
+                true,
+                args,
+            ),
+            &run_prog_lc(
+                &lay.sys,
+                Some(dir.path()),
+                &lay.path,
+                "C.UTF-8",
+                false,
+                args,
+            ),
+            true,
+            &format!("w17 parity {args:?}"),
+        );
+    }
 }

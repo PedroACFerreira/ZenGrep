@@ -1809,9 +1809,7 @@ fn compute_suffix_chunk_upper(grouped_raw: &[RawFileItem]) -> Vec<u32> {
                     best = best.max(1 + dp[j]);
                     break;
                 }
-                if sz_j > 0 {
-                    best = best.max(1 + dp[j + 1]);
-                }
+                best = best.max(1 + dp[j + 1]);
                 count += 1;
                 bytes += sz_j;
                 if count == zidx_codec::SUPERCHUNK_MAX_FILES {

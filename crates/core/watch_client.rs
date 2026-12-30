@@ -287,6 +287,28 @@ mod rpc {
     pub(in crate::trigram_index) fn spawn_background_watcher(
         canon_root: &Path,
     ) {
+        let dir = cache_dir();
+        let cur_stem = zidx_vfs::watch_stem(canon_root);
+        let root_prefix = &cur_stem.as_str()[..24];
+        for_each_watch_sock(&dir, |s, ent| {
+            let Some(stem) = s.strip_suffix(".wsock") else {
+                return;
+            };
+            if stem != cur_stem.as_str() && stem.starts_with(root_prefix) {
+                if let Some(mut stream) = connect_sock_in_dir(&dir, s) {
+                    let _ = stream
+                        .set_write_timeout(Some(Duration::from_millis(25)));
+                    let _ = stream
+                        .set_read_timeout(Some(Duration::from_millis(25)));
+                    let _ = stream.write_all(b"S");
+                    let _ = stream.read(&mut [0u8; 1]);
+                }
+                let _ = fs::remove_file(ent.path());
+                let _ = fs::remove_file(zidx_vfs::cache_artifact_path(
+                    &dir, stem, "wbackoff",
+                ));
+            }
+        });
         zidx_vfs::spawn_holding_flock(
             &watch_lock_path(canon_root),
             "--zrg-watch-internal",

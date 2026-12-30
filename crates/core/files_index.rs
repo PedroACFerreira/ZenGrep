@@ -1781,15 +1781,18 @@ fn execute_compact_time_sort_root(
         true
     };
 
+    const DIRS_PER_BATCH: usize = 32;
     let mut stamped = Vec::with_capacity(init_cap);
-    let n_workers = args.intra_file_threads().clamp(1, 8);
+    let n_workers = args
+        .intra_file_threads()
+        .clamp(1, 8)
+        .min(dirs.len().div_ceil(DIRS_PER_BATCH).max(1));
     if trust_indexed_mtime || n_workers == 1 || idx.num_files() < 4_096 {
         if !stamp_dirs(0..dirs.len(), &mut stamped) {
             return Ok(None);
         }
     } else {
         // One `fstatat` per file dominates here; the sort below makes the merge order irrelevant.
-        const DIRS_PER_BATCH: usize = 32;
         let (next, failed) = (AtomicUsize::new(0), AtomicBool::new(false));
         let merged = Mutex::new(&mut stamped);
         run_scoped_workers(n_workers, 256 * 1024, || {

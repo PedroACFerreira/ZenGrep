@@ -815,7 +815,8 @@ pub(super) fn execute_fused_dirfd_search(
         args.printer(mode, bufwtr.buffer()),
     )?;
     let cap_threads = if idx.num_files() > 40_000 { 8 } else { 6 };
-    let nthreads = args.threads().min(cap_threads).min(slices.len().max(1));
+    let nthreads =
+        args.threads().min(cap_threads).min(slices.len().div_ceil(4).max(1));
 
     run_cloned_workers(
         nthreads,

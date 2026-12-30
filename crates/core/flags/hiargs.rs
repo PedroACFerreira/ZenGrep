@@ -1879,9 +1879,9 @@ fn types(
     Ok(builder.build()?)
 }
 
-/// Use 10 threads for VFS directory walks (cuts kernel dcache/inode spinlock CPU by ~2.7x vs 32 SMT threads).
+/// Cap VFS directory walks at physical cores (up to 8), avoiding SMT dcache/inode spinlock contention.
 fn default_walk_threads() -> usize {
-    ignore::types::available_parallelism().min(10)
+    crate::hw_topo::physical_cores().min(8)
 }
 
 /// Find the thread count from an environment variable.
