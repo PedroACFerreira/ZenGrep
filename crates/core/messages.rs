@@ -46,8 +46,9 @@ pub(crate) fn ensure_gnu_locales() {
     if is_gnu_grep_compat() {
         static LOCALE_INIT: std::sync::Once = std::sync::Once::new();
         LOCALE_INIT.call_once(|| unsafe {
-            let empty = b"\0".as_ptr().cast::<libc::c_char>();
+            let empty = c"".as_ptr();
             let _ = libc::setlocale(libc::LC_CTYPE, empty);
+            let _ = libc::setlocale(libc::LC_COLLATE, empty);
             let _ = libc::setlocale(libc::LC_MESSAGES, empty);
         });
     }

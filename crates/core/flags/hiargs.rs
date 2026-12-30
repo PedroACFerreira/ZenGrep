@@ -684,10 +684,37 @@ impl HiArgs {
         if !self.binary.is_none() {
             builder.ban_byte(Some(b'\x00'));
         }
-        if crate::messages::is_gnu_grep_compat()
-            && let Ok(filter) = std::env::var("ZRG_GNU_LINE_FILTER")
-        {
-            builder.invalid_utf8_filter(filter.split('\n'));
+        if crate::messages::is_gnu_grep_compat() {
+            if let Ok(filter) = std::env::var("ZRG_GNU_LINE_FILTER") {
+                builder.invalid_utf8_filter(filter.split('\n'));
+            }
+            if std::env::var_os("ZRG_GNU_POSIX_LONGEST")
+                .is_some_and(|v| v == "1")
+            {
+                builder.gnu_posix_longest(true);
+            }
+            #[cfg(unix)]
+            if let Ok(superset) = std::env::var("ZRG_GNU_NON_ASCII_SUPERSET") {
+                crate::messages::ensure_gnu_locales();
+                let ascii_needs_posix =
+                    std::env::var_os("ZRG_GNU_ASCII_NEEDS_POSIX")
+                        .is_some_and(|v| v == "1");
+                if let Ok(ere) = std::env::var("ZRG_GNU_POSIX_ERE") {
+                    builder.gnu_posix_regex(
+                        ere.split('\n'),
+                        true,
+                        superset.split('\n'),
+                        ascii_needs_posix,
+                    );
+                } else if let Ok(bre) = std::env::var("ZRG_GNU_POSIX_BRE") {
+                    builder.gnu_posix_regex(
+                        bre.split('\n'),
+                        false,
+                        superset.split('\n'),
+                        ascii_needs_posix,
+                    );
+                }
+            }
         }
         let m = match builder.build_many(&self.patterns.patterns) {
             Ok(m) => m,

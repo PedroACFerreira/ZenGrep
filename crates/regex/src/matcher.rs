@@ -29,6 +29,9 @@ use crate::{
 pub struct RegexMatcherBuilder {
     config: Config,
     invalid_utf8_filter: Vec<String>,
+    gnu_posix_longest: bool,
+    #[cfg(unix)]
+    gnu_posix: Option<(Vec<String>, bool, Vec<String>, bool)>,
 }
 
 #[inline]
@@ -51,6 +54,9 @@ impl RegexMatcherBuilder {
         RegexMatcherBuilder {
             config: Config::default(),
             invalid_utf8_filter: vec![],
+            gnu_posix_longest: false,
+            #[cfg(unix)]
+            gnu_posix: None,
         }
     }
 
@@ -98,8 +104,54 @@ impl RegexMatcherBuilder {
         patterns: &[P],
     ) -> Result<RegexMatcher, Error> {
         let mut chir = self.config.build_many(patterns)?;
+        #[cfg(unix)]
+        let (gnu_posix, superset_meta) = if let Some((
+            ref raw_pats,
+            is_ere,
+            ref superset_pats,
+            ascii_needs_posix,
+        )) = self.gnu_posix
+        {
+            let posix = crate::gnu_posix::GnuPosixRegex::new(
+                raw_pats,
+                is_ere,
+                self.config.case_insensitive,
+                self.config.word,
+                self.config.whole_line,
+            )?;
+            let mut sup_chir = self.config.build_many(superset_pats)?;
+            let sup_trigrams = TrigramPlan::from_hir(sup_chir.hir());
+            if sup_chir.config().whole_line {
+                sup_chir = sup_chir.into_whole_line();
+            }
+            let sup_non_matching = sup_chir.non_matching_bytes();
+            let sup_re = sup_chir.to_regex()?;
+            (
+                Some(GnuPosixEngines {
+                    posix,
+                    non_ascii_superset: sup_re,
+                    ascii_needs_posix,
+                }),
+                Some((sup_trigrams, sup_non_matching)),
+            )
+        } else {
+            (None, None)
+        };
+        #[cfg(unix)]
+        let has_gnu_posix = gnu_posix.is_some();
+        #[cfg(not(unix))]
+        let has_gnu_posix = false;
+
+        #[cfg(unix)]
+        let trigram_plan = superset_meta.as_ref().map_or_else(
+            || TrigramPlan::from_hir(chir.hir()),
+            |(t, _)| t.clone(),
+        );
+        #[cfg(not(unix))]
         let trigram_plan = TrigramPlan::from_hir(chir.hir());
-        let gnu_word_utf8_compat = self.config.word
+
+        let gnu_word_utf8_compat = !has_gnu_posix
+            && self.config.word
             && !self.config.whole_line
             && self.config.unicode
             && is_gnu_grep_compat();
@@ -116,7 +168,8 @@ impl RegexMatcherBuilder {
         let mut config = chir.config().clone();
         config.line_terminator = chir.line_terminator();
 
-        if !gnu_word_utf8_compat
+        if !has_gnu_posix
+            && !gnu_word_utf8_compat
             && let regex_syntax::hir::HirKind::Literal(ref lit) =
                 *chir.hir().kind()
             && !lit.0.is_empty()
@@ -136,14 +189,26 @@ impl RegexMatcherBuilder {
                 non_matching_bytes: chir.non_matching_bytes(),
                 gnu_word_regexes: None,
                 invalid_utf8_filter: None,
+                longest_regex: None,
+                #[cfg(unix)]
+                gnu_posix: None,
             });
         }
+
+        #[cfg(unix)]
+        let override_non_matching = superset_meta.map(|(_, nm)| nm);
+        #[cfg(not(unix))]
+        let override_non_matching: Option<ByteSet> = None;
 
         Self::finish_automata_matcher(
             config,
             chir,
             trigram_plan,
+            override_non_matching,
             gnu_word_regexes,
+            self.gnu_posix_longest,
+            #[cfg(unix)]
+            gnu_posix,
         )
     }
 
@@ -152,9 +217,13 @@ impl RegexMatcherBuilder {
         config: Config,
         chir: crate::config::ConfiguredHIR,
         trigram_plan: TrigramPlan,
+        override_non_matching: Option<ByteSet>,
         gnu_word_regexes: Option<(Regex, Regex)>,
+        gnu_posix_longest: bool,
+        #[cfg(unix)] gnu_posix: Option<GnuPosixEngines>,
     ) -> Result<RegexMatcher, Error> {
-        let non_matching_bytes = chir.non_matching_bytes();
+        let non_matching_bytes =
+            override_non_matching.unwrap_or_else(|| chir.non_matching_bytes());
         let case_fold_prefilter = Avx512CaseFoldPrefilter::from_hir(
             chir.hir(),
             config.line_terminator.is_some(),
@@ -166,6 +235,11 @@ impl RegexMatcherBuilder {
             chir.to_regex_opts(case_fold_prefilter.as_ref().is_some_and(
                 |pre| config.case_insensitive || !pre.is_exact(),
             ))?;
+        let longest_regex = if gnu_posix_longest {
+            Some(chir.to_regex_longest()?)
+        } else {
+            None
+        };
         log::trace!("final regex: {:?}", chir.hir().to_string());
         let fast_line_regex = if case_fold_prefilter.is_some() {
             None
@@ -192,6 +266,9 @@ impl RegexMatcherBuilder {
             non_matching_bytes,
             gnu_word_regexes,
             invalid_utf8_filter: None,
+            longest_regex,
+            #[cfg(unix)]
+            gnu_posix,
         })
     }
 
@@ -215,6 +292,35 @@ impl RegexMatcherBuilder {
     ) -> &mut RegexMatcherBuilder {
         self.invalid_utf8_filter =
             patterns.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Enable POSIX leftmost-longest (`MatchKind::All`) match semantics.
+    pub fn gnu_posix_longest(
+        &mut self,
+        yes: bool,
+    ) -> &mut RegexMatcherBuilder {
+        self.gnu_posix_longest = yes;
+        self
+    }
+
+    /// Configure a Unix `libc::regcomp` companion engine for non-ASCII lines
+    /// alongside a sound Rust regex superset for candidate line scanning and
+    /// `.zidx` trigram extraction.
+    #[cfg(unix)]
+    pub fn gnu_posix_regex<P: Into<String>, S: Into<String>>(
+        &mut self,
+        raw_patterns: impl IntoIterator<Item = P>,
+        is_ere: bool,
+        non_ascii_superset: impl IntoIterator<Item = S>,
+        ascii_needs_posix: bool,
+    ) -> &mut RegexMatcherBuilder {
+        self.gnu_posix = Some((
+            raw_patterns.into_iter().map(Into::into).collect(),
+            is_ere,
+            non_ascii_superset.into_iter().map(Into::into).collect(),
+            ascii_needs_posix,
+        ));
         self
     }
 
@@ -335,6 +441,14 @@ impl RegexMatcherBuilder {
     }
 }
 
+#[cfg(unix)]
+#[derive(Clone, Debug)]
+struct GnuPosixEngines {
+    posix: crate::gnu_posix::GnuPosixRegex,
+    non_ascii_superset: Regex,
+    ascii_needs_posix: bool,
+}
+
 /// An implementation of the `Matcher` trait using Rust's standard regex
 /// library.
 #[derive(Clone, Debug)]
@@ -350,6 +464,9 @@ pub struct RegexMatcher {
     non_matching_bytes: ByteSet,
     gnu_word_regexes: Option<(Regex, Regex)>,
     invalid_utf8_filter: Option<Regex>,
+    longest_regex: Option<Regex>,
+    #[cfg(unix)]
+    gnu_posix: Option<GnuPosixEngines>,
 }
 
 #[inline]
@@ -394,7 +511,7 @@ impl RegexMatcher {
 
 /// Whether a word character starts at `at`. Invalid UTF-8 is never one.
 #[inline]
-fn gnu_word_char_at(haystack: &[u8], at: usize) -> bool {
+pub(crate) fn gnu_word_char_at(haystack: &[u8], at: usize) -> bool {
     let tail = &haystack[at..haystack.len().min(at + 4)];
     match tail.first() {
         None => false,
@@ -409,7 +526,7 @@ fn gnu_word_char_at(haystack: &[u8], at: usize) -> bool {
 
 /// Whether a word character ends at `at`.
 #[inline]
-fn gnu_word_char_before(haystack: &[u8], at: usize) -> bool {
+pub(crate) fn gnu_word_char_before(haystack: &[u8], at: usize) -> bool {
     let from = at.saturating_sub(4);
     let last = &haystack[from..at];
     last.iter().rposition(|&b| !is_utf8_continuation(b)).is_some_and(|i| {
@@ -419,8 +536,23 @@ fn gnu_word_char_before(haystack: &[u8], at: usize) -> bool {
 }
 
 #[inline]
-fn is_utf8_continuation(byte: u8) -> bool {
+pub(crate) fn is_utf8_continuation(byte: u8) -> bool {
     byte & 0xC0 == 0x80
+}
+
+#[inline]
+pub(crate) fn utf8_char_len_at(haystack: &[u8], at: usize) -> usize {
+    let tail = &haystack[at..haystack.len().min(at.saturating_add(4))];
+    match std::str::from_utf8(tail) {
+        Ok(s) => s.chars().next().map_or(1, char::len_utf8),
+        Err(e) if e.valid_up_to() > 0 => {
+            std::str::from_utf8(&tail[..e.valid_up_to()])
+                .ok()
+                .and_then(|s| s.chars().next())
+                .map_or(1, char::len_utf8)
+        }
+        Err(_) => 1,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -439,22 +571,8 @@ fn advance_empty_match(
     last_match: &mut Option<usize>,
 ) -> IterStep {
     if m.is_empty() {
-        let step = if utf8_step {
-            let tail = &haystack
-                [m.end()..haystack.len().min(m.end().saturating_add(4))];
-            match std::str::from_utf8(tail) {
-                Ok(s) => s.chars().next().map_or(1, char::len_utf8),
-                Err(e) if e.valid_up_to() > 0 => {
-                    std::str::from_utf8(&tail[..e.valid_up_to()])
-                        .ok()
-                        .and_then(|s| s.chars().next())
-                        .map_or(1, char::len_utf8)
-                }
-                Err(_) => 1,
-            }
-        } else {
-            1
-        };
+        let step =
+            if utf8_step { utf8_char_len_at(haystack, m.end()) } else { 1 };
         let Some(next) = m.end().checked_add(step) else {
             return IterStep::Stop;
         };
@@ -571,6 +689,110 @@ impl RegexMatcher {
         gc.is_match()
     }
 
+    #[inline(always)]
+    fn use_gnu_posix(&self, haystack: &[u8]) -> bool {
+        #[cfg(unix)]
+        {
+            self.gnu_posix
+                .as_ref()
+                .is_some_and(|gp| gp.ascii_needs_posix || !haystack.is_ascii())
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = haystack;
+            false
+        }
+    }
+
+    #[inline]
+    fn find_posix_longest_at(
+        &self,
+        haystack: &[u8],
+        at: usize,
+        next_term_pos: &mut Option<usize>,
+    ) -> Option<Match> {
+        let re = self.regex.as_ref()?;
+        let m = re.find(Input::new(haystack).span(at..haystack.len()))?;
+        let Some(ref longest_re) = self.longest_regex else {
+            return Some(Match::new(m.start(), m.end()));
+        };
+        let start = m.start();
+        let term_byte = self.config.line_terminator.map(|lt| lt.as_byte());
+        let line_end = match (term_byte, *next_term_pos) {
+            (None, _) => haystack.len(),
+            (Some(_), Some(end)) if start <= end => end,
+            (Some(term), _) => {
+                let end = memchr::memchr(term, &haystack[start..])
+                    .map_or(haystack.len(), |i| start + i);
+                *next_term_pos = Some(end);
+                end
+            }
+        };
+        let longest = longest_re.find(
+            Input::new(haystack).span(start..line_end).anchored(Anchored::Yes),
+        )?;
+        Some(Match::new(longest.start(), longest.end()))
+    }
+
+    #[cfg(unix)]
+    fn find_with_gnu_posix(
+        &self,
+        haystack: &[u8],
+        mut at: usize,
+    ) -> Option<Match> {
+        let gp = self.gnu_posix.as_ref()?;
+        let term_byte = self.config.line_terminator.map(|lt| lt.as_byte());
+        if haystack.is_empty() {
+            return (at == 0).then(|| gp.posix.find_in_line(b"", 0)).flatten();
+        }
+        while at <= haystack.len() {
+            if at == haystack.len()
+                && term_byte.is_some_and(|t| haystack.last() == Some(&t))
+            {
+                break;
+            }
+            let line_start = term_byte
+                .and_then(|t| memchr::memrchr(t, &haystack[..at]))
+                .map_or(0, |i| i + 1);
+            let line_end = term_byte
+                .and_then(|t| memchr::memchr(t, &haystack[at..]))
+                .map_or(haystack.len(), |i| at + i);
+            let line = &haystack[line_start..line_end];
+            let rel_at = at - line_start;
+            if !gp.ascii_needs_posix && line.is_ascii() {
+                if let Some(m) =
+                    self.find_posix_longest_at(line, rel_at, &mut None)
+                {
+                    return Some(Match::new(
+                        line_start + m.start(),
+                        line_start + m.end(),
+                    ));
+                }
+            } else if gp.non_ascii_superset.is_match(line)
+                && let Some(m) = gp.posix.find_in_line(line, rel_at)
+            {
+                return Some(Match::new(
+                    line_start + m.start(),
+                    line_start + m.end(),
+                ));
+            }
+            if line_end >= haystack.len() {
+                break;
+            }
+            at = line_end + 1;
+        }
+        None
+    }
+
+    #[cfg(not(unix))]
+    fn find_with_gnu_posix(
+        &self,
+        _haystack: &[u8],
+        _at: usize,
+    ) -> Option<Match> {
+        None
+    }
+
     #[inline]
     fn try_iter_at<E>(
         &self,
@@ -603,49 +825,84 @@ impl RegexMatcher {
             }
             return Ok(Ok(()));
         }
-        let use_gnu = self.gnu_word_regexes.is_some() && !haystack.is_ascii();
+        let use_posix = self.use_gnu_posix(haystack);
+        let use_gnu = !use_posix
+            && self.gnu_word_regexes.is_some()
+            && !haystack.is_ascii();
+        let utf8_step = use_posix
+            || use_gnu
+            || (is_gnu_grep_compat()
+                && self.config.unicode
+                && !haystack.is_ascii());
         let mut line_end = None;
         let (mut last_end, mut last_match) = (at, None);
         while last_end <= haystack.len() {
-            let opt_m = match (use_gnu, caps.as_deref_mut()) {
-                (true, Some(c)) => match self.find_next_gnu_word(
-                    haystack,
-                    last_end,
-                    &mut line_end,
-                ) {
-                    Some(m) if self.populate_gnu_captures(haystack, m, c) => {
-                        Some(m)
-                    }
-                    _ => {
-                        c.use_gnu = false;
-                        None
-                    }
-                },
-                (true, None) => {
-                    self.find_next_gnu_word(haystack, last_end, &mut line_end)
-                }
-                (false, Some(c)) => {
+            let opt_m = if use_posix {
+                let m = self.find_with_gnu_posix(haystack, last_end);
+                if let Some(c) = caps.as_deref_mut() {
                     c.use_gnu = false;
-                    let input =
-                        Input::new(haystack).span(last_end..haystack.len());
-                    self.regex
-                        .as_ref()
-                        .unwrap()
-                        .search_captures(&input, c.captures_mut());
-                    c.get(0)
+                    c.use_plain = true;
+                    c.plain_match = m;
                 }
-                (false, None) => self
-                    .regex
-                    .as_ref()
-                    .unwrap()
-                    .find(Input::new(haystack).span(last_end..haystack.len()))
-                    .map(|rm| Match::new(rm.start(), rm.end())),
+                m
+            } else {
+                match (use_gnu, caps.as_deref_mut()) {
+                    (true, Some(c)) => match self.find_next_gnu_word(
+                        haystack,
+                        last_end,
+                        &mut line_end,
+                    ) {
+                        Some(m)
+                            if self.populate_gnu_captures(haystack, m, c) =>
+                        {
+                            c.use_plain = false;
+                            Some(m)
+                        }
+                        _ => {
+                            c.use_gnu = false;
+                            c.use_plain = false;
+                            None
+                        }
+                    },
+                    (true, None) => self.find_next_gnu_word(
+                        haystack,
+                        last_end,
+                        &mut line_end,
+                    ),
+                    (false, Some(c)) if self.longest_regex.is_some() => {
+                        c.use_gnu = false;
+                        c.use_plain = true;
+                        let m = self.find_posix_longest_at(
+                            haystack,
+                            last_end,
+                            &mut line_end,
+                        );
+                        c.plain_match = m;
+                        m
+                    }
+                    (false, Some(c)) => {
+                        c.use_gnu = false;
+                        c.use_plain = false;
+                        let input = Input::new(haystack)
+                            .span(last_end..haystack.len());
+                        self.regex
+                            .as_ref()
+                            .unwrap()
+                            .search_captures(&input, c.captures_mut());
+                        c.get(0)
+                    }
+                    (false, None) => self.find_posix_longest_at(
+                        haystack,
+                        last_end,
+                        &mut line_end,
+                    ),
+                }
             };
             let Some(m) = opt_m else { break };
             match advance_empty_match(
                 haystack,
                 m,
-                use_gnu,
+                utf8_step,
                 &mut last_end,
                 &mut last_match,
             ) {
@@ -714,12 +971,13 @@ impl Matcher for RegexMatcher {
         if let Some(ref finder) = self.plain_literal {
             return Ok(Self::find_plain_at(finder, haystack, at));
         }
+        if self.use_gnu_posix(haystack) {
+            return Ok(self.find_with_gnu_posix(haystack, at));
+        }
         if self.gnu_word_regexes.is_some() && !haystack.is_ascii() {
             return Ok(self.find_next_gnu_word(haystack, at, &mut None));
         }
-        let re = self.regex.as_ref().unwrap();
-        let input = Input::new(haystack).span(at..haystack.len());
-        Ok(re.find(input).map(|m| Match::new(m.start(), m.end())))
+        Ok(self.find_posix_longest_at(haystack, at, &mut None))
     }
 
     #[inline]
@@ -804,18 +1062,33 @@ impl Matcher for RegexMatcher {
             caps.plain_match = Self::find_plain_at(finder, haystack, at);
             return Ok(caps.plain_match.is_some());
         }
+        if self.use_gnu_posix(haystack) {
+            caps.use_gnu = false;
+            caps.use_plain = true;
+            caps.plain_match = self.find_with_gnu_posix(haystack, at);
+            return Ok(caps.plain_match.is_some());
+        }
         if self.gnu_word_regexes.is_some() && !haystack.is_ascii() {
             let Some(m) = self.find_next_gnu_word(haystack, at, &mut None)
             else {
                 caps.use_gnu = false;
+                caps.use_plain = false;
                 return Ok(false);
             };
             if caps.gnu_caps.is_some() {
+                caps.use_plain = false;
                 return Ok(self.populate_gnu_captures(haystack, m, caps));
             }
         }
         caps.use_gnu = false;
+        if self.longest_regex.is_some() {
+            caps.use_plain = true;
+            caps.plain_match =
+                self.find_posix_longest_at(haystack, at, &mut None);
+            return Ok(caps.plain_match.is_some());
+        }
         let input = Input::new(haystack).span(at..haystack.len());
+        caps.use_plain = false;
         let caps = caps.captures_mut();
         self.regex.as_ref().unwrap().search_captures(&input, caps);
         Ok(caps.is_match())
@@ -831,6 +1104,11 @@ impl Matcher for RegexMatcher {
             return Ok(
                 Self::find_plain_at(finder, haystack, at).map(|m| m.end())
             );
+        }
+        if self.use_gnu_posix(haystack) {
+            return Ok(self
+                .find_with_gnu_posix(haystack, at)
+                .map(|m| m.end()));
         }
         if self.gnu_word_regexes.is_some() && !haystack.is_ascii() {
             return Ok(self
@@ -893,6 +1171,15 @@ impl RegexMatcher {
                 .find(haystack)
                 .map(|off| LineMatchKind::Confirmed(off + nlen)));
         }
+        #[cfg(unix)]
+        if let Some(ref gp) = self.gnu_posix
+            && (gp.ascii_needs_posix || !haystack.is_ascii())
+        {
+            return Ok(gp
+                .non_ascii_superset
+                .search_half(&Input::new(haystack))
+                .map(|hm| LineMatchKind::Candidate(hm.offset())));
+        }
         if let Some(ref pre) = self.case_fold_prefilter {
             let hit = pre.find_candidate(haystack);
             return Ok(if pre.is_whole_regex() {
@@ -925,6 +1212,7 @@ pub struct RegexCaptures {
     plain_match: Option<Match>,
     gnu_caps: Option<AutomataCaptures>,
     use_gnu: bool,
+    use_plain: bool,
 }
 
 impl Captures for RegexCaptures {
@@ -938,6 +1226,9 @@ impl Captures for RegexCaptures {
 
     #[inline]
     fn get(&self, i: usize) -> Option<Match> {
+        if self.use_plain {
+            return if i == 0 { self.plain_match } else { None };
+        }
         let Some(ref base_caps) = self.caps else {
             return if i == 0 { self.plain_match } else { None };
         };
@@ -958,6 +1249,7 @@ impl RegexCaptures {
             plain_match: None,
             gnu_caps: None,
             use_gnu: false,
+            use_plain: false,
         }
     }
 
@@ -971,6 +1263,7 @@ impl RegexCaptures {
             plain_match: None,
             gnu_caps,
             use_gnu: false,
+            use_plain: false,
         }
     }
 

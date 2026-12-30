@@ -231,6 +231,7 @@ version = "0.1.15"
 dependencies = [
  "bstr",
  "grep-matcher",
+ "libc",
  "log",
  "memchr",
  "regex-automata",

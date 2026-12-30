@@ -20,3 +20,6 @@ log = "0.4.20"
 memchr = "2.8.3"
 regex-automata = { version = "0.4.0" }
 regex-syntax = "0.8.0"
+
+[target.'cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))'.dependencies]
+libc = "0.2"

@@ -891,6 +891,14 @@ struct StandardImpl<'a, M: Matcher, W> {
     in_color_match: Cell<bool>,
 }
 
+#[inline]
+fn is_gnu_grep_compat() -> bool {
+    static COMPAT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *COMPAT.get_or_init(|| {
+        std::env::var_os("ZRG_GNU_GREP_COMPAT").is_some_and(|v| v == "1")
+    })
+}
+
 impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
     /// Bundle self with a searcher and return the core implementation of Sink.
     fn new(
@@ -936,6 +944,12 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
     }
 
     fn sink(&self) -> io::Result<()> {
+        if self.config().only_matching
+            && is_gnu_grep_compat()
+            && self.sunk.matches().iter().all(|m| m.is_empty())
+        {
+            return Ok(());
+        }
         self.write_search_prelude()?;
         if self.sunk.matches().is_empty() {
             if self.multi_line() && !self.is_context() {
@@ -1006,7 +1020,11 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         debug_assert!(!self.multi_line() || self.is_context());
 
         if self.config().only_matching {
+            let gnu_compat = is_gnu_grep_compat();
             for &m in self.sunk.matches() {
+                if gnu_compat && m.is_empty() {
+                    continue;
+                }
                 self.write_prelude(
                     self.sunk.absolute_byte_offset() + m.start() as u64,
                     self.sunk.line_number(),
@@ -1076,6 +1094,7 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         let spec = self.config().colors.matched();
         let bytes = self.sunk.bytes();
         let matches = self.sunk.matches();
+        let gnu_compat = is_gnu_grep_compat();
         let mut midx = 0;
         let mut count = 0;
         let mut stepper = LineStep::new(line_term, 0, bytes.len());
@@ -1084,7 +1103,9 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
             self.trim_line_terminator(bytes, &mut line);
             self.trim_ascii_prefix(bytes, &mut line);
             while !line.is_empty() {
-                if matches[midx].end() <= line.start() {
+                if matches[midx].end() <= line.start()
+                    || (gnu_compat && matches[midx].is_empty())
+                {
                     if midx + 1 < matches.len() {
                         midx += 1;
                         continue;
@@ -1403,9 +1424,7 @@ impl<'a, M: Matcher, W: WriteColor> StandardImpl<'a, M, W> {
         let bin = self.searcher.binary_detection();
         let (byte, msg) = if let Some(byte) = bin.quit_byte() {
             // GNU `grep -I` never mentions binary files.
-            if std::env::var_os("ZRG_GNU_GREP_COMPAT")
-                .is_some_and(|v| v == "1")
-            {
+            if is_gnu_grep_compat() {
                 return Ok(());
             }
             (byte, "WARNING: stopped searching binary file after match")

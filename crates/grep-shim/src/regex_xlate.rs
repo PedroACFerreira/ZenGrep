@@ -51,8 +51,30 @@ const NEGATED_END: &str = "\0m";
 /// Before and after a bracket expression with a range other than of digits.
 pub(crate) const RANGE: &str = "\0r";
 const RANGE_END: &str = "\0q";
+/// A positive digit-only range bracket in a collated UTF-8 locale (needs `regexec` only under `-o`).
+pub(crate) const DIGIT_RANGE: &str = "\0D";
 /// A bracket expression that glibc cannot match bytewise, for another reason than the above.
 pub(crate) const WIDE: &str = "\0w";
+/// Before and after a locale-collated or non-ASCII `-i` bracket needing `GnuPosixRegex` on non-ASCII lines.
+pub(crate) const LOCALE: &str = "\0l";
+const LOCALE_END: &str = "\0L";
+/// Non-ASCII character under `-i` outside a bracket expression.
+pub(crate) const ICASE_NON_ASCII: &str = "\0I";
+const ICASE_NON_ASCII_END: &str = "\0i";
+/// Zero-width marker that `-i` pattern contains `\u{0130}`, `\u{0131}`, `\u{017F}`, or `\u{212A}`.
+pub(crate) const ASCII_NEEDS_POSIX: &str = "\0A";
+/// GNU word/space shorthand escapes in UTF-8 locales (`\s`, `\S`, `\w`, `\W`, `\b`, `\B`, `\<`, `\>`).
+pub(crate) const GNU_S: &str = "\0s";
+pub(crate) const GNU_NS: &str = "\0S";
+pub(crate) const GNU_W: &str = "\0u";
+pub(crate) const GNU_NW: &str = "\0U";
+pub(crate) const GNU_B: &str = "\0b";
+pub(crate) const GNU_NB: &str = "\0B";
+pub(crate) const GNU_LT: &str = "\0<";
+pub(crate) const GNU_GT: &str = "\0>";
+
+pub(crate) const POSIX_ENGINE_MARKS: &[&str] =
+    &[LOCALE, ICASE_NON_ASCII, GNU_S, GNU_NS, GNU_W, GNU_NW, GNU_B, GNU_NB, GNU_LT, GNU_GT];
 
 /// How to spell what `.` and some bracket expressions match.
 ///
@@ -65,7 +87,41 @@ pub(crate) const WIDE: &str = "\0w";
 pub(crate) enum Rendering {
     Dfa,
     DfaSuperset,
-    Glibc { bytewise: bool },
+    Glibc {
+        bytewise: bool,
+    },
+    #[cfg_attr(any(not(unix), target_os = "illumos", target_os = "solaris"), allow(dead_code))]
+    NonAsciiSuperset,
+}
+
+fn strip_non_ascii_from_bracket(bracket: &str) -> String {
+    bracket.chars().filter(char::is_ascii).collect()
+}
+
+fn render_locale_bracket(bracket: &str, how: Rendering, out: &mut String) {
+    match how {
+        Rendering::DfaSuperset => out.push_str("(?:(?-u:.)*)"),
+        Rendering::NonAsciiSuperset => {
+            if bracket.contains(['\u{0130}', '\u{0131}', '\u{017F}', '\u{212A}']) {
+                out.push_str("(?:(?-u:.)+)");
+                return;
+            }
+            let ab = strip_non_ascii_from_bracket(bracket);
+            match ab.as_str() {
+                "[]" => out.push_str(r"(?:(?-u:[\x80-\xFF])+)"),
+                "[^]" => out.push_str("(?:(?-u:.)+)"),
+                _ => out.extend(["(?:(?-u:", &ab, r")|(?-u:[\x80-\xFF])+)"]),
+            }
+        }
+        Rendering::Dfa | Rendering::Glibc { .. } => {
+            let ab = strip_non_ascii_from_bracket(bracket);
+            match ab.as_str() {
+                "[]" => out.push_str("[a&&b]"),
+                "[^]" => out.push_str(r"(?-u:[\x00-\x7F])"),
+                _ => out.extend(["(?-u:", &ab, ")"]),
+            }
+        }
+    }
 }
 
 /// Replaces the marks in `marked`, the translation of one pattern.
@@ -76,18 +132,50 @@ pub(crate) fn render(marked: &str, how: Rendering) -> String {
     out.push_str(parts.next().unwrap_or(""));
     for part in parts {
         let (mark, rest) = part.split_at(1);
-        let skip = superset && matches!(mark, "n" | "r");
+        let skip = matches!(mark, "l" | "I") || (superset && matches!(mark, "n" | "r"));
         match (mark, how) {
             ("d", Rendering::Glibc { bytewise: true }) => {
                 out.extend(["(?:.|", PAST_UNICODE, "|", SURROGATE, ")"]);
             }
             ("d", Rendering::Glibc { .. }) => out.extend(["(?:.|", PAST_UNICODE, ")"]),
+            ("d", Rendering::NonAsciiSuperset) => out.push_str(r"(?:.|(?-u:[\x80-\xFF]))"),
             ("d", _) => out.push('.'),
             ("n" | "r", Rendering::DfaSuperset) => out.push_str("(?:(?-u:.)*)"),
             ("n", _) => out.push_str("(?:"),
             ("m", Rendering::Dfa | Rendering::Glibc { .. }) => {
                 out.extend(["|", PAST_UNICODE, ")"]);
             }
+            ("m", Rendering::NonAsciiSuperset) => out.push_str(r"|(?-u:[\x80-\xFF])+)"),
+            ("l", _) => render_locale_bracket(rest, how, &mut out),
+            ("I", Rendering::DfaSuperset) => out.push_str("(?:(?-u:.)*)"),
+            ("I", Rendering::NonAsciiSuperset) => match rest {
+                "\u{0130}" | "\u{0131}" => out.push_str(r"(?:(?-u:[iI])|(?-u:[\x80-\xFF])+)"),
+                "\u{017F}" => out.push_str(r"(?:(?-u:[sS])|(?-u:[\x80-\xFF])+)"),
+                "\u{212A}" => out.push_str(r"(?:(?-u:[kK])|(?-u:[\x80-\xFF])+)"),
+                _ => out.push_str(r"(?:(?-u:[\x80-\xFF])+)"),
+            },
+            ("I", _) => out.extend(["(?-i:", rest, ")"]),
+            ("s" | "S" | "u" | "U", Rendering::DfaSuperset) => out.push_str("(?:(?-u:.)*)"),
+            ("s", Rendering::NonAsciiSuperset) => {
+                out.push_str(r"(?:(?-u:[\t\n\x0B\x0C\r ])|(?-u:[\x80-\xFF])+)");
+            }
+            ("s", _) => out.push_str(r"(?-u:[\t\n\x0B\x0C\r ])"),
+            ("S", Rendering::NonAsciiSuperset) => {
+                out.push_str(r"(?:(?-u:[^\t\n\x0B\x0C\r ])|(?-u:[\x80-\xFF])+)");
+            }
+            ("S", _) => out.push_str(r"(?-u:[^\t\n\x0B\x0C\r ])"),
+            ("u", Rendering::NonAsciiSuperset) => {
+                out.push_str(r"(?:(?-u:[0-9A-Za-z_])|(?-u:[\x80-\xFF])+)");
+            }
+            ("u", _) => out.push_str("(?-u:[0-9A-Za-z_])"),
+            ("U", Rendering::NonAsciiSuperset) => {
+                out.push_str(r"(?:(?-u:[^0-9A-Za-z_])|(?-u:[\x80-\xFF])+)");
+            }
+            ("U", _) => out.push_str("(?-u:[^0-9A-Za-z_])"),
+            ("b", Rendering::Dfa | Rendering::Glibc { .. }) => out.push_str(r"(?-u:\b)"),
+            ("B", Rendering::Dfa | Rendering::Glibc { .. }) => out.push_str(r"(?-u:\B)"),
+            ("<", Rendering::Dfa | Rendering::Glibc { .. }) => out.push_str(r"(?-u:\b{start})"),
+            (">", Rendering::Dfa | Rendering::Glibc { .. }) => out.push_str(r"(?-u:\b{end})"),
             _ => {}
         }
         if !skip {
@@ -95,6 +183,24 @@ pub(crate) fn render(marked: &str, how: Rendering) -> String {
         }
     }
     out
+}
+
+fn posix_class_ascii_spec(cls: &str) -> Option<&'static str> {
+    match cls {
+        "alnum" => Some("0-9A-Za-z"),
+        "alpha" => Some("A-Za-z"),
+        "blank" => Some(r"\x09\x20"),
+        "cntrl" => Some(r"\x00-\x1F\x7F"),
+        "digit" => Some("0-9"),
+        "graph" => Some(r"\x21-\x7E"),
+        "lower" => Some("a-z"),
+        "print" => Some(r"\x20-\x7E"),
+        "punct" => Some(r"\x21-\x2F\x3A-\x40\x5B-\x60\x7B-\x7E"),
+        "space" => Some(r"\x09-\x0D\x20"),
+        "upper" => Some("A-Z"),
+        "xdigit" => Some("0-9A-Fa-f"),
+        _ => None,
+    }
 }
 
 /// Copies the bracket expression at `start`, returning where it ends. `allow_classes` is only set
@@ -114,10 +220,6 @@ fn copy_bracket_expr(
         Dash(char),
         Atom,
     }
-    const CLASSES: &[&str] = &[
-        "alnum", "alpha", "blank", "cntrl", "digit", "graph", "lower", "print", "punct", "space",
-        "upper", "xdigit",
-    ];
 
     if matches!(pat.as_bytes().get(start + 1), Some(b':' | b'.' | b'=')) {
         return None;
@@ -127,6 +229,7 @@ fn copy_bracket_expr(
     let negated = body.starts_with('^');
     let non_ascii = !body.is_ascii();
     let (from, mut has_range, mut only_digit_ranges) = (out.len(), false, true);
+    let (mut has_wide, mut has_locale) = (non_ascii, false);
     out.push('[');
     if let Some(r) = body.strip_prefix('^') {
         out.push('^');
@@ -143,12 +246,23 @@ fn copy_bracket_expr(
         }
         if let Some(after) = body.strip_prefix("[:") {
             let (cls, rest) = after.split_once(":]")?;
-            if !allow_classes || matches!(state, State::Dash(_)) || !CLASSES.contains(&cls) {
+            let spec = posix_class_ascii_spec(cls)?;
+            if matches!(state, State::Dash(_)) {
                 return None;
             }
-            out.push_str("[:");
-            out.push_str(cls);
-            out.push_str(":]");
+            if allow_classes {
+                out.push_str("[:");
+                out.push_str(cls);
+                out.push_str(":]");
+            } else if matches!(cls, "digit" | "xdigit") {
+                out.push_str(spec);
+                has_wide = true;
+            } else if cfg!(unix) {
+                out.push_str(spec);
+                has_locale = true;
+            } else {
+                return None;
+            }
             (state, body) = (State::Atom, rest);
             continue;
         }
@@ -166,7 +280,7 @@ fn copy_bracket_expr(
                     out.push_str(r"\-");
                     state = State::Atom;
                 }
-                State::Single(s) if allow_ranges => {
+                State::Single(s) => {
                     out.push('-');
                     state = State::Dash(s);
                     has_range = true;
@@ -182,6 +296,17 @@ fn copy_bracket_expr(
                 {
                     return None;
                 }
+                if !allow_ranges {
+                    let is_digit = s.is_ascii_digit() && c.is_ascii_digit();
+                    let intra_alpha = (s.is_ascii_lowercase() && c.is_ascii_lowercase())
+                        || (s.is_ascii_uppercase() && c.is_ascii_uppercase());
+                    if !(is_digit || intra_alpha) || ((negated || !is_digit) && cfg!(not(unix))) {
+                        return None;
+                    }
+                    if negated || !is_digit {
+                        has_locale = true;
+                    }
+                }
                 only_digit_ranges &= s.is_ascii_digit() && c.is_ascii_digit();
                 state = State::Atom;
             } else {
@@ -195,11 +320,15 @@ fn copy_bracket_expr(
     }
     out.push(']');
     if !allow_classes {
-        let (before, after) = if negated {
+        let (before, after) = if has_locale {
+            (LOCALE, LOCALE_END)
+        } else if negated {
             (NEGATED, NEGATED_END)
         } else if !only_digit_ranges {
             (RANGE, RANGE_END)
-        } else if has_range || non_ascii {
+        } else if has_range && !allow_ranges {
+            (DIGIT_RANGE, "")
+        } else if has_range || has_wide {
             (WIDE, "")
         } else {
             ("", "")
@@ -273,10 +402,6 @@ pub(crate) fn glob_may_match(glob: &[u8], text: &[u8]) -> bool {
         }
     }
     cur[n]
-}
-
-pub(crate) fn has_unescaped_ere_alt(pat: &str) -> bool {
-    scan_outside_brackets(pat, false, |c| c == b'|')
 }
 
 pub(crate) fn has_unclosed_glob_bracket(g: &str) -> bool {
@@ -560,6 +685,46 @@ pub(crate) fn posix_to_rust_regex(
                 has_atom = false;
                 out.push('$');
             }
+            (true, '`') => {
+                has_atom = false;
+                out.push('^');
+            }
+            (true, '\'') => {
+                has_atom = false;
+                out.push('$');
+            }
+            (true, 's' | 'S' | 'w' | 'W') => {
+                if !allow_classes && cfg!(not(unix)) {
+                    return None;
+                }
+                mark(&mut has_atom, &mut groups);
+                out.push_str(match (allow_classes, ch) {
+                    (true, 's') => r"[\t\n\x0B\x0C\r ]",
+                    (true, 'S') => r"[^\t\n\x0B\x0C\r ]",
+                    (true, 'w') => "[0-9A-Za-z_]",
+                    (true, _) => "[^0-9A-Za-z_]",
+                    (false, 's') => GNU_S,
+                    (false, 'S') => GNU_NS,
+                    (false, 'w') => GNU_W,
+                    (false, _) => GNU_NW,
+                });
+            }
+            (true, 'b' | 'B' | '<' | '>') => {
+                if !allow_classes && cfg!(not(unix)) {
+                    return None;
+                }
+                has_atom = false;
+                out.push_str(match (allow_classes, ch) {
+                    (true, 'b') => r"\b",
+                    (true, 'B') => r"\B",
+                    (true, '<') => r"\b{start}",
+                    (true, _) => r"\b{end}",
+                    (false, 'b') => GNU_B,
+                    (false, 'B') => GNU_NB,
+                    (false, '<') => GNU_LT,
+                    (false, _) => GNU_GT,
+                });
+            }
             (true, _) => {
                 let ok = if is_bre {
                     matches!(ch, '^' | '.' | '[' | '$' | '*' | '\\')
@@ -618,17 +783,283 @@ pub(crate) fn pattern_may_match_empty(pat: &str) -> bool {
         || EMPTY_TOKENS.iter().any(|tok| pat.contains(tok))
 }
 
+fn fold_ascii_bracket_body(body: &str) -> Option<String> {
+    let b = body.as_bytes();
+    let mut bits: u128 = 0;
+    let mut i = 0;
+    let next_atom = |idx: usize| -> Option<(u8, usize, bool)> {
+        if idx >= b.len() {
+            return None;
+        }
+        if b[idx] == b'\\' {
+            Some((*b.get(idx + 1)?, idx + 2, true))
+        } else {
+            Some((b[idx], idx + 1, false))
+        }
+    };
+    while let Some((c, next_i, escaped)) = next_atom(i) {
+        if !escaped && b.get(next_i) == Some(&b'-') {
+            let (end_c, after_end, _) = next_atom(next_i + 1)?;
+            for ch in c..=end_c {
+                bits |= 1u128 << ch;
+            }
+            i = after_end;
+        } else {
+            bits |= 1u128 << c;
+            i = next_i;
+        }
+    }
+    let lower = (bits >> b'a') & ((1u128 << 26) - 1);
+    let upper = (bits >> b'A') & ((1u128 << 26) - 1);
+    let alpha = lower | upper;
+    bits |= (alpha << b'a') | (alpha << b'A');
+    let mut out = String::with_capacity(32);
+    let push_byte = |dst: &mut String, byte: u8| match byte {
+        b'\\' | b'[' | b']' | b'-' | b'^' | b'&' | b'~' => {
+            dst.push('\\');
+            dst.push(char::from(byte));
+        }
+        0x20..=0x7E => dst.push(char::from(byte)),
+        _ => {
+            use std::fmt::Write;
+            let _ = write!(dst, "\\x{byte:02X}");
+        }
+    };
+    let mut byte = 0u8;
+    while byte < 128 {
+        if (bits >> byte) & 1 != 0 {
+            let start = byte;
+            while byte + 1 < 128 && (bits >> (byte + 1)) & 1 != 0 {
+                byte += 1;
+            }
+            push_byte(&mut out, start);
+            if byte > start {
+                if byte > start + 1 {
+                    out.push('-');
+                }
+                push_byte(&mut out, byte);
+            }
+        }
+        byte += 1;
+    }
+    if (bits >> b'i') & 1 != 0 {
+        out.push_str(r"\u{0131}");
+    }
+    if (bits >> b's') & 1 != 0 {
+        out.push_str(r"\u{017F}");
+    }
+    Some(out)
+}
+
+fn take_translated_bracket(s: &str) -> Option<(&str, &str)> {
+    let b = s.as_bytes();
+    if b.first() != Some(&b'[') {
+        return None;
+    }
+    let mut i = 1 + usize::from(b.get(1) == Some(&b'^'));
+    while i < b.len() {
+        if b[i] == b'\\' {
+            i = after_char(s, i + 1)?;
+        } else if b[i] == b']' {
+            return Some(s.split_at(i + 1));
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+#[cfg(any(all(unix, not(target_os = "illumos"), not(target_os = "solaris")), test))]
+pub(crate) fn ere_escape_fixed(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for c in s.chars() {
+        if matches!(
+            c,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+#[cfg(all(unix, not(target_env = "gnu"), not(target_os = "illumos"), not(target_os = "solaris")))]
+pub(crate) fn portable_ere_for_regcomp(pat: &str, is_ere: bool) -> String {
+    let mut out = String::with_capacity(pat.len() + 16);
+    let b = pat.as_bytes();
+    let mut i = 0;
+    let mut in_bracket = false;
+    while i < b.len() {
+        if in_bracket {
+            if b[i] == b'['
+                && let Some(&d @ (b':' | b'.' | b'=')) = b.get(i + 1)
+                && let Some(rel) =
+                    b.get(i + 2..).and_then(|s| s.windows(2).position(|w| w == [d, b']']))
+            {
+                let end = i + 4 + rel;
+                out.push_str(&pat[i..end]);
+                i = end;
+                continue;
+            }
+            if b[i] == b']' {
+                in_bracket = false;
+            }
+            let ch = pat[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b[i] == b'[' {
+            in_bracket = true;
+            out.push('[');
+            i += 1;
+            if b.get(i) == Some(&b'^') {
+                out.push('^');
+                i += 1;
+            }
+            if b.get(i) == Some(&b']') {
+                out.push(']');
+                i += 1;
+            }
+            continue;
+        }
+        if b[i] == b'\\' && i + 1 < b.len() {
+            let nxt = pat[i + 1..].chars().next().unwrap();
+            match nxt {
+                's' => out.push_str("[[:space:]]"),
+                'S' => out.push_str("[^[:space:]]"),
+                'w' => out.push_str("[[:alnum:]_]"),
+                'W' => out.push_str("[^[:alnum:]_]"),
+                '`' => out.push('^'),
+                '\'' => out.push('$'),
+                '(' | ')' | '|' | '+' | '?' | '{' | '}' if !is_ere => out.push(nxt),
+                _ => {
+                    out.push('\\');
+                    out.push(nxt);
+                }
+            }
+            i += 1 + nxt.len_utf8();
+            continue;
+        }
+        let ch = pat[i..].chars().next().unwrap();
+        if !is_ere && matches!(ch, '(' | ')' | '|' | '+' | '?' | '{' | '}') {
+            out.push('\\');
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 pub(crate) fn fold_gnu_utf8_icase(s: &str, is_fixed: bool) -> Option<String> {
-    let (mut out, mut chars) = (String::with_capacity(s.len() + 16), s.chars());
-    while let Some(c) = chars.next() {
+    let mut out = String::with_capacity(s.len() + 16);
+    let mut rest = s;
+    while !rest.is_empty() {
+        if !is_fixed && let Some(after_nul) = rest.strip_prefix('\0') {
+            let mut chars = after_nul.chars();
+            let tag = chars.next()?;
+            let tail = chars.as_str();
+            match tag {
+                'l' => {
+                    let (brk, after_end) = tail.split_once(LOCALE_END)?;
+                    if brk.contains(['\u{0130}', '\u{0131}', '\u{017F}', '\u{212A}']) {
+                        out.push_str(ASCII_NEEDS_POSIX);
+                    }
+                    out.extend([LOCALE, brk, LOCALE_END]);
+                    rest = after_end;
+                }
+                'n' => {
+                    let (brk, after_end) = tail.split_once(NEGATED_END)?;
+                    if brk.is_ascii() {
+                        let folded = fold_ascii_bracket_body(&brk[2..brk.len() - 1])?;
+                        out.extend([NEGATED, "(?-i:[^", &folded, "])", NEGATED_END, WIDE]);
+                    } else if cfg!(unix) {
+                        if brk.contains(['\u{0130}', '\u{0131}', '\u{017F}', '\u{212A}']) {
+                            out.push_str(ASCII_NEEDS_POSIX);
+                        }
+                        out.extend([LOCALE, brk, LOCALE_END]);
+                    } else {
+                        return None;
+                    }
+                    rest = after_end;
+                }
+                'r' => {
+                    let (brk, after_end) = tail.split_once(RANGE_END)?;
+                    if brk.is_ascii() {
+                        let folded = fold_ascii_bracket_body(&brk[1..brk.len() - 1])?;
+                        out.extend([RANGE, "(?-i:[", &folded, "])", RANGE_END, WIDE]);
+                    } else if cfg!(unix) {
+                        if brk.contains(['\u{0130}', '\u{0131}', '\u{017F}', '\u{212A}']) {
+                            out.push_str(ASCII_NEEDS_POSIX);
+                        }
+                        out.extend([LOCALE, brk, LOCALE_END]);
+                    } else {
+                        return None;
+                    }
+                    rest = after_end;
+                }
+                _ => {
+                    out.push('\0');
+                    out.push(tag);
+                    rest = tail;
+                }
+            }
+            continue;
+        }
+        if !is_fixed && rest.starts_with('[') {
+            let (brk, after) = take_translated_bracket(rest)?;
+            if brk.is_ascii() {
+                let negated = brk.starts_with("[^");
+                let inner = &brk[1 + usize::from(negated)..brk.len() - 1];
+                let folded = fold_ascii_bracket_body(inner)?;
+                out.extend(["(?-i:[", if negated { "^" } else { "" }, &folded, "])", WIDE]);
+            } else if cfg!(unix) {
+                if brk.contains(['\u{0130}', '\u{0131}', '\u{017F}', '\u{212A}']) {
+                    out.push_str(ASCII_NEEDS_POSIX);
+                }
+                out.extend([LOCALE, brk, LOCALE_END]);
+            } else {
+                return None;
+            }
+            rest = after;
+            continue;
+        }
+        let mut chars = rest.chars();
+        let c = chars.next()?;
+        rest = chars.as_str();
         match c {
             '\\' if !is_fixed => {
+                let mut esc = rest.chars();
+                let nxt = esc.next()?;
+                rest = esc.as_str();
                 out.push('\\');
-                out.push(chars.next()?);
+                if !nxt.is_ascii() {
+                    if cfg!(not(unix)) {
+                        return None;
+                    }
+                    out.pop();
+                    if matches!(nxt, '\u{0130}' | '\u{0131}' | '\u{017F}' | '\u{212A}') {
+                        out.push_str(ASCII_NEEDS_POSIX);
+                    }
+                    let mut buf = [0u8; 4];
+                    out.extend([ICASE_NON_ASCII, nxt.encode_utf8(&mut buf), ICASE_NON_ASCII_END]);
+                } else {
+                    out.push(nxt);
+                }
             }
-            '[' if !is_fixed => return None,
             'i' | 'I' => out.push_str(r"(?-i:[iI\u{0131}])"),
             'k' | 'K' => out.push_str("(?-i:[kK])"),
+            _ if !c.is_ascii() => {
+                if cfg!(not(unix)) {
+                    return None;
+                }
+                if matches!(c, '\u{0130}' | '\u{0131}' | '\u{017F}' | '\u{212A}') {
+                    out.push_str(ASCII_NEEDS_POSIX);
+                }
+                let mut buf = [0u8; 4];
+                out.extend([ICASE_NON_ASCII, c.encode_utf8(&mut buf), ICASE_NON_ASCII_END]);
+            }
             _ => {
                 if is_fixed
                     && matches!(
@@ -730,6 +1161,22 @@ mod tests {
             Some(r"\\\(\^a")
         );
         assert_eq!(posix_to_rust_regex("{x", false, true, true, false, true), None);
+        assert_eq!(bre_to_rust_regex(r"\`foo\'").as_deref(), Some("^foo$"));
+        assert_eq!(ere_to_rust_regex(r"\bfoo\b").as_deref(), Some(r"\bfoo\b"));
+        assert_eq!(bre_to_rust_regex(r"\<foo\>").as_deref(), Some(r"\b{start}foo\b{end}"));
+        assert_eq!(
+            ere_to_rust_regex(r"\w+\s+\S+\W+").as_deref(),
+            Some(r"[0-9A-Za-z_]+[\t\n\x0B\x0C\r ]+[^\t\n\x0B\x0C\r ]+[^0-9A-Za-z_]+")
+        );
+        assert_eq!(
+            posix_to_rust_regex("[[:digit:]][[:xdigit:]]", false, false, false, false, false)
+                .map(|m| render(&m, Rendering::Dfa))
+                .as_deref(),
+            Some("[0-9][0-9A-Fa-f]")
+        );
+        assert_eq!(posix_to_rust_regex("[!-~]", false, false, false, false, false), None);
+        assert_eq!(posix_to_rust_regex("[A-z]", false, false, false, false, false), None);
+        assert_eq!(posix_to_rust_regex(r"\b+", false, true, true, false, false), None);
     }
 
     #[test]

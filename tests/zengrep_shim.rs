@@ -231,7 +231,7 @@ fn gnu_grep_egrep_fgrep_parity_exclude_dir_and_linear_ow() {
         ("grep", &["-n", "-e", "foo", "-e", "exact", &a], false, true),
         ("grep", &["-n", "[]a]", &br], false, true),
         ("grep", &["-n", "[^]a]", &br], false, true),
-        ("grep", &["-n", r"\<foo\>", &words], false, false),
+        ("grep", &["-n", r"\<foo\>", &words], false, true),
         ("grep", &["-n", "^$", &blank], false, true),
         ("grep", &["-n", "tail-token", &nonew], false, true),
         (
@@ -253,7 +253,7 @@ fn gnu_grep_egrep_fgrep_parity_exclude_dir_and_linear_ow() {
         ("grep", &["-a", "keep", &bin], false, true),
         ("grep", &["-I", "keep", &bin], false, false),
         ("egrep", &["foo|exact", &a], false, true),
-        ("egrep", &[r"\bfoo\b", &words], false, false),
+        ("egrep", &[r"\bfoo\b", &words], false, true),
         ("fgrep", &["a.b", &a], false, true),
         ("fgrep", &["[]", &a], false, true),
     ] {
@@ -880,7 +880,7 @@ fn grep_shim_invalid_utf8() {
                 check(lc, &[flag, "-e", pat, "hay"], force);
             }
         }
-        check(lc, &["-ai", "-e", ".[^x]", "hay"], lc == "C");
+        check(lc, &["-ai", "-e", ".[^x]", "hay"], true);
         check(lc, &["-aio", "-e", "x.", "hay"], true);
         check(lc, &["-a", "-e", "x.$", "-e", "[^a]b", "hay"], true);
         // There is no empty line after the last one.
@@ -2030,4 +2030,152 @@ fn shim_expanded_zrg_acceleration_l_f_bre_intervals_and_ctx0() {
         true,
         "w19 pcre2 posix class non-c locale parity",
     );
+}
+
+#[test]
+fn shim_utf8_locale_classes_gnu_escapes_icase_and_only_matching_parity() {
+    if !system_grep_is_gnu() {
+        return;
+    }
+    let dir = Dir::new("shim_utf8_posix_and_o");
+    let Some(lay) = layout(&dir) else { return };
+
+    let mixed = dir.path().join("mixed.bin");
+    let mut mixed_bytes = Vec::new();
+    for line in [
+        &b"plain ascii 1234 12 123 foo bar foobar _foo foo_ foo!bar foo! bar"
+            [..],
+        "café CAFÉ naïve ²³ ٠١٢٣ _café café_ café!bar café! bar".as_bytes(),
+        "5 ² café_² café_5".as_bytes(),
+        "İ ı I i K K k ſ S s ß SS éa".as_bytes(),
+        &b"bad_utf8 \xff \x80 x\xed\xa0\x80f xaf \xf4\x90\x80\x80 end"[..],
+        b"",
+        b"ab abc a aaaa",
+    ] {
+        mixed_bytes.extend_from_slice(line);
+        mixed_bytes.push(b'\n');
+    }
+    fs::write(&mixed, &mixed_bytes).unwrap();
+
+    let nonl = dir.path().join("nonl.txt");
+    fs::write(&nonl, b"abc").unwrap();
+
+    let nul = dir.path().join("nul.bin");
+    fs::write(&nul, "first\0café 123\nline2\0third\0").unwrap();
+
+    let mixed_s = mixed.to_str().unwrap();
+    let nonl_s = nonl.to_str().unwrap();
+    let nul_s = nul.to_str().unwrap();
+
+    // Detect whether `en_US.UTF-8` is installed on the host.
+    let has_en_us =
+        Command::new("locale").arg("-a").output().ok().is_some_and(|o| {
+            String::from_utf8_lossy(&o.stdout).lines().any(|l| {
+                let low = l.trim().to_ascii_lowercase();
+                low == "en_us.utf8" || low == "en_us.utf-8"
+            })
+        });
+    let mut locales = vec!["C", "C.UTF-8"];
+    if has_en_us {
+        locales.push("en_US.UTF-8");
+    }
+
+    let cases: &[&[&str]] = &[
+        &["-aE", "[0-9]+", mixed_s],
+        &["-aEo", "[0-9]+", mixed_s],
+        &["-aE", "[^0-9]+", mixed_s],
+        &["-aE", "[a-z]+", mixed_s],
+        &["-aEo", "[a-z]+", mixed_s],
+        &["-aE", "[^a-z ]+", mixed_s],
+        &["-aE", "[a-z]+_[0-9]+", mixed_s],
+        &["-aEo", "[[:digit:]]+", mixed_s],
+        &["-aEo", "[[:xdigit:]]+", mixed_s],
+        &["-aEo", "x.[[:xdigit:]]", mixed_s],
+        &["-aEo", "[[:space:]]+", mixed_s],
+        &["-aEo", "[[:alpha:]]+", mixed_s],
+        &["-aEo", "[[:alnum:]]+", mixed_s],
+        &["-ao", r"\w\+", mixed_s],
+        &["-aEo", r"\w+", mixed_s],
+        &["-aEo", r"\W+", mixed_s],
+        &["-aEo", r"\s+", mixed_s],
+        &["-aEo", r"\S+", mixed_s],
+        &["-ao", r"\bfoo\b", mixed_s],
+        &["-aEo", r"\bfoo\b", mixed_s],
+        &["-aEo", r"\bcafé\b", mixed_s],
+        &["-aEo", r"\Bbar\B", mixed_s],
+        &["-ao", r"\<foo\>", mixed_s],
+        &["-aE", r"\`plain", mixed_s],
+        &["-aE", r"aaaa\'", mixed_s],
+        &["-zE", r"\`café", nul_s],
+        &["-zE", r"line2\'", nul_s],
+        &["-aEow", "foo!", mixed_s],
+        &["-aEow", "café!", mixed_s],
+        &["-aEo", "[0-9]{2,3}", mixed_s],
+        &["-ao", r"a\{2\}", mixed_s],
+        &["-aEo", "a|ab|abc", mixed_s],
+        &["-ao", "-e", "a", "-e", "ab", mixed_s],
+        &["-aEo", "a*", mixed_s],
+        &["-ao", "^", mixed_s],
+        &["-ao", "$", nonl_s],
+        &["-ao", "", mixed_s],
+        &["-aEo", "[^é]*", mixed_s],
+        &["-aEi", "[a-z]+", mixed_s],
+        &["-aEio", "[a-z]+", mixed_s],
+        &["-aEio", "[ik]+", mixed_s],
+        &["-aEio", "[is]+", mixed_s],
+        &["-aEio", "café", mixed_s],
+        &["-aFio", "café", mixed_s],
+        &["-aEio", "İ", mixed_s],
+        &["-aEio", "ı", mixed_s],
+        &["-aEio", "ſ", mixed_s],
+        &["-aEio", "K", mixed_s],
+    ];
+
+    for &lc in &locales {
+        for &args in cases {
+            if lc == "C" && args.iter().any(|a| !a.is_ascii()) {
+                continue;
+            }
+            assert_same(
+                &run_prog_lc(&lay.grep, None, &lay.path, lc, true, args),
+                &run_prog_lc(&lay.sys, None, &lay.path, lc, false, args),
+                false,
+                &format!("forced zrg {lc} {args:?}"),
+            );
+        }
+    }
+
+    // Critical delegation invariants: backreferences (`\(ab\)\1`) and `{[` MUST still delegate.
+    let br_backref = run_prog_lc(
+        &lay.grep,
+        None,
+        &lay.path,
+        "C.UTF-8",
+        true,
+        &[r"\(ab\)\1", mixed_s],
+    );
+    assert_eq!(br_backref.status.code(), Some(99));
+    assert!(
+        String::from_utf8_lossy(&br_backref.stderr).contains("(bre_complex)"),
+        "stderr={}",
+        String::from_utf8_lossy(&br_backref.stderr)
+    );
+    for ere_del in
+        [&["-E", "{[^a]", mixed_s][..], &["-E", "a{[1]}", mixed_s][..]]
+    {
+        let res =
+            run_prog_lc(&lay.grep, None, &lay.path, "C.UTF-8", true, ere_del);
+        assert_eq!(res.status.code(), Some(99), "{ere_del:?}");
+    }
+    // Invalid regex syntax delegates cleanly to real `grep` with exit status 2.
+    for bad in
+        [&["-E", "[z-a]", mixed_s][..], &["-E", r"(unclosed\w+", mixed_s][..]]
+    {
+        let got =
+            run_prog_lc(&lay.grep, None, &lay.path, "C.UTF-8", false, bad);
+        let exp =
+            run_prog_lc(&lay.sys, None, &lay.path, "C.UTF-8", false, bad);
+        assert_eq!(got.status.code(), Some(2), "{bad:?}");
+        assert_eq!(got.status.code(), exp.status.code(), "{bad:?}");
+    }
 }

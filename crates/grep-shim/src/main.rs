@@ -27,7 +27,9 @@ mod proc_shared;
 mod probe;
 mod regex_xlate;
 
-use regex_xlate::{DOT, NEGATED, RANGE, Rendering, WIDE};
+#[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
+use regex_xlate::ASCII_NEEDS_POSIX;
+use regex_xlate::{DIGIT_RANGE, DOT, NEGATED, POSIX_ENGINE_MARKS, RANGE, Rendering, WIDE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RegexFlavor {
@@ -711,7 +713,10 @@ struct TranslatedZrg {
     gnu_file_globs: Option<String>,
     /// Patterns of which one must also match for a line that is not valid UTF-8 to match.
     gnu_line_filter: Option<String>,
-    env_flags: [(&'static str, bool); 5],
+    gnu_non_ascii_superset: Option<String>,
+    gnu_posix_ere: Option<String>,
+    gnu_posix_bre: Option<String>,
+    env_flags: [(&'static str, bool); 7],
     needs_pcre2: bool,
     explicit_binary_quit: bool,
     pcre2_pat_arg_idx: Option<usize>,
@@ -1122,6 +1127,11 @@ fn translate_to_zrg_with(
                 "c" | "posix" | "c.utf-8" | "c.utf8" | "posix.utf-8" | "posix.utf8"
             )
         });
+    #[cfg(all(unix, not(target_os = "android"), not(target_env = "musl")))]
+    if !is_c_locale && !is_codepoint_collate {
+        let ok_collate = unsafe { !libc::setlocale(libc::LC_COLLATE, c"".as_ptr()).is_null() };
+        bail_if!(!ok_collate, Some("uninstalled_or_non_utf8_locale"));
+    }
     let (allow_posix_classes, allow_ranges) = (is_c_locale, is_c_locale || is_codepoint_collate);
 
     if flavor == RegexFlavor::Pcre2 {
@@ -1203,42 +1213,23 @@ fn translate_to_zrg_with(
         Some("gnu_nullable_word_utf8")
     );
 
-    if opts.only_matching && !opts.count_only {
+    if opts.only_matching && !opts.count_only && flavor == RegexFlavor::Pcre2 {
         bail_if!(
-            opts.patterns.len() != 1 || opts.patterns.iter().any(String::is_empty),
-            Some("only_matching_multi_or_empty")
+            opts.patterns.iter().any(|p| p.is_empty() || regex_xlate::pattern_may_match_empty(p)),
+            Some("only_matching_nullable")
         );
-        bail_if!(
-            (flavor == RegexFlavor::Ere && opts.patterns.iter().any(|p| p.contains('{')))
-                || (flavor == RegexFlavor::Bre && opts.patterns.iter().any(|p| p.contains(r"\{"))),
-            Some("ere_only_matching_brace")
-        );
-        if flavor != RegexFlavor::Fixed {
-            bail_if!(
-                opts.patterns.iter().any(|p| regex_xlate::pattern_may_match_empty(p)),
-                Some("only_matching_nullable")
-            );
-            let has_alt = match flavor {
-                RegexFlavor::Bre => opts.patterns.iter().any(|p| p.contains(r"\|")),
-                RegexFlavor::Ere | RegexFlavor::Pcre2 => {
-                    opts.patterns.iter().any(|p| regex_xlate::has_unescaped_ere_alt(p))
-                }
-                RegexFlavor::Fixed => false,
-            };
-            bail_if!(has_alt, Some("only_matching_alternation"));
-        }
     }
 
     let needs_gnu_utf8_icase = opts.ignore_case
         && !is_c_locale
         && matches!(flavor, RegexFlavor::Bre | RegexFlavor::Ere | RegexFlavor::Fixed);
     bail_if!(
-        needs_gnu_utf8_icase && opts.patterns.iter().any(|p| !p.is_ascii()),
+        cfg!(not(unix)) && needs_gnu_utf8_icase && opts.patterns.iter().any(|p| !p.is_ascii()),
         Some("utf8_icase_non_ascii")
     );
     let fixed_promoted = needs_gnu_utf8_icase
         && flavor == RegexFlavor::Fixed
-        && opts.patterns.iter().any(|p| p.contains(['i', 'I', 'k', 'K']));
+        && opts.patterns.iter().any(|p| p.contains(['i', 'I', 'k', 'K']) || !p.is_ascii());
 
     let non_summary =
         !opts.count_only && !opts.files_with_matches && !opts.files_without_match && !opts.quiet;
@@ -1247,7 +1238,7 @@ fn translate_to_zrg_with(
         .iter()
         .map(|pat| match flavor {
             RegexFlavor::Fixed if fixed_promoted => {
-                Ok(regex_xlate::fold_gnu_utf8_icase(pat, true).unwrap())
+                regex_xlate::fold_gnu_utf8_icase(pat, true).ok_or(Some("utf8_icase_non_ascii"))
             }
             RegexFlavor::Fixed | RegexFlavor::Pcre2 => Ok(pat.clone()),
             RegexFlavor::Bre | RegexFlavor::Ere => {
@@ -1274,11 +1265,62 @@ fn translate_to_zrg_with(
     bail_if!(pat_argv_bytes > max_pat_argv, Some("pattern_argv_too_large"));
 
     let mut line_filter = None;
-    if matches!(flavor, RegexFlavor::Bre | RegexFlavor::Ere) {
+    #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
+    let (mut gnu_non_ascii_superset, mut gnu_posix_ere, mut gnu_posix_bre, mut ascii_needs_posix) =
+        (None, None, None, false);
+    #[cfg(any(not(unix), target_os = "illumos", target_os = "solaris"))]
+    let (gnu_non_ascii_superset, gnu_posix_ere, gnu_posix_bre, ascii_needs_posix): (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        bool,
+    ) = (None, None, None, false);
+    if matches!(flavor, RegexFlavor::Bre | RegexFlavor::Ere) || fixed_promoted {
         let has = |marks: &[&str]| {
             translated_patterns.iter().any(|p| marks.iter().any(|m| p.contains(m)))
         };
-        let glibc_selects = has(&[NEGATED, RANGE]) || (opts.word_regexp && !opts.line_regexp);
+        let needs_gnu_posix = !is_c_locale
+            && (has(POSIX_ENGINE_MARKS)
+                || (opts.only_matching && non_summary && has(&[DIGIT_RANGE])));
+        if needs_gnu_posix {
+            #[cfg(any(not(unix), target_os = "illumos", target_os = "solaris"))]
+            return Err(Some(match flavor {
+                RegexFlavor::Bre => "bre_complex",
+                RegexFlavor::Ere => "ere_complex",
+                _ => "utf8_icase_non_ascii",
+            }));
+            #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
+            {
+                let is_ere = flavor != RegexFlavor::Bre;
+                let raw_pats: Vec<String> = if fixed_promoted {
+                    opts.patterns.iter().map(|p| regex_xlate::ere_escape_fixed(p)).collect()
+                } else {
+                    opts.patterns.clone()
+                };
+                if !validate_posix_patterns(&raw_pats, is_ere, opts.ignore_case) {
+                    return Err(Some(if is_ere { "ere_complex" } else { "bre_complex" }));
+                }
+                let superset: Vec<String> = translated_patterns
+                    .iter()
+                    .map(|p| regex_xlate::render(p, Rendering::NonAsciiSuperset))
+                    .collect();
+                let superset_joined = superset.join("\n");
+                let raw_joined = raw_pats.join("\n");
+                bail_if!(
+                    pat_argv_bytes + superset_joined.len() + raw_joined.len() > max_pat_argv,
+                    Some("pattern_argv_too_large")
+                );
+                gnu_non_ascii_superset = Some(superset_joined);
+                if is_ere {
+                    gnu_posix_ere = Some(raw_joined);
+                } else {
+                    gnu_posix_bre = Some(raw_joined);
+                }
+                ascii_needs_posix = has(&[ASCII_NEEDS_POSIX]);
+            }
+        }
+        let glibc_selects =
+            has(&[NEGATED, RANGE]) || needs_gnu_posix || (opts.word_regexp && !opts.line_regexp);
         let how = if !is_c_locale
             && has(&[DOT])
             && (glibc_selects || (opts.only_matching && non_summary))
@@ -1288,7 +1330,11 @@ fn translate_to_zrg_with(
                 .map(|p| regex_xlate::render(p, Rendering::DfaSuperset))
                 .collect();
             line_filter = Some(filter.join("\n"));
-            Rendering::Glibc { bytewise: !opts.ignore_case && !has(&[NEGATED, RANGE, WIDE]) }
+            Rendering::Glibc {
+                bytewise: !opts.ignore_case
+                    && !needs_gnu_posix
+                    && !has(&[NEGATED, RANGE, WIDE, DIGIT_RANGE]),
+            }
         } else {
             Rendering::Dfa
         };
@@ -1395,10 +1441,16 @@ fn translate_to_zrg_with(
     out.push("--".into());
     out.extend(paths.iter().map(OsString::from));
 
+    let posix_longest =
+        flavor != RegexFlavor::Pcre2 && non_summary && (opts.only_matching || tty_auto_color);
+
     Ok(TranslatedZrg {
         args: out,
         gnu_file_globs: (!opts.file_globs.is_empty()).then(|| opts.file_globs.join("\n")),
         gnu_line_filter: line_filter,
+        gnu_non_ascii_superset,
+        gnu_posix_ere,
+        gnu_posix_bre,
         env_flags: [
             (
                 "ZRG_GNU_UTF8_CHECK",
@@ -1417,6 +1469,8 @@ fn translate_to_zrg_with(
             ("ZRG_GNU_BINARY_CONVERT", opts.binary_handling == BinaryHandling::Default),
             ("ZRG_GNU_IMPLICIT_CWD", implicit_cwd),
             ("ZRG_GNU_EXPLICIT_BINARY_QUIT", explicit_binary_quit),
+            ("ZRG_GNU_POSIX_LONGEST", posix_longest),
+            ("ZRG_GNU_ASCII_NEEDS_POSIX", ascii_needs_posix),
         ],
         needs_pcre2: flavor == RegexFlavor::Pcre2 && !synth_never_match,
         explicit_binary_quit,
@@ -1425,6 +1479,49 @@ fn translate_to_zrg_with(
         null_path: opts.null_path,
         has_max_count: opts.max_count.is_some(),
     })
+}
+
+#[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
+fn validate_posix_patterns(raw_patterns: &[String], is_ere: bool, icase: bool) -> bool {
+    static LOCALE_INIT: std::sync::Once = std::sync::Once::new();
+    LOCALE_INIT.call_once(|| {
+        // SAFETY: Initializes CTYPE and COLLATE once from process environment.
+        unsafe {
+            let empty = c"".as_ptr();
+            let _ = libc::setlocale(libc::LC_CTYPE, empty);
+            let _ = libc::setlocale(libc::LC_COLLATE, empty);
+        }
+    });
+    #[cfg(target_env = "gnu")]
+    let base_flag = if is_ere { libc::REG_EXTENDED } else { 0 };
+    #[cfg(not(target_env = "gnu"))]
+    let base_flag = {
+        let _ = is_ere;
+        libc::REG_EXTENDED
+    };
+    let cflags = base_flag | if icase { libc::REG_ICASE } else { 0 };
+    for pat in raw_patterns {
+        #[cfg(target_env = "gnu")]
+        let Ok(cstr) = std::ffi::CString::new(pat.as_str()) else {
+            return false;
+        };
+        #[cfg(not(target_env = "gnu"))]
+        let Ok(cstr) = std::ffi::CString::new(regex_xlate::portable_ere_for_regcomp(pat, is_ere))
+        else {
+            return false;
+        };
+        let mut raw = std::mem::MaybeUninit::<libc::regex_t>::zeroed();
+        // SAFETY: `cstr` is a valid NUL-terminated string and `raw` is writable.
+        let rc = unsafe { libc::regcomp(raw.as_mut_ptr(), cstr.as_ptr(), cflags) };
+        // SAFETY: `regfree` releases allocated pattern storage whether `regcomp` succeeded or failed.
+        unsafe {
+            libc::regfree(raw.as_mut_ptr());
+        }
+        if rc != 0 {
+            return false;
+        }
+    }
+    true
 }
 
 fn run_files_without_match<R>(
@@ -1624,6 +1721,9 @@ fn main() {
     };
     set_opt_env(&mut cmd, "ZRG_GNU_FILE_GLOBS", tx.gnu_file_globs.as_deref());
     set_opt_env(&mut cmd, "ZRG_GNU_LINE_FILTER", tx.gnu_line_filter.as_deref());
+    set_opt_env(&mut cmd, "ZRG_GNU_NON_ASCII_SUPERSET", tx.gnu_non_ascii_superset.as_deref());
+    set_opt_env(&mut cmd, "ZRG_GNU_POSIX_ERE", tx.gnu_posix_ere.as_deref());
+    set_opt_env(&mut cmd, "ZRG_GNU_POSIX_BRE", tx.gnu_posix_bre.as_deref());
     for (key, on) in tx.env_flags {
         set_opt_env(&mut cmd, key, on.then_some("1"));
     }
@@ -1706,12 +1806,9 @@ mod tests {
             &["-ov", "needle", "Cargo.toml"][..],
             &["-lL", "needle", "Cargo.toml"][..],
             &["-LI", "needle", "Cargo.toml"][..],
-            &["-Eo", "a|ab", "Cargo.toml"][..],
-            &["-o", r"a\{2\}", "Cargo.toml"][..],
             &["-wxo", "needle", "Cargo.toml"][..],
             &["-E", "{[^a]", "Cargo.toml"][..],
             &["-E", "a{[1]}", "Cargo.toml"][..],
-            &["-o", "^", "Cargo.toml"][..],
             &["-rn", "--exclude-dir=.", "needle", "."][..],
             &["-rn", "--exclude-dir=..", "needle", "."][..],
             &["-rn", "--exclude-dir=.*", "needle", "."][..],
@@ -1737,6 +1834,9 @@ mod tests {
             &["-C", "0", "-A", "0", "-B", "0", "-0", "needle", "Cargo.toml"][..],
             &["-R", "-C", "0", "needle", "."][..],
             &["-o", "-C", "0", "needle", "Cargo.toml"][..],
+            &["-Eo", "a|ab", "Cargo.toml"][..],
+            &["-o", r"a\{2\}", "Cargo.toml"][..],
+            &["-o", "^", "Cargo.toml"][..],
             &["--binary-files=binary", "needle", "Cargo.toml"][..],
             &["-I", "needle", "Cargo.toml"][..],
             &["needle"][..],

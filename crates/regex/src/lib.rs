@@ -13,6 +13,8 @@ mod ast;
 mod ban;
 mod config;
 mod error;
+#[cfg(unix)]
+mod gnu_posix;
 mod literal;
 mod matcher;
 mod non_matching;
