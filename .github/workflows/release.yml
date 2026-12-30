@@ -120,7 +120,8 @@ jobs:
         run: |
           VERSION="${GITHUB_REF_NAME#v}"
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            VERSION="16.2.0-dryrun"
+            CARGO_VER="$(sed -n 's/^version = "\([^"]*\)".*$/\1/p' Cargo.toml | head -n 1)"
+            VERSION="${CARGO_VER:-16.2.1}-dryrun"
           fi
           STAGE="zengrep-${VERSION}-${{ matrix.target }}"
           mkdir -p "$STAGE/doc" "$STAGE/complete"

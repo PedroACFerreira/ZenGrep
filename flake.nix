@@ -16,7 +16,7 @@
         in {
           default = pkgs.rustPlatform.buildRustPackage {
             pname = "zengrep";
-            version = "16.2.0";
+            version = "16.2.1";
             src = pkgs.lib.cleanSource ./.;
             cargoLock.lockFile = ./Cargo.lock;
             nativeBuildInputs = [ pkgs.pkg-config pkgs.installShellFiles ];

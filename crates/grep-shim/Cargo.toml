@@ -1,6 +1,6 @@
 [package]
 name = "zrg-grep-shim"
-version = "16.2.0"
+version = "16.2.1"
 edition.workspace = true
 rust-version.workspace = true
 license = "Unlicense OR MIT"

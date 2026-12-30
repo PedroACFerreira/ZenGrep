@@ -1,3 +1,17 @@
+ZenGrep 16.2.1 (2026-12-30)
+===========================
+Performance, cross-platform compatibility, and parity update on top of `ZenGrep 16.2.0`.
+
+Highlights:
+
+* Faster indexed JSON, stats, and high-match searches plus leaner parallel walks:
+  - Propagated verified clean-watcher status into fused directory searches so `--json`, `--stats`, `--max-columns`, `-q`, and high-hit queries skip directory/file stat sweeps across unchanged indexed trees (~5.5x faster on 39,000-file repositories while keeping full hardlink and live-mutation parity).
+  - Memoized compiled pattern matchers across index fallback, eliminated cross-core atomic ignore-chain refcount churn on leaf files during parallel directory walks, and consolidated case-fold SIMD kernels to trim binary size.
+* Quieter live watchers and macOS / cross-OS hardening:
+  - Scoped macOS `FSEvents` watchers strictly to active repository and cache roots, reaped superseded background watchers automatically, cut watcher and worker CPU overhead, hardened coarse-clock racy-edit detection, and verified clean portability across Linux, macOS, Windows, BSD, 32-bit x86, ARM64, static `musl`, and WASI targets.
+* Tighter GNU/BSD `grep` shim, PCRE2, self-update, and completion parity:
+  - Hardened PCRE2 trigram extraction and non-C locale POSIX character-class parity, closed GNU and BSD `grep` shim parity gaps across locale, TTY, context, and macOS binary-collision checks while cutting probe I/O, hardened `zrg --update` verification, and synced `zsh` completions for `--update` and `--auto-update`.
+
 ZenGrep 16.2.0 (2026-12-29)
 ===========================
 Feature, reliability, and release-automation update on top of `ZenGrep 16.1.0`.
