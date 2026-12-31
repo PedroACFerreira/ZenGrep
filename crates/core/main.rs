@@ -208,7 +208,7 @@ fn try_dispatch_early_cli(
                 .and_then(|v| v.parse::<usize>().ok())
                 .map(|n| n.clamp(1, 12))
                 .unwrap_or_else(|| {
-                    (ignore::types::available_parallelism() / 2).clamp(1, 4)
+                    (ignore::types::available_parallelism() / 4).clamp(1, 2)
                 });
             let _ = trigram_index::build_index_for_root(
                 std::path::Path::new(&root),

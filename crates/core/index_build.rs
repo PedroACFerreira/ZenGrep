@@ -1637,7 +1637,11 @@ pub(crate) fn build_index_for_root_opts(
 ) -> anyhow::Result<()> {
     let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
     let canon_root = canon_root_cow.as_ref();
-    if !canon_root.is_dir() || zidx_vfs::is_pseudo_fs_root(canon_root) {
+    if !canon_root.is_dir()
+        || zidx_vfs::is_pseudo_fs_root(canon_root)
+        || (std::env::var_os("ZRG_CACHE_DIR").is_none()
+            && crate::safety_guard::is_umbrella_dir(canon_root))
+    {
         return Ok(());
     }
     let dir = cache_dir();

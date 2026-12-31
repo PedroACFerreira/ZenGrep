@@ -1266,7 +1266,8 @@ pub(crate) fn spawn_background_index_build(canon_root: &Path) {
     let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
     let canon_root = canon_root_cow.as_ref();
     if std::env::var_os("ZRG_CACHE_DIR").is_none()
-        && is_ephemeral_or_daemon_target(canon_root)
+        && (is_ephemeral_or_daemon_target(canon_root)
+            || crate::safety_guard::is_umbrella_dir(canon_root))
     {
         return;
     }

@@ -80,6 +80,38 @@ fn is_telemetry_enabled() -> bool {
     }
 }
 
+#[cfg(target_os = "linux")]
+fn linux_own_vmhwm_kb() -> Option<u64> {
+    let fd = unsafe {
+        libc::open(
+            c"/proc/self/status".as_ptr(),
+            libc::O_RDONLY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut buf = [0u8; 1536];
+    let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+    unsafe { libc::close(fd) };
+    (n > 0)
+        .then(|| {
+            buf[..(n as usize)]
+                .split(|&b| b == b'\n')
+                .find_map(|l| l.strip_prefix(b"VmHWM:"))
+                .map(|rest| {
+                    rest.iter()
+                        .skip_while(|b| !b.is_ascii_digit())
+                        .take_while(|b| b.is_ascii_digit())
+                        .fold(0u64, |acc, &b| {
+                            acc.saturating_mul(10).saturating_add((b - b'0') as u64)
+                        })
+                })
+        })
+        .flatten()
+        .filter(|&d| d > 0)
+}
+
 #[cfg(unix)]
 fn rusage_cpu_rss_kib(who: libc::c_int) -> (u64, u64) {
     unsafe {
@@ -94,6 +126,13 @@ fn rusage_cpu_rss_kib(who: libc::c_int) -> (u64, u64) {
             .saturating_mul(1_000_000)
             .saturating_add(ru.ru_stime.tv_usec as u64);
         let raw_rss = u64::try_from(ru.ru_maxrss).unwrap_or(0);
+        #[cfg(target_os = "linux")]
+        let rss_kib = if who == libc::RUSAGE_SELF {
+            linux_own_vmhwm_kb().unwrap_or(raw_rss)
+        } else {
+            raw_rss
+        };
+        #[cfg(not(target_os = "linux"))]
         let rss_kib = if cfg!(target_vendor = "apple") { raw_rss >> 10 } else { raw_rss };
         (u_us.saturating_add(s_us), rss_kib)
     }
@@ -1605,6 +1644,12 @@ fn translate_to_zrg_with(
                 } else {
                     opts.patterns.clone()
                 };
+                bail_if!(
+                    opts.patterns
+                        .iter()
+                        .any(|p| regex_xlate::has_large_posix_interval(p, !is_ere, 1000)),
+                    Some("posix_large_interval")
+                );
                 if let Some(bad_pat) =
                     first_invalid_posix_pattern(&raw_pats, is_ere, opts.ignore_case)
                 {
@@ -1969,7 +2014,12 @@ fn build_gnu_posix_matchers(
         return None;
     }
     for p in &opts.patterns {
-        if p.is_empty() || !p.is_ascii() || p.as_bytes().contains(&0) || p.contains('\n') {
+        if p.is_empty()
+            || !p.is_ascii()
+            || p.as_bytes().contains(&0)
+            || p.contains('\n')
+            || regex_xlate::has_large_posix_interval(p, flavor == RegexFlavor::Bre, 128)
+        {
             return None;
         }
         if (opts.word_regexp || opts.line_regexp)

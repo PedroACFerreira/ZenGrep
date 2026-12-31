@@ -2885,4 +2885,47 @@ fn round1_bracket_collating_and_inproc_word_recursive_parity() {
         assert_eq!(got.status.code(), exp.status.code(), "1-2 char needle {args:?}");
         assert_eq!(got.stdout, exp.stdout, "1-2 char needle stdout {args:?}");
     }
+
+    // Wide GNU bounded intervals (`{0,1500}`, `{0,32767}`) accelerate linearly through `zrg`
+    // without calling quadratic `libc::regcomp` or handing off to `/usr/bin/grep`:
+    #[cfg(target_env = "gnu")]
+    {
+        fs::write(
+            dir.path().join("wide_iv.txt"),
+            b"prefix Karnataka, India hello world\nplain line\n",
+        )
+        .unwrap();
+        let t0 = std::time::Instant::now();
+        let wide_o = Command::new(broken_dir.join("grep"))
+            .current_dir(dir.path())
+            .env("PATH", &broken_dir)
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args([
+                "-o",
+                r"Karnataka, India.\{0,1500\}\|Maharashtra, India.\{0,1500\}",
+                "wide_iv.txt",
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(wide_o.status.code(), Some(0));
+        assert_eq!(wide_o.stdout, b"Karnataka, India hello world\n");
+        let wide_32k = Command::new(broken_dir.join("grep"))
+            .current_dir(dir.path())
+            .env("PATH", &broken_dir)
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args([r"x\{0,32767\}", "one_char.txt"])
+            .output()
+            .unwrap();
+        assert_eq!(wide_32k.status.code(), Some(0));
+        assert_eq!(wide_32k.stdout, b"x\n");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(3),
+            "wide interval should run in linear time via zrg, took {:?}",
+            t0.elapsed()
+        );
+    }
 }

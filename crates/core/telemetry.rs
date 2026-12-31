@@ -340,6 +340,7 @@ struct EventRow {
     invoked_as: String,
     engine: String,
     wall_us: u64,
+    cpu_us: u64,
     rss_kb: u64,
     project: String,
 }
@@ -361,7 +362,10 @@ impl LatencyRssSummary {
         for r in rows {
             walls.push(r.wall_us);
             total_wall_us = total_wall_us.saturating_add(r.wall_us);
-            if r.rss_kb > 0 {
+            // Exclude pre-VmHWM Linux `getrusage(RUSAGE_SELF).ru_maxrss` parent-inheritance
+            // artifacts (>= 512 MiB reported RSS with < 20 ms total CPU is physically impossible
+            // post-`execve`, occurring when a 40+ GiB IDE spawns a sub-millisecond `inproc` grep).
+            if r.rss_kb > 0 && !(r.rss_kb >= 524_288 && r.cpu_us < 20_000) {
                 rss.push(r.rss_kb);
             }
         }
@@ -418,6 +422,7 @@ fn load_event_rows() -> (PathBuf, Vec<EventRow>) {
                         invoked_as: cols[1].to_owned(),
                         engine: cols[2].to_owned(),
                         wall_us: cols[3].parse().unwrap_or(0),
+                        cpu_us: cols[4].parse().unwrap_or(0),
                         rss_kb: cols[5].parse().unwrap_or(0),
                         project: cols[7].to_owned(),
                     });

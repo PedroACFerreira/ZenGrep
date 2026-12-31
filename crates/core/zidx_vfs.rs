@@ -991,7 +991,8 @@ pub(super) fn spawn_holding_flock(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .process_group(0);
-    let is_bg_build = internal_flag == "--zrg-build-index-internal";
+    let is_bg_daemon = internal_flag == "--zrg-build-index-internal"
+        || internal_flag == "--zrg-watch-internal";
     unsafe {
         cmd.pre_exec(move || {
             let _ = libc::setsid();
@@ -1002,17 +1003,41 @@ pub(super) fn spawn_holding_flock(
             {
                 return Err(io::Error::last_os_error());
             }
-            if is_bg_build {
-                // Keep background index builds polite so foreground searches and desktop work stay crisp.
-                let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+            if is_bg_daemon {
+                // Keep background indexers and watchers at true idle CPU/IO priority so
+                // foreground searches, builds, and desktop responsiveness take 100% precedence.
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = libc::setpriority(
+                        libc::PRIO_DARWIN_PROCESS,
+                        0,
+                        libc::PRIO_DARWIN_BG,
+                    );
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    let _ = libc::setpriority(libc::PRIO_PROCESS, 0, 19);
+                }
                 #[cfg(target_os = "linux")]
                 {
-                    let prio: libc::c_int = 0;
+                    let mut param: libc::sched_param = std::mem::zeroed();
+                    param.sched_priority = 0;
+                    if libc::sched_setscheduler(0, libc::SCHED_IDLE, &param)
+                        != 0
+                    {
+                        let _ = libc::sched_setscheduler(
+                            0,
+                            libc::SCHED_BATCH,
+                            &param,
+                        );
+                    }
+                    const IOPRIO_WHO_PROCESS: libc::c_int = 1;
+                    const IOPRIO_CLASS_IDLE: libc::c_int = 3 << 13;
                     let _ = libc::syscall(
-                        libc::SYS_sched_setscheduler,
+                        libc::SYS_ioprio_set,
+                        IOPRIO_WHO_PROCESS,
                         0,
-                        libc::SCHED_BATCH,
-                        &prio,
+                        IOPRIO_CLASS_IDLE,
                     );
                 }
             }

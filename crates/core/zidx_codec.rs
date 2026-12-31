@@ -1249,7 +1249,7 @@ mod pcre2_plan {
                 .ok()?
                 .parse::<u32>()
                 .ok()
-                .filter(|&v| v <= 1000)
+                .filter(|&v| v <= 32_767)
         };
 
         let mut j = skip_ws(i + 1);
