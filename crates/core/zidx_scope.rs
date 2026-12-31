@@ -524,33 +524,85 @@ impl<'a> QueryScope<'a> {
         Some(name)
     }
 
+    /// Returns up to two `[start, end)` index spans in `self.idx.dirs()` covering every directory
+    /// whose `rel` can pass `rel_within_sub(_, self.sub_prefix)`, or `None` if a probed string-pool
+    /// block fails checksum verification.
+    #[inline]
+    pub fn sub_scoped_dir_spans(&self) -> Option<[std::ops::Range<usize>; 2]> {
+        let dirs = self.idx.dirs();
+        let Some(sp) = self.sub_prefix.filter(|s| !s.is_empty()) else {
+            return Some([0..dirs.len(), 0..0]);
+        };
+        let corrupt = std::cell::Cell::new(false);
+        let get_rel = |d: &DiskDirRec| -> &str {
+            match self.idx.str_at(d.rel_off, d.rel_len()) {
+                Some(s) => s,
+                None => {
+                    corrupt.set(true);
+                    ""
+                }
+            }
+        };
+        let exact = dirs.partition_point(|d| get_rel(d) < sp);
+        if corrupt.get() {
+            return None;
+        }
+        let exact_end = if dirs.get(exact).is_some_and(|d| get_rel(d) == sp) {
+            exact + 1
+        } else {
+            exact
+        };
+        if corrupt.get() {
+            return None;
+        }
+        let pref = format!("{sp}/");
+        let sub_start = exact_end
+            + dirs[exact_end..]
+                .partition_point(|d| get_rel(d) < pref.as_str());
+        if corrupt.get() {
+            return None;
+        }
+        let sub_end = sub_start
+            + dirs[sub_start..]
+                .partition_point(|d| get_rel(d).starts_with(pref.as_str()));
+        (!corrupt.get()).then_some([exact..exact_end, sub_start..sub_end])
+    }
+
     pub fn follow_is_safe(&self) -> bool {
         if (self.idx.hdr.flags & HDR_FLAG_FOLLOW_READY) != 0 {
             return true;
         }
-        let has_globs = !self.args.globs().is_empty();
-        for drec in self.idx.dirs() {
-            if !drec.is_follow_unsafe() {
-                continue;
-            }
-            let Some(d_rel) = self.idx.str_at(drec.rel_off, drec.rel_len())
-            else {
-                return false;
-            };
-            let Some(local_d) = rel_within_sub(d_rel, self.sub_prefix) else {
-                continue;
-            };
-            if has_globs
-                && !local_d.is_empty()
-                && self
-                    .args
-                    .globs()
-                    .matched(&self.display_path(local_d), true)
-                    .is_ignore()
-            {
-                continue;
-            }
+        let Some(spans) = self.sub_scoped_dir_spans() else {
             return false;
+        };
+        let dirs = self.idx.dirs();
+        let has_globs = !self.args.globs().is_empty();
+        for range in spans {
+            for drec in &dirs[range] {
+                if !drec.is_follow_unsafe() {
+                    continue;
+                }
+                let Some(d_rel) =
+                    self.idx.str_at(drec.rel_off, drec.rel_len())
+                else {
+                    return false;
+                };
+                let Some(local_d) = rel_within_sub(d_rel, self.sub_prefix)
+                else {
+                    continue;
+                };
+                if has_globs
+                    && !local_d.is_empty()
+                    && self
+                        .args
+                        .globs()
+                        .matched(&self.display_path(local_d), true)
+                        .is_ignore()
+                {
+                    continue;
+                }
+                return false;
+            }
         }
         true
     }
@@ -562,44 +614,52 @@ impl<'a> QueryScope<'a> {
         if !self.args.follow() {
             return true;
         }
-        for drec in self.idx.dirs() {
-            if (skip_hidden_dirs && drec.is_hidden_default())
-                || (drec.is_follow_only() && drec.is_follow_unsafe())
-            {
-                continue;
-            }
-            let Some(dr) = self.idx.str_at(drec.rel_off, drec.rel_len())
-            else {
-                return false;
-            };
-            if rel_within_sub(dr, self.sub_prefix).is_none() {
-                continue;
-            }
-            let Some(dir_recs) = self.idx.dir_files(drec) else {
-                return false;
-            };
-            let start = drec.first_file as usize;
-            for (off_i, frec) in dir_recs.iter().enumerate() {
-                if (frec.flags & FILE_FLAG_SYMLINK) == 0 {
-                    continue;
-                }
-                if !self.args.hidden()
-                    && (frec.flags & FILE_FLAG_HIDDEN_DEFAULT) != 0
-                    && !self.hidden_file_visible(start + off_i)
+        let Some(spans) = self.sub_scoped_dir_spans() else {
+            return false;
+        };
+        let dirs = self.idx.dirs();
+        for range in spans {
+            for drec in &dirs[range] {
+                if (skip_hidden_dirs && drec.is_hidden_default())
+                    || (drec.is_follow_only() && drec.is_follow_unsafe())
                 {
                     continue;
                 }
-                let Some(nm) = self.idx.rec_name(frec) else { return false };
-                if !is_valid_basename(nm) {
+                let Some(dr) = self.idx.str_at(drec.rel_off, drec.rel_len())
+                else {
                     return false;
+                };
+                if rel_within_sub(dr, self.sub_prefix).is_none() {
+                    continue;
                 }
-                let full = join_rel(self.idx_root, dr).join(nm);
-                match fs::metadata(&full) {
-                    Ok(tm) if !tm.is_file() => return false,
-                    Err(_) if fs::symlink_metadata(&full).is_ok() => {
+                let Some(dir_recs) = self.idx.dir_files(drec) else {
+                    return false;
+                };
+                let start = drec.first_file as usize;
+                for (off_i, frec) in dir_recs.iter().enumerate() {
+                    if (frec.flags & FILE_FLAG_SYMLINK) == 0 {
+                        continue;
+                    }
+                    if !self.args.hidden()
+                        && (frec.flags & FILE_FLAG_HIDDEN_DEFAULT) != 0
+                        && !self.hidden_file_visible(start + off_i)
+                    {
+                        continue;
+                    }
+                    let Some(nm) = self.idx.rec_name(frec) else {
+                        return false;
+                    };
+                    if !is_valid_basename(nm) {
                         return false;
                     }
-                    _ => {}
+                    let full = join_rel(self.idx_root, dr).join(nm);
+                    match fs::metadata(&full) {
+                        Ok(tm) if !tm.is_file() => return false,
+                        Err(_) if fs::symlink_metadata(&full).is_ok() => {
+                            return false;
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -829,19 +889,26 @@ impl<'a> QueryScope<'a> {
         let need_disp = check_globs || want_disp_base || want_full_disp;
         let req_suffixes = self.args.required_basename_suffixes();
 
-        let mut slices = Vec::with_capacity(dirs.len().min(256) + 16);
+        let Some(spans) = self.sub_scoped_dir_spans() else {
+            return Vec::new();
+        };
+        let span_len = spans[0].len() + spans[1].len();
+        let mut slices = Vec::with_capacity(span_len.min(256) + 16);
         let mut scoped_files = 0usize;
-        for (di, drec) in dirs.iter().enumerate() {
-            if drec.num_files == 0 || !dir_ok(di, drec) {
-                continue;
-            }
-            scoped_files += drec.num_files as usize;
-            let (mut cur, end_all) =
-                (drec.first_file, drec.first_file + drec.num_files);
-            while cur < end_all {
-                let step_end = (cur + SLICE_FILES).min(end_all);
-                slices.push((di as u32, cur, step_end));
-                cur = step_end;
+        for range in spans {
+            for di in range {
+                let drec = &dirs[di];
+                if drec.num_files == 0 || !dir_ok(di, drec) {
+                    continue;
+                }
+                scoped_files += drec.num_files as usize;
+                let (mut cur, end_all) =
+                    (drec.first_file, drec.first_file + drec.num_files);
+                while cur < end_all {
+                    let step_end = (cur + SLICE_FILES).min(end_all);
+                    slices.push((di as u32, cur, step_end));
+                    cur = step_end;
+                }
             }
         }
         if slices.is_empty() {

@@ -1811,70 +1811,77 @@ fn build_scoped_search_slices(
         || !qsc.args.follow()
         || (qsc.idx.hdr.flags & HDR_FLAG_FOLLOW_READY) == 0;
 
-    let mut slices = Vec::with_capacity(dirs.len().min(256) + 16);
+    let dir_spans = qsc.sub_scoped_dir_spans()?;
+    let span_len = dir_spans[0].len() + dir_spans[1].len();
+    let mut slices = Vec::with_capacity(span_len.min(256) + 16);
     let mut scoped_dirs = Vec::new();
     let (mut candidate_count, mut scoped_num_files) = (0usize, 0usize);
 
-    for (di, drec) in dirs.iter().enumerate() {
-        let Ok(Some(_)) = qsc.scoped_dir_rels(drec, skip_hidden_dirs) else {
-            continue;
-        };
-        if filter_dirs {
-            scoped_dirs.push(*drec);
-        }
-        scoped_num_files += drec.num_files as usize;
-        let f_base = drec.first_file as usize;
-        for (off_i, frec) in qsc.idx.dir_files(drec)?.iter().enumerate() {
-            let (fid, fflags) = (f_base + off_i, frec.flags);
-            let (w, bit) = (fid >> 6, 1u64 << (fid & 63));
-            if !identity_chunks
-                && (fflags & FILE_FLAG_ALWAYS_SCAN) != 0
-                && max_fs.is_none_or(|lim| frec.size <= lim)
-            {
-                candidate_bits[w] |= bit;
+    for range in dir_spans {
+        for di in range {
+            let drec = &dirs[di];
+            let Ok(Some(_)) = qsc.scoped_dir_rels(drec, skip_hidden_dirs)
+            else {
+                continue;
+            };
+            if filter_dirs {
+                scoped_dirs.push(*drec);
             }
-            if qsc.args.stats().is_some() {
-                if (fflags & FILE_FLAG_BINARY_NUL) != 0
+            scoped_num_files += drec.num_files as usize;
+            let f_base = drec.first_file as usize;
+            for (off_i, frec) in qsc.idx.dir_files(drec)?.iter().enumerate() {
+                let (fid, fflags) = (f_base + off_i, frec.flags);
+                let (w, bit) = (fid >> 6, 1u64 << (fid & 63));
+                if !identity_chunks
+                    && (fflags & FILE_FLAG_ALWAYS_SCAN) != 0
                     && max_fs.is_none_or(|lim| frec.size <= lim)
                 {
                     candidate_bits[w] |= bit;
-                } else if max_fs.is_some_and(|lim| frec.size > lim) {
+                }
+                if qsc.args.stats().is_some() {
+                    if (fflags & FILE_FLAG_BINARY_NUL) != 0
+                        && max_fs.is_none_or(|lim| frec.size <= lim)
+                    {
+                        candidate_bits[w] |= bit;
+                    } else if max_fs.is_some_and(|lim| frec.size > lim) {
+                        candidate_bits[w] &= !bit;
+                    }
+                } else if (fflags & FILE_FLAG_BINARY_NUL) != 0
+                    || max_fs.is_some_and(|lim| frec.size > lim)
+                {
                     candidate_bits[w] &= !bit;
                 }
-            } else if (fflags & FILE_FLAG_BINARY_NUL) != 0
-                || max_fs.is_some_and(|lim| frec.size > lim)
-            {
-                candidate_bits[w] &= !bit;
-            }
-            if need_hex {
-                let glob_excl =
-                    glob_pass_bits.as_ref().is_some_and(|p| (p[w] & bit) == 0);
-                let sym_excl =
-                    !qsc.args.follow() && (fflags & FILE_FLAG_SYMLINK) != 0;
-                let hid_excl = !qsc.args.hidden()
-                    && (fflags & FILE_FLAG_HIDDEN_DEFAULT) != 0
-                    && !qsc.hidden_file_visible(fid);
-                if glob_excl || sym_excl || hid_excl {
-                    hex_bits[w] |= bit;
-                    candidate_bits[w] &= !bit;
+                if need_hex {
+                    let glob_excl = glob_pass_bits
+                        .as_ref()
+                        .is_some_and(|p| (p[w] & bit) == 0);
+                    let sym_excl = !qsc.args.follow()
+                        && (fflags & FILE_FLAG_SYMLINK) != 0;
+                    let hid_excl = !qsc.args.hidden()
+                        && (fflags & FILE_FLAG_HIDDEN_DEFAULT) != 0
+                        && !qsc.hidden_file_visible(fid);
+                    if glob_excl || sym_excl || hid_excl {
+                        hex_bits[w] |= bit;
+                        candidate_bits[w] &= !bit;
+                    }
+                }
+                if (candidate_bits[w] & bit) != 0 {
+                    candidate_count += 1;
                 }
             }
-            if (candidate_bits[w] & bit) != 0 {
-                candidate_count += 1;
+            let (mut cur, end_all, mut first) =
+                (drec.first_file, drec.first_file + drec.num_files, true);
+            while cur < end_all || first {
+                let step_end = (cur + DIR_SLICE_MAX_FILES).min(end_all);
+                slices.push(DirWorkSlice {
+                    dir_idx: di as u32,
+                    file_start: cur,
+                    file_end: step_end,
+                    check_dir_meta: first,
+                });
+                first = false;
+                cur = step_end;
             }
-        }
-        let (mut cur, end_all, mut first) =
-            (drec.first_file, drec.first_file + drec.num_files, true);
-        while cur < end_all || first {
-            let step_end = (cur + DIR_SLICE_MAX_FILES).min(end_all);
-            slices.push(DirWorkSlice {
-                dir_idx: di as u32,
-                file_start: cur,
-                file_end: step_end,
-                check_dir_meta: first,
-            });
-            first = false;
-            cur = step_end;
         }
     }
 
