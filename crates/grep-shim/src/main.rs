@@ -2000,9 +2000,7 @@ fn parse_inproc_branch(branch: &str, flavor: RegexFlavor, ignore_case: bool) -> 
             let ok = match flavor {
                 RegexFlavor::Bre => {
                     matches!(esc, b'^' | b'.' | b'[' | b'$' | b'*' | b'\\')
-                        || (cfg!(target_env = "gnu")
-                            && (matches!(esc, b']' | b'}')
-                                || regex_xlate::is_gnu_literal_escaped_punct(esc as char)))
+                        || (cfg!(target_env = "gnu") && matches!(esc, b']' | b'}' | b'-'))
                 }
                 RegexFlavor::Ere => {
                     matches!(
@@ -2020,8 +2018,7 @@ fn parse_inproc_branch(branch: &str, flavor: RegexFlavor, ignore_case: bool) -> 
                             | b'{'
                             | b'}'
                             | b'\\'
-                    ) || (cfg!(target_env = "gnu")
-                        && regex_xlate::is_gnu_literal_escaped_punct(esc as char))
+                    ) || (cfg!(target_env = "gnu") && esc == b'-')
                 }
                 _ => false,
             };
@@ -3397,13 +3394,11 @@ mod tests {
         }
         #[cfg(target_env = "gnu")]
         {
-            for pat in [r"a\/b", r#"a\"b"#, r"a\:b", r"a\_b", r"a\=b", r"a\@b", r"a\ b"] {
+            for pat in [r"a\-b", r"a\]b", r"a\}b"] {
                 assert!(translate_to_zrg("grep", &to_args(&[pat, "Cargo.toml"])).is_ok(), "{pat}");
-                assert!(
-                    translate_to_zrg("grep", &to_args(&["-E", pat, "Cargo.toml"])).is_ok(),
-                    "{pat}"
-                );
             }
+            // GNU grep 3.8+ emits `warning: stray \ before /` on stderr, so stray escapes stay delegated.
+            assert!(translate_to_zrg("grep", &to_args(&[r"a\/b", "Cargo.toml"])).is_err());
         }
     }
 }

@@ -1355,7 +1355,7 @@ pub(crate) fn promote_to_enclosing_git_root(canon_root: &Path) -> PathBuf {
     empty_mock_root.unwrap_or_else(|| canon_root.to_path_buf())
 }
 
-fn is_hard_daemon_or_tmp_path(p: &Path) -> bool {
+pub(super) fn is_hard_daemon_or_tmp_path(p: &Path) -> bool {
     zidx_vfs::is_pseudo_fs_root(p)
         || crate::proc_shared::is_ram_tmpfs_path(p)
         || p.starts_with("/var/tmp")

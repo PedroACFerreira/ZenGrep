@@ -2245,7 +2245,7 @@ pub(super) fn record_index_use(idx_file: &File) {
 }
 
 fn is_scratch_root(root: &Path) -> bool {
-    is_scratch_path(root)
+    is_scratch_path(root) || super::is_hard_daemon_or_tmp_path(root)
 }
 
 fn is_superseded_zidx_magic(path: &Path) -> bool {
