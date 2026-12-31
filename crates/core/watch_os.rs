@@ -946,10 +946,8 @@ impl OsRepoWatch {
             }
             let ticket = sink_ref.flush_req.fetch_add(1, Ordering::AcqRel) + 1;
             let dl = Instant::now() + Duration::from_secs(2);
-            let mut done = sink_ref
-                .flush_done
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
+            let mut done =
+                sink_ref.flush_done.lock().unwrap_or_else(|e| e.into_inner());
             while *done < ticket && !sink_ref.stop.load(Ordering::Acquire) {
                 CFRunLoopSourceSignal(self.wake_src);
                 CFRunLoopWakeUp(self.run_loop);

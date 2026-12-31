@@ -2325,7 +2325,30 @@ fn prune_cache(dir: &Path, canon_root: &Path) {
                     && p.bytes().all(|b| b.is_ascii_digit())
             })
         {
-            if idle > DAY_SECS {
+            let dead_tmp_pid = idle > 60 && {
+                #[cfg(unix)]
+                {
+                    name.rsplit_once('.')
+                        .map(|(_, tail)| {
+                            tail.strip_prefix("wt").unwrap_or(tail)
+                        })
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .filter(|&pid| pid > 1)
+                        .is_some_and(|pid| {
+                            // SAFETY: signal 0 only probes process existence without sending a signal.
+                            let rc = unsafe { libc::kill(pid, 0) };
+                            rc != 0
+                                && std::io::Error::last_os_error()
+                                    .raw_os_error()
+                                    == Some(libc::ESRCH)
+                        })
+                }
+                #[cfg(not(unix))]
+                {
+                    false
+                }
+            };
+            if idle > DAY_SECS || dead_tmp_pid {
                 let _ = fs::remove_file(ent.path());
             }
         } else if let Some((stem, ext)) = name.rsplit_once('.') {

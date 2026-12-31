@@ -39,6 +39,7 @@ pub(crate) mod trigram_index {
     pub(crate) const AUTO_INDEX_MIN_FILES: usize = usize::MAX;
     pub(crate) const AUTO_INDEX_MIN_BYTES: u64 = u64::MAX;
     pub(crate) const AUTO_INDEX_MIN_MILLIS: u128 = u128::MAX;
+    pub(crate) const AUTO_INDEX_SLOW_WALK_MILLIS: u128 = u128::MAX;
 
     #[inline]
     pub(crate) fn build_index_for_root(
@@ -50,6 +51,12 @@ pub(crate) mod trigram_index {
 
     #[inline]
     pub(crate) fn spawn_auto_index_for_roots(_roots: &[(PathBuf, PathBuf)]) {}
+
+    #[inline]
+    pub(crate) fn spawn_auto_index_for_real_git_roots(
+        _roots: &[(PathBuf, PathBuf)],
+    ) {
+    }
 
     #[inline]
     pub(crate) fn try_search_indexed(

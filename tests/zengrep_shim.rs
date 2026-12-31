@@ -2755,7 +2755,11 @@ fn round1_bracket_collating_and_inproc_word_recursive_parity() {
         &["-v", "^$", "r2_ascii.txt"],
         &["-Ev", "^#|^$", "r2_ascii.txt"],
         #[cfg(target_env = "gnu")]
-        &["-En", r"^[A-Za-z_]+[[:space:]]*=[[:space:]]*[0-9.]+$", "r2_ascii.txt"],
+        &[
+            "-En",
+            r"^[A-Za-z_]+[[:space:]]*=[[:space:]]*[0-9.]+$",
+            "r2_ascii.txt",
+        ],
         #[cfg(target_env = "gnu")]
         &["-Ew", r"[a-z_]+", "r2_ascii.txt"],
         #[cfg(target_env = "gnu")]
@@ -2778,12 +2782,17 @@ fn round1_bracket_collating_and_inproc_word_recursive_parity() {
             .args(args)
             .output()
             .unwrap();
-        assert_eq!(got.status.code(), exp.status.code(), "solo inproc {args:?}");
+        assert_eq!(
+            got.status.code(),
+            exp.status.code(),
+            "solo inproc {args:?}"
+        );
         assert_eq!(got.stdout, exp.stdout, "solo inproc stdout {args:?}");
     }
 
     // Non-ASCII long-s / Kelvin (`ſ`, `K`) under `-i` and embedded NUL under `-a` fall back to `zrg` cleanly:
-    fs::write(dir.path().join("r2_unicode.txt"), "maſs\nKelvin\nplain\n").unwrap();
+    fs::write(dir.path().join("r2_unicode.txt"), "maſs\nKelvin\nplain\n")
+        .unwrap();
     fs::write(dir.path().join("r2_nul.bin"), b"a\0b\nacb\n").unwrap();
     for args in [
         &["-i", "mass", "r2_unicode.txt"][..],
@@ -2805,7 +2814,11 @@ fn round1_bracket_collating_and_inproc_word_recursive_parity() {
             .args(args)
             .output()
             .unwrap();
-        assert_eq!(got.status.code(), exp.status.code(), "fallback zrg {args:?}");
+        assert_eq!(
+            got.status.code(),
+            exp.status.code(),
+            "fallback zrg {args:?}"
+        );
         assert_eq!(got.stdout, exp.stdout, "fallback zrg stdout {args:?}");
     }
 
@@ -2836,9 +2849,17 @@ fn round1_bracket_collating_and_inproc_word_recursive_parity() {
             .args(args)
             .output()
             .unwrap();
-        assert_eq!(got.status.code(), exp.status.code(), "silent missing {args:?}");
+        assert_eq!(
+            got.status.code(),
+            exp.status.code(),
+            "silent missing {args:?}"
+        );
         assert_eq!(got.stdout, exp.stdout, "silent missing stdout {args:?}");
-        assert!(got.stderr.is_empty(), "silent missing stderr {args:?}: {:?}", got.stderr);
+        assert!(
+            got.stderr.is_empty(),
+            "silent missing stderr {args:?}: {:?}",
+            got.stderr
+        );
     }
 
     let bad_s = Command::new(&lay.grep)
@@ -2850,7 +2871,10 @@ fn round1_bracket_collating_and_inproc_word_recursive_parity() {
         .output()
         .unwrap();
     assert_eq!(bad_s.status.code(), Some(2));
-    assert!(!bad_s.stderr.is_empty(), "invalid regex under -s must still emit stderr");
+    assert!(
+        !bad_s.stderr.is_empty(),
+        "invalid regex under -s must still emit stderr"
+    );
 
     // 1-byte and 2-byte literal needles in `contains_subslice_word` / `contains_subslice_icase_word`
     // (including 1-byte files without trailing newline):
@@ -2882,7 +2906,11 @@ fn round1_bracket_collating_and_inproc_word_recursive_parity() {
             .args(args)
             .output()
             .unwrap();
-        assert_eq!(got.status.code(), exp.status.code(), "1-2 char needle {args:?}");
+        assert_eq!(
+            got.status.code(),
+            exp.status.code(),
+            "1-2 char needle {args:?}"
+        );
         assert_eq!(got.stdout, exp.stdout, "1-2 char needle stdout {args:?}");
     }
 
@@ -2927,5 +2955,70 @@ fn round1_bracket_collating_and_inproc_word_recursive_parity() {
             "wide interval should run in linear time via zrg, took {:?}",
             t0.elapsed()
         );
+    }
+
+    // Non-nullable PCRE2 `-Po` lookbehind/`\K`/(?:...) and BRE/ERE `-w` alternations/optionals
+    // execute natively (`ZRG_REAL_GREP=/bin/false`) with exact GNU grep parity:
+    fs::write(
+        dir.path().join("pcre_word.txt"),
+        "id = 42, colour = red, color = blue, url = https://example.com/path foo bar axx\n",
+    )
+    .unwrap();
+    #[cfg(feature = "pcre2")]
+    for po_args in [
+        &["-Po", r"(?<=id = )\d+", "pcre_word.txt"][..],
+        &["-Po", r"id = \K\d+", "pcre_word.txt"],
+        &["-Po", r"(?:foo|bar)", "pcre_word.txt"],
+        &["-Po", r"https?://[^ ]+", "pcre_word.txt"],
+    ] {
+        let got = Command::new(&lay.grep)
+            .current_dir(dir.path())
+            .env("PATH", &lay.path)
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args(po_args)
+            .output()
+            .unwrap();
+        let exp = Command::new(&lay.sys)
+            .current_dir(dir.path())
+            .env("LC_ALL", "C.UTF-8")
+            .args(po_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            got.status.code(),
+            exp.status.code(),
+            "po status {po_args:?}"
+        );
+        assert_eq!(got.stdout, exp.stdout, "po stdout {po_args:?}");
+    }
+    for w_args in [
+        &["-w", r"foo\|bar", "pcre_word.txt"][..],
+        &["-Ew", r"colou?r", "pcre_word.txt"],
+        &["-w", r"colou\?r", "pcre_word.txt"],
+        &["-w", r"a.\{0,3\}", "pcre_word.txt"],
+    ] {
+        let got = Command::new(&lay.grep)
+            .current_dir(dir.path())
+            .env("PATH", &lay.path)
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args(w_args)
+            .output()
+            .unwrap();
+        let exp = Command::new(&lay.sys)
+            .current_dir(dir.path())
+            .env("LC_ALL", "C.UTF-8")
+            .args(w_args)
+            .output()
+            .unwrap();
+        assert_eq!(
+            got.status.code(),
+            exp.status.code(),
+            "word status {w_args:?}"
+        );
+        assert_eq!(got.stdout, exp.stdout, "word stdout {w_args:?}");
     }
 }

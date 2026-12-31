@@ -82,12 +82,7 @@ fn is_telemetry_enabled() -> bool {
 
 #[cfg(target_os = "linux")]
 fn linux_own_vmhwm_kb() -> Option<u64> {
-    let fd = unsafe {
-        libc::open(
-            c"/proc/self/status".as_ptr(),
-            libc::O_RDONLY | libc::O_CLOEXEC,
-        )
-    };
+    let fd = unsafe { libc::open(c"/proc/self/status".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
         return None;
     }
@@ -96,17 +91,16 @@ fn linux_own_vmhwm_kb() -> Option<u64> {
     unsafe { libc::close(fd) };
     (n > 0)
         .then(|| {
-            buf[..(n as usize)]
-                .split(|&b| b == b'\n')
-                .find_map(|l| l.strip_prefix(b"VmHWM:"))
-                .map(|rest| {
+            buf[..(n as usize)].split(|&b| b == b'\n').find_map(|l| l.strip_prefix(b"VmHWM:")).map(
+                |rest| {
                     rest.iter()
                         .skip_while(|b| !b.is_ascii_digit())
                         .take_while(|b| b.is_ascii_digit())
                         .fold(0u64, |acc, &b| {
                             acc.saturating_mul(10).saturating_add((b - b'0') as u64)
                         })
-                })
+                },
+            )
         })
         .flatten()
         .filter(|&d| d > 0)
@@ -1549,14 +1543,14 @@ fn translate_to_zrg_with(
             && opts.patterns.iter().any(|p| if flavor == RegexFlavor::Fixed {
                 p.is_empty()
             } else {
-                regex_xlate::pattern_may_match_empty(p)
+                regex_xlate::posix_pattern_may_match_empty(p, flavor == RegexFlavor::Bre)
             }),
         Some("gnu_nullable_word_utf8")
     );
 
     if opts.only_matching && !opts.count_only && flavor == RegexFlavor::Pcre2 {
         bail_if!(
-            opts.patterns.iter().any(|p| p.is_empty() || regex_xlate::pattern_may_match_empty(p)),
+            opts.patterns.iter().any(|p| regex_xlate::pcre2_pattern_may_match_empty(p)),
             Some("only_matching_nullable")
         );
     }
@@ -2023,9 +2017,7 @@ fn build_gnu_posix_matchers(
             return None;
         }
         if (opts.word_regexp || opts.line_regexp)
-            && p.as_bytes()
-                .windows(2)
-                .any(|w| w[0] == b'\\' && w[1].is_ascii_digit())
+            && p.as_bytes().windows(2).any(|w| w[0] == b'\\' && w[1].is_ascii_digit())
         {
             return None;
         }
@@ -2105,10 +2097,7 @@ fn build_inproc_plan(
     }
     let has_isk_icase = opts.ignore_case
         && !is_c_locale
-        && opts
-            .patterns
-            .iter()
-            .any(|p| p.contains(['i', 'I', 's', 'S', 'k', 'K']));
+        && opts.patterns.iter().any(|p| p.contains(['i', 'I', 's', 'S', 'k', 'K']));
     let mut lit_pats = Vec::with_capacity(opts.patterns.len());
     let all_lit = opts
         .patterns
@@ -2398,7 +2387,8 @@ fn inproc_chunk_disallowed(plan: &InprocPlan, chunk: &[u8]) -> bool {
         return true;
     }
     #[cfg(target_env = "gnu")]
-    if matches!(plan.matcher, InprocMatcher::GnuPosix(_)) && (!chunk.is_ascii() || chunk.contains(&0))
+    if matches!(plan.matcher, InprocMatcher::GnuPosix(_))
+        && (!chunk.is_ascii() || chunk.contains(&0))
     {
         return true;
     }
@@ -2430,7 +2420,7 @@ fn match_inproc_line(plan: &InprocPlan, line: &[u8], cstr_buf: &mut Vec<u8>) -> 
 
 #[cfg(unix)]
 fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome {
-    let t0 = is_telemetry_enabled().then(Instant::now);
+    let mut t0 = is_telemetry_enabled().then(Instant::now);
     let abort_write = |err: std::io::Error| -> ! {
         let msg = err.to_string();
         report(format_args!(
@@ -2461,11 +2451,8 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                 return InprocOutcome::Fallback;
             }
             let mut buf = Vec::with_capacity(4096);
-            let read_ok = std::io::stdin()
-                .lock()
-                .take((stdin_cap as u64) + 1)
-                .read_to_end(&mut buf)
-                .is_ok();
+            let read_ok =
+                std::io::stdin().lock().take((stdin_cap as u64) + 1).read_to_end(&mut buf).is_ok();
             if !read_ok
                 || buf.len() > stdin_cap
                 || inproc_chunk_disallowed(plan, &buf)
@@ -2564,17 +2551,18 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
         }
         StdinMode::Piped => {
             let mut buf = Vec::with_capacity(8192);
-            let read_ok = std::io::stdin()
-                .lock()
-                .take((stdin_cap as u64) + 1)
-                .read_to_end(&mut buf)
-                .is_ok();
+            let read_ok =
+                std::io::stdin().lock().take((stdin_cap as u64) + 1).read_to_end(&mut buf).is_ok();
             if !read_ok
                 || buf.len() > stdin_cap
                 || inproc_chunk_disallowed(plan, &buf)
                 || (!plan.binary_text && !plan.is_c_locale && std::str::from_utf8(&buf).is_err())
             {
                 return InprocOutcome::ForwardStdin(buf);
+            }
+            if t0.is_some() {
+                // Exclude upstream pipe producer idle/sleep time from grep's own compute latency.
+                t0 = Some(Instant::now());
             }
             inputs.push(("(standard input)", buf));
         }

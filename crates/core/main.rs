@@ -440,12 +440,20 @@ fn maybe_spawn_auto_index(
     bytes_est: u64,
     started_at: std::time::Instant,
 ) {
-    if started_at.elapsed().as_millis() >= trigram_index::AUTO_INDEX_MIN_MILLIS
-        && (files_count >= trigram_index::AUTO_INDEX_MIN_FILES
-            || bytes_est >= trigram_index::AUTO_INDEX_MIN_BYTES)
+    let elapsed_ms = started_at.elapsed().as_millis();
+    if elapsed_ms < trigram_index::AUTO_INDEX_MIN_MILLIS {
+        return;
+    }
+    if files_count >= trigram_index::AUTO_INDEX_MIN_FILES
+        || bytes_est >= trigram_index::AUTO_INDEX_MIN_BYTES
+    {
+        if let Some(roots) = resolve_roots() {
+            trigram_index::spawn_auto_index_for_roots(&roots);
+        }
+    } else if elapsed_ms >= trigram_index::AUTO_INDEX_SLOW_WALK_MILLIS
         && let Some(roots) = resolve_roots()
     {
-        trigram_index::spawn_auto_index_for_roots(&roots);
+        trigram_index::spawn_auto_index_for_real_git_roots(&roots);
     }
 }
 

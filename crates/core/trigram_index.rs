@@ -108,6 +108,8 @@ type FxHashMap<K, V> = HashMap<K, V, FxBuildHasher>;
 pub(crate) const AUTO_INDEX_MIN_FILES: usize = 8;
 pub(crate) const AUTO_INDEX_MIN_BYTES: u64 = 256 * 1024;
 pub(crate) const AUTO_INDEX_MIN_MILLIS: u128 = 2;
+pub(crate) const AUTO_INDEX_SLOW_WALK_MILLIS: u128 = 15;
+pub(super) const MAX_ANCESTOR_CLIMB: usize = 16;
 const REFRESH_DIRTY_THRESHOLD: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1287,7 +1289,7 @@ pub(crate) fn spawn_background_index_build(canon_root: &Path) {
 pub(crate) fn promote_to_enclosing_git_root(canon_root: &Path) -> PathBuf {
     let mut cur = canon_root;
     let mut empty_mock_root: Option<PathBuf> = None;
-    for _ in 0..=8 {
+    for _ in 0..=MAX_ANCESTOR_CLIMB {
         if crate::safety_guard::is_umbrella_dir(cur) {
             break;
         }
@@ -1351,6 +1353,19 @@ pub(super) fn should_skip_auto_scratch(target: &Path) -> bool {
 }
 
 pub(crate) fn spawn_auto_index_for_roots(roots: &[(PathBuf, PathBuf)]) {
+    spawn_auto_index_for_roots_inner(roots, false);
+}
+
+pub(crate) fn spawn_auto_index_for_real_git_roots(
+    roots: &[(PathBuf, PathBuf)],
+) {
+    spawn_auto_index_for_roots_inner(roots, true);
+}
+
+fn spawn_auto_index_for_roots_inner(
+    roots: &[(PathBuf, PathBuf)],
+    require_real_git_repo: bool,
+) {
     let default_cache = std::env::var_os("ZRG_CACHE_DIR").is_none();
     let mut seen: Vec<PathBuf> = Vec::with_capacity(roots.len());
     for (_, canon) in roots {
@@ -1358,6 +1373,11 @@ pub(crate) fn spawn_auto_index_for_roots(roots: &[(PathBuf, PathBuf)]) {
             continue;
         }
         let target = promote_to_enclosing_git_root(canon);
+        if require_real_git_repo
+            && !zidx_codec::is_real_git_repo_marker(&target)
+        {
+            continue;
+        }
         if seen.iter().any(|p| p == &target) {
             continue;
         }

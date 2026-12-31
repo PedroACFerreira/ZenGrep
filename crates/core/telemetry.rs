@@ -355,13 +355,29 @@ struct LatencyRssSummary {
     max_rss_mib: f64,
 }
 
+#[inline]
+fn effective_wall_us(r: &EventRow) -> u64 {
+    // Exclude upstream piped-stdin producer idle sleep (e.g. `tail -f ... | grep` or
+    // multi-minute build logs piped into `grep` that use < 1/16th CPU vs wall clock).
+    if r.engine == "single_or_seq"
+        && r.wall_us > 1_000_000
+        && r.cpu_us > 0
+        && r.wall_us > r.cpu_us.saturating_mul(16).max(50_000)
+    {
+        r.cpu_us.max(500)
+    } else {
+        r.wall_us
+    }
+}
+
 impl LatencyRssSummary {
     fn compute<'a>(rows: impl Iterator<Item = &'a EventRow>) -> Self {
         let (mut walls, mut rss, mut total_wall_us) =
             (Vec::new(), Vec::new(), 0u64);
         for r in rows {
-            walls.push(r.wall_us);
-            total_wall_us = total_wall_us.saturating_add(r.wall_us);
+            let eff_wall = effective_wall_us(r);
+            walls.push(eff_wall);
+            total_wall_us = total_wall_us.saturating_add(eff_wall);
             // Exclude pre-VmHWM Linux `getrusage(RUSAGE_SELF).ru_maxrss` parent-inheritance
             // artifacts (>= 512 MiB reported RSS with < 20 ms total CPU is physically impossible
             // post-`execve`, occurring when a 40+ GiB IDE spawns a sub-millisecond `inproc` grep).
@@ -633,7 +649,7 @@ fn estimate_baseline_wall_us(r: &EventRow) -> u64 {
         "parallel_file" => 12,
         _ => 1,
     };
-    r.wall_us.saturating_mul(mult)
+    effective_wall_us(r).saturating_mul(mult)
 }
 
 fn format_duration_us(us: u64) -> String {
@@ -752,8 +768,9 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
     let mut by_day: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
 
     for r in &rows {
+        let eff_wall = effective_wall_us(r);
         let base_us = estimate_baseline_wall_us(r);
-        let saved_us = base_us.saturating_sub(r.wall_us);
+        let saved_us = base_us.saturating_sub(eff_wall);
         total_base_us = total_base_us.saturating_add(base_us);
         if r.epoch_ms >= cut_24h {
             cnt_24h += 1;

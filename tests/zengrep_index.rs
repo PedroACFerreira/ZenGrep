@@ -2979,3 +2979,41 @@ fn pcre2_comment_unbalanced_parens_never_hides_indexed_match() {
     assert_eq!(got.status.code(), Some(0), "{got:?}");
     assert_eq!(got.stdout, exp.stdout);
 }
+
+#[test]
+fn deep_monorepo_ancestor_climb_hits_enclosing_index() {
+    let env = TestEnv::new("deep_monorepo_climb");
+    let repo = env.path("monorepo");
+    let deep = repo.join("a/b/c/d/e/f/g/h/i/j/k/l");
+    fs::create_dir_all(&deep).unwrap();
+    init_git_stub(&repo);
+    for idx in 0..16 {
+        fs::write(
+            repo.join(format!("filler_{idx:02}.rs")),
+            "pub const FILLER: usize = 0;\n",
+        )
+        .unwrap();
+    }
+    fs::write(
+        deep.join("leaf.rs"),
+        "pub const DEEP_MONOREPO_NEEDLE: usize = 7;\n",
+    )
+    .unwrap();
+    assert!(env.run_in(&repo, &["--zrg-warm", "."]).status.success());
+
+    let got = env.run_in(&deep, &["--no-watch", "-l", "DEEP_MONOREPO_NEEDLE"]);
+    let exp = env.run_in(
+        &deep,
+        &["--no-index", "--no-watch", "-l", "DEEP_MONOREPO_NEEDLE"],
+    );
+    assert_eq!(got.status.code(), Some(0));
+    assert_eq!(got.stdout, exp.stdout);
+
+    let status = env.run_in(&deep, &["--zrg-status"]);
+    let status_txt = String::from_utf8_lossy(&status.stdout);
+    assert!(
+        status_txt.contains("DEEP_MONOREPO")
+            || status_txt.contains("monorepo"),
+        "expected 12-level ancestor climb to resolve enclosing monorepo index, got: {status_txt}"
+    );
+}

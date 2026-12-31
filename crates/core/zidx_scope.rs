@@ -2079,7 +2079,7 @@ fn resolve_index_for_target(
         return None;
     }
     let mut cur = canon_target.parent()?;
-    for _ in 0..8 {
+    for _ in 0..super::MAX_ANCESTOR_CLIMB {
         if crate::safety_guard::is_umbrella_dir(cur) {
             break;
         }
@@ -2122,7 +2122,7 @@ pub(super) fn resolve_index_for_target_cached(
                     break;
                 }
                 steps += 1;
-                if steps >= 8
+                if steps > super::MAX_ANCESTOR_CLIMB
                     || crate::safety_guard::is_umbrella_dir(anc)
                     || anc.join(".git").exists()
                     || index_file_path(anc).exists()

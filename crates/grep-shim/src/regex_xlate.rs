@@ -518,7 +518,7 @@ fn parse_bounded_interval(pat: &str, start: usize, close: &[u8]) -> Option<(usiz
     (b.get(j..j + close.len()) == Some(close)).then_some((j, j + close.len(), hi))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
 pub(crate) fn has_large_posix_interval(pat: &str, is_bre: bool, cap: u32) -> bool {
     let (b, n, mut i) = (pat.as_bytes(), pat.len(), 0usize);
     while i < n {
@@ -1007,20 +1007,559 @@ pub(crate) fn posix_to_rust_regex(
     groups.is_empty().then_some(out)
 }
 
-pub(crate) fn pattern_may_match_empty(pat: &str) -> bool {
-    const PAT_EMPTY_TOKENS: &[&str] = &[
-        "{0", "{,", r"\{0", r"\{,", "()", r"\(\)", r"\b", r"\B", r"\<", r"\>", "[[:<:]]",
-        "[[:>:]]", r"\`", r"\'", r"\A", r"\Z", r"\z", r"\G", r"\K", r"\Q", "(?=", "(?!", "(?<=",
-        "(?<!", r"\|", "(|", "|)", "||",
-    ];
-    if pat.is_empty() || PAT_EMPTY_TOKENS.iter().any(|tok| pat.contains(tok)) {
+fn skip_posix_bracket(b: &[u8], start: usize) -> Option<(usize, bool)> {
+    let body_start = start + 1;
+    let mut j = body_start;
+    if b.get(j) == Some(&b'^') {
+        j += 1;
+    }
+    if b.get(j) == Some(&b']') {
+        j += 1;
+    }
+    while j < b.len() {
+        if b[j] == b']' {
+            let raw = &b[start..=j];
+            let is_word_assert = raw == b"[[:<:]]" || raw == b"[[:>:]]";
+            return Some((j + 1, is_word_assert));
+        }
+        if b[j] == b'[' && matches!(b.get(j + 1), Some(b':' | b'.' | b'=')) {
+            let kind = b[j + 1];
+            let mut k = j + 2;
+            while k + 1 < b.len() {
+                if b[k] == kind && b[k + 1] == b']' {
+                    break;
+                }
+                k += 1;
+            }
+            if k + 1 >= b.len() {
+                return None;
+            }
+            j = k + 2;
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn parse_brace_min_pcre2(b: &[u8], brace_idx: usize) -> Option<(usize, usize)> {
+    let mut j = brace_idx + 1;
+    let d_start = j;
+    while b.get(j).is_some_and(u8::is_ascii_digit) {
+        j += 1;
+    }
+    if j == d_start {
+        return None;
+    }
+    let min_rep: usize = std::str::from_utf8(&b[d_start..j]).ok()?.parse().ok()?;
+    if b.get(j) == Some(&b',') {
+        j += 1;
+        while b.get(j).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+        }
+    }
+    if b.get(j) != Some(&b'}') {
+        return None;
+    }
+    j += 1;
+    if matches!(b.get(j), Some(b'?' | b'+')) {
+        j += 1;
+    }
+    Some((min_rep, j))
+}
+
+fn parse_brace_min_posix(b: &[u8], brace_idx: usize, is_bre: bool) -> Option<(usize, usize)> {
+    let mut j = brace_idx + if is_bre { 2 } else { 1 };
+    let d_start = j;
+    while b.get(j).is_some_and(u8::is_ascii_digit) {
+        j += 1;
+    }
+    let min_rep: usize = if j == d_start {
+        if b.get(j) != Some(&b',') {
+            return None;
+        }
+        0
+    } else {
+        std::str::from_utf8(&b[d_start..j]).ok()?.parse().ok()?
+    };
+    if b.get(j) == Some(&b',') {
+        j += 1;
+        while b.get(j).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+        }
+    }
+    if is_bre {
+        if b.get(j) != Some(&b'\\') || b.get(j + 1) != Some(&b'}') {
+            return None;
+        }
+        Some((min_rep, j + 2))
+    } else {
+        if b.get(j) != Some(&b'}') {
+            return None;
+        }
+        Some((min_rep, j + 1))
+    }
+}
+
+fn skip_pcre2_bracket(b: &[u8], start: usize) -> Option<usize> {
+    let mut j = start + 1;
+    if b.get(j) == Some(&b'^') {
+        j += 1;
+    }
+    if b.get(j) == Some(&b']') {
+        j += 1;
+    }
+    while j < b.len() {
+        if b[j] == b']' {
+            return Some(j + 1);
+        }
+        if b[j] == b'\\' {
+            if b.get(j + 1) == Some(&b'Q') {
+                j += 2;
+                while j + 1 < b.len() && !(b[j] == b'\\' && b[j + 1] == b'E') {
+                    j += 1;
+                }
+                j = if j + 1 < b.len() { j + 2 } else { b.len() };
+                continue;
+            }
+            j += 2;
+            continue;
+        }
+        if b[j] == b'[' && matches!(b.get(j + 1), Some(b':' | b'.' | b'=')) {
+            let kind = b[j + 1];
+            let mut k = j + 2;
+            while k + 1 < b.len() && !(b[k] == kind && b[k + 1] == b']') {
+                k += 1;
+            }
+            if k + 1 >= b.len() {
+                return None;
+            }
+            j = k + 2;
+            continue;
+        }
+        j += 1;
+    }
+    None
+}
+
+fn skip_pcre2_balanced_group(b: &[u8], idx: &mut usize) -> bool {
+    let mut depth = 1usize;
+    while *idx < b.len() {
+        match b[*idx] {
+            b'\\' => {
+                if b.get(*idx + 1) == Some(&b'Q') {
+                    *idx += 2;
+                    while *idx + 1 < b.len() && !(b[*idx] == b'\\' && b[*idx + 1] == b'E') {
+                        *idx += 1;
+                    }
+                    *idx = if *idx + 1 < b.len() { *idx + 2 } else { b.len() };
+                } else {
+                    *idx = (*idx + 2).min(b.len());
+                }
+            }
+            b'[' => {
+                let Some(next) = skip_pcre2_bracket(b, *idx) else {
+                    return false;
+                };
+                *idx = next;
+            }
+            b'(' => {
+                depth += 1;
+                *idx += 1;
+            }
+            b')' => {
+                *idx += 1;
+                depth -= 1;
+                if depth == 0 {
+                    return true;
+                }
+            }
+            _ => *idx += 1,
+        }
+    }
+    false
+}
+
+fn parse_pcre2_min_len(b: &[u8], idx: &mut usize, top_level: bool) -> Option<usize> {
+    let mut overall_min = usize::MAX;
+    let mut branch_min = 0usize;
+    while *idx < b.len() {
+        let ch = b[*idx];
+        if ch == b'|' {
+            overall_min = overall_min.min(branch_min);
+            branch_min = 0;
+            *idx += 1;
+            continue;
+        }
+        if ch == b')' {
+            if top_level {
+                return None;
+            }
+            *idx += 1;
+            return Some(overall_min.min(branch_min));
+        }
+
+        let mut pre_fixed = 0usize;
+        let atom_min: usize = match ch {
+            b'^' | b'$' => {
+                *idx += 1;
+                0
+            }
+            b'*' | b'+' | b'?' => return None,
+            b'[' => {
+                *idx = skip_pcre2_bracket(b, *idx)?;
+                1
+            }
+            b'(' => {
+                *idx += 1;
+                if b.get(*idx) == Some(&b'*') {
+                    return None;
+                }
+                if b.get(*idx) == Some(&b'?') {
+                    *idx += 1;
+                    match b.get(*idx).copied()? {
+                        b'#' => {
+                            *idx += 1;
+                            while *idx < b.len() && b[*idx] != b')' {
+                                *idx += 1;
+                            }
+                            if b.get(*idx) != Some(&b')') {
+                                return None;
+                            }
+                            *idx += 1;
+                            continue;
+                        }
+                        b'=' | b'!' => {
+                            *idx += 1;
+                            if !skip_pcre2_balanced_group(b, idx) {
+                                return None;
+                            }
+                            0
+                        }
+                        b'<' if matches!(b.get(*idx + 1), Some(b'=' | b'!')) => {
+                            *idx += 2;
+                            if !skip_pcre2_balanced_group(b, idx) {
+                                return None;
+                            }
+                            0
+                        }
+                        b':' | b'>' => {
+                            *idx += 1;
+                            parse_pcre2_min_len(b, idx, false)?
+                        }
+                        b'<' | b'\'' | b'P' => {
+                            if b[*idx] == b'P' {
+                                *idx += 1;
+                                if b.get(*idx) != Some(&b'<') {
+                                    return None;
+                                }
+                            }
+                            let close = if b[*idx] == b'\'' { b'\'' } else { b'>' };
+                            *idx += 1;
+                            let name_start = *idx;
+                            while *idx < b.len() && b[*idx] != close {
+                                *idx += 1;
+                            }
+                            if *idx == name_start || b.get(*idx) != Some(&close) {
+                                return None;
+                            }
+                            *idx += 1;
+                            parse_pcre2_min_len(b, idx, false)?
+                        }
+                        _ => {
+                            // Inline flags like (?i), (?i:...), (?-i:...). Reject (?x) free-spacing.
+                            while *idx < b.len()
+                                && matches!(
+                                    b[*idx],
+                                    b'i' | b'm'
+                                        | b's'
+                                        | b'U'
+                                        | b'J'
+                                        | b'n'
+                                        | b'a'
+                                        | b'D'
+                                        | b'-'
+                                        | b'^'
+                                )
+                            {
+                                *idx += 1;
+                            }
+                            match b.get(*idx).copied() {
+                                Some(b')') => {
+                                    *idx += 1;
+                                    0
+                                }
+                                Some(b':') => {
+                                    *idx += 1;
+                                    parse_pcre2_min_len(b, idx, false)?
+                                }
+                                _ => return None,
+                            }
+                        }
+                    }
+                } else {
+                    parse_pcre2_min_len(b, idx, false)?
+                }
+            }
+            b'\\' => {
+                *idx += 1;
+                let esc = *b.get(*idx)?;
+                match esc {
+                    b'K' => {
+                        if !top_level {
+                            return None;
+                        }
+                        *idx += 1;
+                        if matches!(b.get(*idx), Some(b'*' | b'+' | b'?' | b'{')) {
+                            return None;
+                        }
+                        branch_min = 0;
+                        continue;
+                    }
+                    b'Q' => {
+                        *idx += 1;
+                        let q_start = *idx;
+                        while *idx + 1 < b.len() && !(b[*idx] == b'\\' && b[*idx + 1] == b'E') {
+                            *idx += 1;
+                        }
+                        let lit_bytes = if *idx + 1 < b.len() {
+                            let s = &b[q_start..*idx];
+                            *idx += 2;
+                            s
+                        } else {
+                            let s = &b[q_start..];
+                            *idx = b.len();
+                            s
+                        };
+                        let char_cnt = std::str::from_utf8(lit_bytes)
+                            .map_or(lit_bytes.len(), |s| s.chars().count());
+                        pre_fixed = char_cnt.saturating_sub(1);
+                        usize::from(char_cnt > 0)
+                    }
+                    b'E' | b'b' | b'B' | b'A' | b'Z' | b'z' | b'G' | b'<' | b'>' | b'`' | b'\'' => {
+                        *idx += 1;
+                        0
+                    }
+                    b'1'..=b'9' | b'k' | b'g' => return None,
+                    b'p' | b'P' | b'x' | b'o' | b'N' => {
+                        *idx += 1;
+                        if b.get(*idx) == Some(&b'{') {
+                            while *idx < b.len() && b[*idx] != b'}' {
+                                *idx += 1;
+                            }
+                            if b.get(*idx) != Some(&b'}') {
+                                return None;
+                            }
+                            *idx += 1;
+                        } else if esc == b'x' {
+                            for _ in 0..2 {
+                                if b.get(*idx).is_some_and(u8::is_ascii_hexdigit) {
+                                    *idx += 1;
+                                }
+                            }
+                        } else if matches!(esc, b'p' | b'P') && *idx < b.len() {
+                            *idx += 1;
+                        }
+                        1
+                    }
+                    b'c' => {
+                        *idx += 1;
+                        if *idx >= b.len() {
+                            return None;
+                        }
+                        *idx += 1;
+                        1
+                    }
+                    b'0' => {
+                        *idx += 1;
+                        for _ in 0..2 {
+                            if matches!(b.get(*idx), Some(b'0'..=b'7')) {
+                                *idx += 1;
+                            }
+                        }
+                        1
+                    }
+                    _ => {
+                        let tail = std::str::from_utf8(&b[*idx..]).ok()?;
+                        *idx += tail.chars().next()?.len_utf8();
+                        1
+                    }
+                }
+            }
+            _ => {
+                let tail = std::str::from_utf8(&b[*idx..]).ok()?;
+                *idx += tail.chars().next()?.len_utf8();
+                1
+            }
+        };
+
+        branch_min = branch_min.saturating_add(pre_fixed);
+        let q_min = match b.get(*idx).copied() {
+            Some(b'*' | b'?') => {
+                *idx += 1;
+                if matches!(b.get(*idx), Some(b'?' | b'+')) {
+                    *idx += 1;
+                }
+                0
+            }
+            Some(b'+') => {
+                *idx += 1;
+                if matches!(b.get(*idx), Some(b'?' | b'+')) {
+                    *idx += 1;
+                }
+                1
+            }
+            Some(b'{') => {
+                if let Some((m, next)) = parse_brace_min_pcre2(b, *idx) {
+                    *idx = next;
+                    m
+                } else {
+                    1
+                }
+            }
+            _ => 1,
+        };
+        branch_min = branch_min.saturating_add(atom_min.saturating_mul(q_min));
+    }
+
+    if !top_level {
+        return None;
+    }
+    Some(overall_min.min(branch_min))
+}
+
+fn parse_posix_min_len(b: &[u8], idx: &mut usize, is_bre: bool, top_level: bool) -> Option<usize> {
+    let mut overall_min = usize::MAX;
+    let mut branch_min = 0usize;
+    let mut at_branch_start = true;
+    while *idx < b.len() {
+        if !is_bre && b[*idx] == b'|' {
+            overall_min = overall_min.min(branch_min);
+            branch_min = 0;
+            at_branch_start = true;
+            *idx += 1;
+            continue;
+        }
+        if is_bre && b[*idx] == b'\\' && b.get(*idx + 1) == Some(&b'|') {
+            overall_min = overall_min.min(branch_min);
+            branch_min = 0;
+            at_branch_start = true;
+            *idx += 2;
+            continue;
+        }
+        if !is_bre && b[*idx] == b')' {
+            if top_level {
+                return None;
+            }
+            *idx += 1;
+            return Some(overall_min.min(branch_min));
+        }
+        if is_bre && b[*idx] == b'\\' && b.get(*idx + 1) == Some(&b')') {
+            if top_level {
+                return None;
+            }
+            *idx += 2;
+            return Some(overall_min.min(branch_min));
+        }
+
+        let atom_min: usize = if b[*idx] == b'^' || b[*idx] == b'$' {
+            *idx += 1;
+            0
+        } else if b[*idx] == b'[' {
+            let (next, is_word_assert) = skip_posix_bracket(b, *idx)?;
+            *idx = next;
+            usize::from(!is_word_assert)
+        } else if !is_bre && b[*idx] == b'(' {
+            *idx += 1;
+            parse_posix_min_len(b, idx, false, false)?
+        } else if is_bre && b[*idx] == b'\\' && b.get(*idx + 1) == Some(&b'(') {
+            *idx += 2;
+            parse_posix_min_len(b, idx, true, false)?
+        } else if b[*idx] == b'\\' {
+            *idx += 1;
+            let esc = *b.get(*idx)?;
+            match esc {
+                b'1'..=b'9' => return None,
+                b'b' | b'B' | b'<' | b'>' | b'`' | b'\'' => {
+                    *idx += 1;
+                    0
+                }
+                _ => {
+                    let tail = std::str::from_utf8(&b[*idx..]).ok()?;
+                    *idx += tail.chars().next()?.len_utf8();
+                    1
+                }
+            }
+        } else if (!is_bre && matches!(b[*idx], b'*' | b'+' | b'?'))
+            || (is_bre && b[*idx] == b'*' && !at_branch_start)
+        {
+            return None;
+        } else {
+            let tail = std::str::from_utf8(&b[*idx..]).ok()?;
+            *idx += tail.chars().next()?.len_utf8();
+            1
+        };
+        at_branch_start = false;
+
+        let q_min = if b.get(*idx) == Some(&b'*') {
+            while b.get(*idx) == Some(&b'*') {
+                *idx += 1;
+            }
+            0
+        } else if !is_bre && matches!(b.get(*idx), Some(b'?' | b'+')) {
+            let q = if b[*idx] == b'?' { 0 } else { 1 };
+            *idx += 1;
+            q
+        } else if is_bre
+            && b.get(*idx) == Some(&b'\\')
+            && matches!(b.get(*idx + 1), Some(b'?' | b'+'))
+        {
+            let q = if b[*idx + 1] == b'?' { 0 } else { 1 };
+            *idx += 2;
+            q
+        } else if (!is_bre && b.get(*idx) == Some(&b'{'))
+            || (is_bre && b.get(*idx) == Some(&b'\\') && b.get(*idx + 1) == Some(&b'{'))
+        {
+            let (m, next) = parse_brace_min_posix(b, *idx, is_bre)?;
+            *idx = next;
+            m
+        } else {
+            1
+        };
+        branch_min = branch_min.saturating_add(atom_min.saturating_mul(q_min));
+    }
+
+    if !top_level {
+        return None;
+    }
+    Some(overall_min.min(branch_min))
+}
+
+/// Conservative check for POSIX BRE/ERE patterns: returns `false` only when every match
+/// provably consumes at least 1 byte.
+pub(crate) fn posix_pattern_may_match_empty(pat: &str, is_bre: bool) -> bool {
+    if pat.is_empty() {
         return true;
     }
-    pat.split('|').any(|b| {
-        b.trim_matches(['^', '$']).is_empty()
-            || b.contains(['*', '?'])
-            || (b.contains(['(', ')']) && b.contains(['^', '$']))
-    })
+    let mut idx = 0usize;
+    !matches!(parse_posix_min_len(pat.as_bytes(), &mut idx, is_bre, true), Some(n) if n >= 1)
+}
+
+/// Conservative check for PCRE2 (`-P`) patterns: returns `false` only when every match
+/// provably consumes at least 1 byte after any `\K` match-start reset or lookaround.
+pub(crate) fn pcre2_pattern_may_match_empty(pat: &str) -> bool {
+    if pat.is_empty()
+        || pat.contains("(*")
+        || pat.contains("(?|")
+        || pat.contains("(?R")
+        || pat.contains("(?0")
+        || pat.contains("(?&")
+        || pat.contains("(?P>")
+    {
+        return true;
+    }
+    let mut idx = 0usize;
+    !matches!(parse_pcre2_min_len(pat.as_bytes(), &mut idx, true), Some(n) if n >= 1)
 }
 
 fn fold_ascii_bracket_body(body: &str) -> Option<String> {
@@ -1539,5 +2078,70 @@ mod tests {
         assert!(glob_may_match(b"s?c", b"src"));
         assert!(glob_may_match(b"s[a-z]c", b"src"));
         assert!(!glob_may_match(b"foo", b"bar"));
+    }
+
+    #[test]
+    fn non_nullable_pcre2_and_posix_analyzers() {
+        for non_empty_pcre in [
+            r"(?<=id = )\d+",
+            r"(?<!foo)\w+",
+            r"id = \K\d+",
+            r"foo\K\d+|bar\K[a-z]+",
+            r"(?:foo|bar)",
+            r"https?://[^ ]+",
+            r"\bword\b",
+            r"\Qfoo*\E",
+            r"\Qabc\E?",
+            r"a{0,3}b",
+            r"(?i:hello)+",
+            r"(?<id>[0-9]+)",
+        ] {
+            assert!(!pcre2_pattern_may_match_empty(non_empty_pcre), "{non_empty_pcre}");
+        }
+        for nullable_pcre in [
+            "",
+            r"id = \K\d*",
+            r"foo\K",
+            r"(?=foo)",
+            r"(?<=foo)",
+            r"(?:foo|)",
+            r"a?",
+            r"\Qa\E?",
+            r"\Q\E",
+            r"\E",
+            r"\b",
+            r"(?x) a ",
+            r"(foo)\1*",
+            r"(*ACCEPT)a",
+        ] {
+            assert!(pcre2_pattern_may_match_empty(nullable_pcre), "{nullable_pcre}");
+        }
+
+        for (pat, is_bre) in [
+            (r"foo\|bar", true),
+            ("foo|bar", true),
+            (r"colou\?r", true),
+            (r"a.\{0,3\}", true),
+            (r"\<word\>", true),
+            ("colou?r", false),
+            ("(foo|bar)+", false),
+            ("a.{0,3}", false),
+            ("[[:alpha:]]+", false),
+        ] {
+            assert!(!posix_pattern_may_match_empty(pat, is_bre), "{pat} (bre={is_bre})");
+        }
+        for (pat, is_bre) in [
+            ("", true),
+            (r"foo\|", true),
+            (r"a\{0,3\}", true),
+            (r"\(foo\)\?", true),
+            ("[[:<:]]", true),
+            ("a?", false),
+            ("a{,3}", false),
+            ("(foo|)", false),
+            (r"\b", false),
+        ] {
+            assert!(posix_pattern_may_match_empty(pat, is_bre), "{pat} (bre={is_bre})");
+        }
     }
 }
