@@ -702,15 +702,37 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
     let (path, raw_rows) = load_event_rows();
     let (enabled, disp_path) =
         (is_telemetry_configured(), crate::doctor::redact_home_path(&path));
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0u64, |d| d.as_millis() as u64);
+    let (cut_1h, cut_24h, cut_7d, today_day) = (
+        now_ms.saturating_sub(3_600_000),
+        now_ms.saturating_sub(86_400_000),
+        now_ms.saturating_sub(7 * 86_400_000),
+        now_ms / 86_400_000,
+    );
     let mut passthrough_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut passthrough_walls_us: Vec<u64> = Vec::new();
     let mut shim_passthrough_calls = 0usize;
+    let mut shim_passthrough_1h = 0usize;
+    let mut index_builds_bg = 0usize;
+    let mut index_build_cpu_us = 0u64;
+    let mut index_build_max_rss_kb = 0u64;
     for r in &raw_rows {
         if let Some(why) = r.engine.strip_prefix("passthrough_gnu_grep:") {
             shim_passthrough_calls += 1;
+            if r.epoch_ms >= cut_1h {
+                shim_passthrough_1h += 1;
+            }
             *passthrough_reasons.entry(why.to_owned()).or_insert(0) += 1;
             if r.wall_us > 0 {
                 passthrough_walls_us.push(r.wall_us);
+            }
+        } else if r.engine == "index_build_bg" {
+            index_builds_bg += 1;
+            index_build_cpu_us = index_build_cpu_us.saturating_add(r.cpu_us);
+            if !(r.rss_kb >= 524_288 && r.cpu_us < 20_000) {
+                index_build_max_rss_kb = index_build_max_rss_kb.max(r.rss_kb);
             }
         }
     }
@@ -748,21 +770,15 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
         );
     }
 
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0u64, |d| d.as_millis() as u64);
-    let (cut_24h, cut_7d, today_day) = (
-        now_ms.saturating_sub(86_400_000),
-        now_ms.saturating_sub(7 * 86_400_000),
-        now_ms / 86_400_000,
-    );
     let s = LatencyRssSummary::compute(rows.iter().copied());
     let (mut total_base_us, mut saved_24h_us, mut saved_7d_us) =
         (0u64, 0u64, 0u64);
     let (mut cnt_24h, mut cnt_7d, mut c_zrg, mut c_rg, mut c_grep) =
         (0usize, 0, 0, 0, 0);
+    let mut c_grep_1h = 0usize;
     let (mut p_idx, mut p_simd_file, mut p_seq, mut p_walk) =
         (0usize, 0usize, 0usize, 0usize);
+    let mut index_miss_reasons: BTreeMap<String, usize> = BTreeMap::new();
     let mut agents = [0usize; 7];
     let mut extra_agents: BTreeMap<&'static str, usize> = BTreeMap::new();
     let mut by_day: BTreeMap<u64, (usize, u64)> = BTreeMap::new();
@@ -772,7 +788,8 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
         let base_us = estimate_baseline_wall_us(r);
         let saved_us = base_us.saturating_sub(eff_wall);
         total_base_us = total_base_us.saturating_add(base_us);
-        if r.epoch_ms >= cut_24h {
+        let in_24h = r.epoch_ms >= cut_24h;
+        if in_24h {
             cnt_24h += 1;
             saved_24h_us = saved_24h_us.saturating_add(saved_us);
         }
@@ -782,6 +799,9 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
         }
         if r.invoked_as.contains("grep") {
             c_grep += 1;
+            if r.epoch_ms >= cut_1h {
+                c_grep_1h += 1;
+            }
         } else if r.invoked_as == "rg"
             || r.invoked_as == "rg.exe"
             || r.invoked_as.starts_with("rg-")
@@ -813,7 +833,16 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
             }
             "parallel_file" => p_simd_file += 1,
             "single_or_seq" => p_seq += 1,
-            _ => p_walk += 1,
+            eng => {
+                p_walk += 1;
+                if let Some(why) = eng
+                    .strip_prefix("walk_parallel:")
+                    .or_else(|| eng.strip_prefix("files_listing:"))
+                {
+                    *index_miss_reasons.entry(why.to_owned()).or_insert(0) +=
+                        1;
+                }
+            }
         }
         let day = r.epoch_ms / 86_400_000;
         if day + 14 > today_day && day <= today_day {
@@ -840,6 +869,13 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
     } else {
         100.0
     };
+    let shim_total_1h = c_grep_1h + shim_passthrough_1h;
+    let shim_1h_hit_rate_pct = if shim_total_1h > 0 {
+        (c_grep_1h as f64) * 100.0 / (shim_total_1h as f64)
+    } else {
+        shim_hit_rate_pct
+    };
+    let index_build_max_rss_mib = (index_build_max_rss_kb as f64) / 1024.0;
 
     if as_json {
         let daily: Vec<serde_json::Value> = if rows.is_empty() {
@@ -862,14 +898,23 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
         for (k, v) in &passthrough_reasons {
             reasons_json.insert(k.clone(), serde_json::Value::from(*v));
         }
+        let mut misses_json = serde_json::Map::new();
+        for (k, v) in &index_miss_reasons {
+            misses_json.insert(k.clone(), serde_json::Value::from(*v));
+        }
         return serde_json::to_string(&serde_json::json!({
             "schema_version": 1, "telemetry_enabled": enabled, "total_searches": rows.len(),
             "searches_24h": cnt_24h, "searches_7d": cnt_7d,
             "callers": { "rg": c_rg, "zrg": c_zrg, "grep_shim": c_grep },
             "shim_passthroughs": shim_passthrough_calls,
             "shim_hit_rate_pct": round2(shim_hit_rate_pct),
+            "shim_1h_hit_rate_pct": round2(shim_1h_hit_rate_pct),
             "measured_passthrough_p50_ms": round2(passthrough_p50_ms),
             "passthrough_reasons": reasons_json,
+            "index_miss_reasons": misses_json,
+            "index_builds_bg": index_builds_bg,
+            "index_build_cpu_ms": round2((index_build_cpu_us as f64) / 1000.0),
+            "index_build_max_rss_mib": round2(index_build_max_rss_mib),
             "agents": agents_json,
             "fast_paths": { "indexed": p_idx, "simd_large_file": p_simd_file, "stdin_or_file": p_seq, "walk": p_walk },
             "total_wall_ms": round2((total_wall_us as f64) / 1000.0),
@@ -940,15 +985,44 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
          Caller mix (est.): {agents_line}\nBinaries routed:   rg={c_rg}, zrg={c_zrg}, grep-shim={c_grep}\n\
          Fast paths hit:    repo index={p_idx}, large-file SIMD={p_simd_file}, stdin/file={p_seq}, dir walk={p_walk}\n"
     );
+    if !index_miss_reasons.is_empty() {
+        let mut top_misses: Vec<(&String, &usize)> =
+            index_miss_reasons.iter().collect();
+        top_misses.sort_by(|a, b| b.1.cmp(a.1).then_with(|| a.0.cmp(b.0)));
+        let summary = top_misses
+            .into_iter()
+            .take(5)
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(&mut out, "Index miss mix:    {summary}");
+    }
+    if index_builds_bg > 0 {
+        let rss_note = if index_build_max_rss_mib > 0.0 {
+            format!(", peak {index_build_max_rss_mib:.1} MiB RSS")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            &mut out,
+            "Index builds (bg): {index_builds_bg} runs ({} CPU{rss_note})",
+            format_duration_us(index_build_cpu_us)
+        );
+    }
     if shim_total > 0 {
         let p50_note = if !passthrough_walls_us.is_empty() {
             format!(", handoff p50 {passthrough_p50_ms:.2} ms")
         } else {
             String::new()
         };
+        let recent_note = if shim_total_1h > 0 {
+            format!("; {shim_1h_hit_rate_pct:.2}% last 1h")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             &mut out,
-            "Shim coverage:     {shim_hit_rate_pct:.2}% accelerated ({c_grep} native / {shim_passthrough_calls} handoffs{p50_note})"
+            "Shim coverage:     {shim_hit_rate_pct:.2}% accelerated{recent_note} ({c_grep} native / {shim_passthrough_calls} handoffs{p50_note})"
         );
         if !passthrough_reasons.is_empty() {
             let mut top: Vec<(&String, &usize)> =

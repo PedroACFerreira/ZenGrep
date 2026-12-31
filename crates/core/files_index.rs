@@ -694,9 +694,10 @@ fn verify_files_root_plan(
     let root_dir = Arc::clone(&repo_state.root_dir);
     let known_ig_rels = &repo_state.known_ig_rels;
 
-    const MAX_LIVE_DELTA_DIRS: usize = 128;
     let skip_hidden_dirs = !args.hidden()
         && (args.globs().is_empty() || args.globs().num_whitelists() == 0);
+    let max_watcher_dirty_dirs =
+        (scoped.idx.dirs().len() / 8).clamp(128, 4_096);
 
     let mut changed_dir_indices = HashSet::new();
     let (mut saw_deleted_entry, mut scoped_dir_count) = (false, 0usize);
@@ -712,7 +713,7 @@ fn verify_files_root_plan(
         ) {
             super::watch_daemon::WatchStatus::Clean => watcher_clean = true,
             super::watch_daemon::WatchStatus::DirtyDirs(dirty)
-                if dirty.len() <= MAX_LIVE_DELTA_DIRS =>
+                if dirty.len() <= max_watcher_dirty_dirs =>
             {
                 watcher_dirty = Some(dirty);
             }
@@ -744,6 +745,7 @@ fn verify_files_root_plan(
             }
         }
     }
+    let max_live_delta_dirs = (scoped_dir_count / 8).clamp(128, 4_096);
 
     let stat_one_dir = |di: u32| -> Result<Option<(u32, bool)>, ()> {
         let drec = dirs.get(di as usize).ok_or(())?;
@@ -814,7 +816,7 @@ fn verify_files_root_plan(
                     match stat_one_dir(di) {
                         Ok(Some(hit)) => {
                             if n_changed.fetch_add(1, AtomicOrdering::Relaxed)
-                                >= MAX_LIVE_DELTA_DIRS
+                                >= max_live_delta_dirs
                             {
                                 abort.store(true, AtomicOrdering::Relaxed);
                                 break;
@@ -844,7 +846,7 @@ fn verify_files_root_plan(
         for &di in &scoped_dis {
             match stat_one_dir(di) {
                 Ok(Some((d, deleted))) => {
-                    if changed_dir_indices.len() >= MAX_LIVE_DELTA_DIRS {
+                    if changed_dir_indices.len() >= max_live_delta_dirs {
                         return Ok(bail_stale_files_zidx(&scoped.idx_root));
                     }
                     saw_deleted_entry |= deleted;

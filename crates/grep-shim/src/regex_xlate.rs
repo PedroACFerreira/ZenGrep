@@ -961,7 +961,8 @@ pub(crate) fn posix_to_rust_regex(
             (true, _) => {
                 let ok = if is_bre {
                     matches!(ch, '^' | '.' | '[' | '$' | '*' | '\\')
-                        || (cfg!(target_env = "gnu") && matches!(ch, ']' | '}' | '-'))
+                        || (cfg!(target_env = "gnu")
+                            && (matches!(ch, ']' | '}') || is_gnu_literal_escaped_punct(ch)))
                 } else {
                     matches!(
                         ch,
@@ -978,14 +979,35 @@ pub(crate) fn posix_to_rust_regex(
                             | '{'
                             | '}'
                             | '\\'
-                    ) || (cfg!(target_env = "gnu") && ch == '-')
+                    ) || (cfg!(target_env = "gnu") && is_gnu_literal_escaped_punct(ch))
                 };
                 if !ok {
                     return None;
                 }
                 let pos = out.len();
                 mark(&mut atom_start, &mut quantified, &mut last_atom_rep, pos, &mut groups);
-                out.push('\\');
+                if matches!(
+                    ch,
+                    '^' | '.'
+                        | '['
+                        | ']'
+                        | '$'
+                        | '('
+                        | ')'
+                        | '|'
+                        | '*'
+                        | '+'
+                        | '?'
+                        | '{'
+                        | '}'
+                        | '\\'
+                        | '#'
+                        | '&'
+                        | '-'
+                        | '~'
+                ) {
+                    out.push('\\');
+                }
                 out.push(ch);
             }
             (false, '.') => {
@@ -1005,6 +1027,14 @@ pub(crate) fn posix_to_rust_regex(
         i += step;
     }
     groups.is_empty().then_some(out)
+}
+
+#[inline]
+pub const fn is_gnu_literal_escaped_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '!' | '"' | '#' | '%' | '&' | ',' | '-' | '/' | ':' | ';' | '=' | '@' | '_' | '~'
+    )
 }
 
 fn skip_posix_bracket(b: &[u8], start: usize) -> Option<(usize, bool)> {

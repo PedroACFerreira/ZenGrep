@@ -2016,7 +2016,11 @@ fn try_seed_linked_worktree_index(wt_root: &Path) -> Option<LoadedIndex> {
     const DISQUALIFYING: u32 =
         HDR_FLAG_HAS_NON_UTF8 | HDR_FLAG_HAD_WALK_ERRORS;
     let wt_paths = zidx_codec::resolve_linked_worktree(wt_root)?;
-    let main_idx = load_index(&wt_paths.main_root)?;
+    let Some(main_idx) = load_index(&wt_paths.main_root) else {
+        spawn_background_index_build(&wt_paths.main_root);
+        spawn_background_index_build(wt_root);
+        return None;
+    };
     if (main_idx.hdr.flags & DISQUALIFYING) != 0 {
         spawn_background_index_build(&wt_paths.main_root);
         return None;

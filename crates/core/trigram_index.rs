@@ -1272,12 +1272,54 @@ pub(super) fn should_trigger_async_refresh(
     true
 }
 
+fn min_healthy_rebuild_cooldown_secs(
+    canon_root: &Path,
+    num_files: u32,
+    file_len: u64,
+) -> u64 {
+    if num_files >= 1_000_000 || file_len >= (512 << 20) {
+        if zidx_codec::is_valid_git_marker(canon_root) { 3_600 } else { 7_200 }
+    } else if num_files >= 250_000 || file_len >= (128 << 20) {
+        900
+    } else if num_files >= 50_000 || file_len >= (32 << 20) {
+        120
+    } else if num_files >= 10_000 || file_len >= (8 << 20) {
+        15
+    } else {
+        0
+    }
+}
+
+fn has_fresh_healthy_index_within_cooldown(canon_root: &Path) -> bool {
+    let Some(summary) =
+        inspect_zidx_header(&index_file_path(canon_root), true)
+    else {
+        return false;
+    };
+    if (summary.hdr.flags & (HDR_FLAG_HAD_WALK_ERRORS | HDR_FLAG_HAS_NON_UTF8))
+        != 0
+    {
+        return false;
+    }
+    let cooldown = min_healthy_rebuild_cooldown_secs(
+        canon_root,
+        summary.hdr.num_files,
+        summary.file_len,
+    );
+    cooldown > 0
+        && summary
+            .modified
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|el| el.as_secs() < cooldown)
+}
+
 pub(crate) fn spawn_background_index_build(canon_root: &Path) {
     let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
     let canon_root = canon_root_cow.as_ref();
     if std::env::var_os("ZRG_CACHE_DIR").is_none()
         && (is_ephemeral_or_daemon_target(canon_root)
-            || crate::safety_guard::is_umbrella_dir(canon_root))
+            || crate::safety_guard::is_umbrella_dir(canon_root)
+            || has_fresh_healthy_index_within_cooldown(canon_root))
     {
         return;
     }
@@ -1347,11 +1389,28 @@ fn is_non_git_home_dot_tree_with_home(target: &Path, home: &Path) -> bool {
     })
 }
 
-fn is_ephemeral_or_daemon_target(target: &Path) -> bool {
+fn is_raw_ephemeral_target(target: &Path) -> bool {
     is_hard_daemon_or_tmp_path(target)
         || zidx_vfs::is_scratch_path(target)
         || crate::proc_shared::user_home_dir()
             .is_some_and(|h| is_non_git_home_dot_tree_with_home(target, &h))
+}
+
+fn is_ephemeral_or_daemon_target(target: &Path) -> bool {
+    if is_hard_daemon_or_tmp_path(target) {
+        return true;
+    }
+    if !is_raw_ephemeral_target(target) {
+        return false;
+    }
+    if index_file_path(target).is_file() {
+        return false;
+    }
+    ignore::resolve_verified_git_dirs(target).is_none_or(
+        |(common_gd, final_gd)| {
+            common_gd == final_gd || is_raw_ephemeral_target(&common_gd)
+        },
+    )
 }
 
 pub(super) fn should_skip_auto_scratch(target: &Path) -> bool {
@@ -2755,6 +2814,84 @@ mod tests {
             &normal_proj,
             &home
         ));
+        assert_eq!(
+            super::min_healthy_rebuild_cooldown_secs(
+                &normal_proj,
+                2_000,
+                1 << 20
+            ),
+            0
+        );
+        assert_eq!(
+            super::min_healthy_rebuild_cooldown_secs(
+                &normal_proj,
+                25_000,
+                12 << 20
+            ),
+            15
+        );
+        assert_eq!(
+            super::min_healthy_rebuild_cooldown_secs(
+                &normal_proj,
+                3_400_000,
+                1500 << 20
+            ),
+            7_200
+        );
+        assert_eq!(
+            super::min_healthy_rebuild_cooldown_secs(
+                &dot_git_repo,
+                3_400_000,
+                1500 << 20
+            ),
+            3_600
+        );
+        let scratch_standalone = base.join("scratch_standalone");
+        std::fs::create_dir_all(scratch_standalone.join(".git")).unwrap();
+        std::fs::write(
+            scratch_standalone.join(".git/HEAD"),
+            b"ref: refs/heads/main\n",
+        )
+        .unwrap();
+        assert!(super::is_ephemeral_or_daemon_target(&scratch_standalone));
+
+        let repo_target_base =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("target")
+                .join(format!("zrg_wt_main_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo_target_base);
+        let main_wt_dir = repo_target_base.join(".git/worktrees/scratch_wt");
+        let scratch_wt = base.join("scratch_wt");
+        std::fs::create_dir_all(&scratch_wt).unwrap();
+        std::fs::create_dir_all(&main_wt_dir).unwrap();
+        std::fs::create_dir_all(repo_target_base.join(".git/objects"))
+            .unwrap();
+        std::fs::create_dir_all(repo_target_base.join(".git/refs")).unwrap();
+        std::fs::write(
+            repo_target_base.join(".git/HEAD"),
+            b"ref: refs/heads/main\n",
+        )
+        .unwrap();
+        std::fs::write(main_wt_dir.join("commondir"), b"../..\n").unwrap();
+        std::fs::write(main_wt_dir.join("HEAD"), b"ref: refs/heads/wt\n")
+            .unwrap();
+        std::fs::write(
+            main_wt_dir.join("gitdir"),
+            format!("{}\n", scratch_wt.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            scratch_wt.join(".git"),
+            format!("gitdir: {}\n", main_wt_dir.display()),
+        )
+        .unwrap();
+        assert!(ignore::resolve_verified_git_dirs(&scratch_wt).is_some());
+        if !super::is_hard_daemon_or_tmp_path(&scratch_wt)
+            && !super::is_raw_ephemeral_target(&repo_target_base)
+        {
+            assert!(!super::is_ephemeral_or_daemon_target(&scratch_wt));
+        }
+        let _ = std::fs::remove_dir_all(&repo_target_base);
         let _ = std::fs::remove_dir_all(&base);
     }
 }

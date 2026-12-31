@@ -547,6 +547,13 @@ fn exec_real_grep(
         }
     }
     cmd.args(raw_args);
+    let status_exit_u64 = |st: &std::process::ExitStatus| -> u64 {
+        #[cfg(unix)]
+        if let Some(sig) = st.signal() {
+            return (128 + sig).max(0) as u64;
+        }
+        st.code().unwrap_or(2).max(0) as u64
+    };
     if let Some(prefix) = consumed_stdin {
         let t0 = is_telemetry_enabled().then(Instant::now);
         match spawn_and_wait_with_stdin(cmd, prefix) {
@@ -563,7 +570,7 @@ fn exec_real_grep(
                         wall_us,
                         cpu_us,
                         rss_kib,
-                        0,
+                        status_exit_u64(&st),
                     );
                 }
                 exit_with_status(st);
@@ -605,7 +612,7 @@ fn exec_real_grep(
                     wall_us,
                     cpu_us,
                     rss_kib,
-                    0,
+                    status_exit_u64(&st),
                 );
                 #[cfg(unix)]
                 if let Some(sig) = st.signal() {
@@ -656,6 +663,7 @@ enum OptAction {
     Flavor(RegexFlavor),
     Color,
     BinaryFiles,
+    Directories,
     Regexp,
     PatternFile,
     Numeric(NumSlot),
@@ -668,6 +676,7 @@ impl OptAction {
         matches!(
             self,
             Self::BinaryFiles
+                | Self::Directories
                 | Self::Regexp
                 | Self::PatternFile
                 | Self::Numeric(_)
@@ -686,15 +695,24 @@ const OPT_TABLE: &[(&str, u8, OptAction)] = {
         ("fixed-strings", b'F', Flavor(RegexFlavor::Fixed)),
         ("basic-regexp", b'G', Flavor(RegexFlavor::Bre)),
         ("perl-regexp", b'P', Flavor(RegexFlavor::Pcre2)),
-        ("recursive", b'r', Set(|o| o.recursive = true)),
+        (
+            "recursive",
+            b'r',
+            Set(|o| {
+                o.recursive = true;
+                o.dir_skip = false;
+            }),
+        ),
         (
             "dereference-recursive",
             b'R',
             Set(|o| {
                 o.recursive = true;
+                o.dir_skip = false;
                 o.follow_symlinks = true;
             }),
         ),
+        ("directories", b'd', Directories),
         ("ignore-case", b'i', Set(|o| o.ignore_case = true)),
         ("", b'y', Set(|o| o.ignore_case = true)),
         ("no-ignore-case", 0, Set(|o| o.ignore_case = false)),
@@ -737,6 +755,7 @@ const OPT_TABLE: &[(&str, u8, OptAction)] = {
 struct GrepOpts {
     explicit_flavor: Option<RegexFlavor>,
     recursive: bool,
+    dir_skip: bool,
     follow_symlinks: bool,
     ignore_case: bool,
     invert_match: bool,
@@ -786,6 +805,23 @@ impl GrepOpts {
                 "text" => self.binary_handling = BinaryHandling::Text,
                 "without-match" => self.binary_handling = BinaryHandling::WithoutMatch,
                 _ => return Err(Some("binary_files_mode")),
+            },
+            OptAction::Directories => match v {
+                "read" => {
+                    self.recursive = false;
+                    self.dir_skip = false;
+                    self.follow_symlinks = false;
+                }
+                "skip" => {
+                    self.recursive = false;
+                    self.dir_skip = true;
+                    self.follow_symlinks = false;
+                }
+                "recurse" => {
+                    self.recursive = true;
+                    self.dir_skip = false;
+                }
+                _ => return Err(Some("directories_mode")),
             },
             OptAction::Color => {
                 let w = val.unwrap_or("auto");
@@ -1050,6 +1086,13 @@ struct InprocPlan {
 }
 
 #[derive(Debug)]
+enum ImmediateDirOutcome {
+    AllSkippedDirs,
+    #[cfg(target_os = "linux")]
+    AllNonRecursiveDirs(Vec<String>),
+}
+
+#[derive(Debug)]
 struct TranslatedZrg {
     args: Vec<OsString>,
     gnu_file_globs: Option<String>,
@@ -1065,6 +1108,9 @@ struct TranslatedZrg {
     files_without_match: bool,
     null_path: bool,
     has_max_count: bool,
+    #[cfg(target_os = "linux")]
+    no_messages: bool,
+    immediate_dir_outcome: Option<ImmediateDirOutcome>,
     #[cfg(unix)]
     inproc: Option<InprocPlan>,
 }
@@ -1302,10 +1348,15 @@ fn translate_to_zrg_with(
         Some("quiet_max_count")
     );
 
+    let orig_multi_operands = raw_paths.len() > 1;
     let mut paths = Vec::with_capacity(raw_paths.len());
+    let mut filtered_mds = Vec::with_capacity(raw_paths.len());
     let mut first_is_dir = false;
     let mut any_missing_operand = false;
     let mut explicit_binary_quit = false;
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut saw_non_recursive_read_dir = false;
+    let mut saw_non_dir_operand = false;
     for (idx, p) in raw_paths.into_iter().enumerate() {
         bail_if!(p == "/dev/null", None);
         bail_if!(is_proc_sys_dev(&p), Some("proc_sys_or_dev"));
@@ -1331,11 +1382,26 @@ fn translate_to_zrg_with(
                 }
             }
         };
-        bail_if!(!opts.recursive && is_dir, Some("non_recursive_dir"));
+        if !opts.recursive && is_dir {
+            if opts.dir_skip {
+                continue;
+            }
+            #[cfg(target_os = "linux")]
+            {
+                saw_non_recursive_read_dir = true;
+            }
+            #[cfg(not(target_os = "linux"))]
+            bail_if!(true, Some("non_recursive_dir"));
+        } else {
+            saw_non_dir_operand = true;
+        }
         if !is_dir && opts.binary_handling == BinaryHandling::WithoutMatch {
             explicit_binary_quit = true;
         }
-        bail_if!(!is_dir && !opts.file_globs.is_empty(), Some("include_exclude_explicit_file"));
+        bail_if!(
+            !is_dir && opts.file_globs.iter().any(|g| g.contains('/')),
+            Some("include_exclude_explicit_file")
+        );
         // GNU also tests the operand itself, as typed: `--exclude-dir='.*' .` skips everything,
         // `--exclude-dir=a a/` skips nothing. Leave any such overlap to GNU.
         bail_if!(
@@ -1349,9 +1415,10 @@ fn translate_to_zrg_with(
                 }),
             Some("exclude_dir_operand")
         );
-        if idx == 0 {
+        if paths.is_empty() {
             first_is_dir = is_dir;
         }
+        filtered_mds.push(cached_mds[idx].take());
         paths.push(if opts.recursive && is_dir && p.ends_with("//") {
             let t = p.trim_end_matches('/');
             if t.is_empty() { "/".to_owned() } else { format!("{t}/") }
@@ -1359,6 +1426,12 @@ fn translate_to_zrg_with(
             p
         });
     }
+    bail_if!(saw_non_recursive_read_dir && saw_non_dir_operand, Some("non_recursive_dir"));
+    if orig_multi_operands && opts.with_filename.is_none() && paths.len() == 1 {
+        opts.with_filename = Some(true);
+    }
+    #[cfg_attr(not(unix), allow(unused_variables))]
+    let cached_mds = filtered_mds;
     bail_if!(
         opts.files_without_match && paths.len() > 1 && any_missing_operand,
         Some("files_without_match_missing")
@@ -1756,20 +1829,72 @@ fn translate_to_zrg_with(
             }
         }
     }
+    let immediate_dir_outcome = if paths.is_empty() || saw_non_recursive_read_dir {
+        bail_if!(flavor == RegexFlavor::Pcre2, Some("non_recursive_dir"));
+        #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
+        if matches!(flavor, RegexFlavor::Bre | RegexFlavor::Ere)
+            && gnu_posix_ere.is_none()
+            && gnu_posix_bre.is_none()
+        {
+            let is_ere = flavor == RegexFlavor::Ere;
+            let raw_pats: Vec<String> = if is_ere && cfg!(target_env = "gnu") {
+                opts.patterns
+                    .iter()
+                    .map(|p| regex_xlate::normalize_gnu_ere_trailing_brace(p))
+                    .collect()
+            } else {
+                opts.patterns.clone()
+            };
+            bail_if!(
+                opts.patterns
+                    .iter()
+                    .any(|p| regex_xlate::has_large_posix_interval(p, !is_ere, 1000)),
+                Some("posix_large_interval")
+            );
+            if let Some(bad_pat) = first_invalid_posix_pattern(&raw_pats, is_ere, opts.ignore_case)
+            {
+                return Err(Some(regex_xlate::diagnose_posix_failure(bad_pat, !is_ere)));
+            }
+        }
+        #[cfg(any(not(unix), target_os = "illumos", target_os = "solaris"))]
+        bail_if!(
+            matches!(flavor, RegexFlavor::Bre | RegexFlavor::Ere) && paths.is_empty(),
+            Some("non_recursive_dir")
+        );
+        if paths.is_empty() {
+            Some(ImmediateDirOutcome::AllSkippedDirs)
+        } else {
+            #[cfg(target_os = "linux")]
+            {
+                Some(ImmediateDirOutcome::AllNonRecursiveDirs(paths.clone()))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                return Err(Some("non_recursive_dir"));
+            }
+        }
+    } else {
+        None
+    };
+
     #[cfg(unix)]
-    let inproc = build_inproc_plan(
-        &opts,
-        flavor,
-        has_context,
-        tty_auto_color,
-        is_c_locale,
-        check_stdio,
-        force_zrg,
-        any_missing_operand,
-        &paths,
-        &cached_mds,
-        stdin_remaining(),
-    );
+    let inproc = if immediate_dir_outcome.is_some() {
+        None
+    } else {
+        build_inproc_plan(
+            &opts,
+            flavor,
+            has_context,
+            tty_auto_color,
+            is_c_locale,
+            check_stdio,
+            force_zrg,
+            any_missing_operand,
+            &paths,
+            &cached_mds,
+            stdin_remaining(),
+        )
+    };
 
     if let Some(m) = &opts.max_count {
         out.extend([OsString::from("-m"), OsString::from(m)]);
@@ -1842,6 +1967,9 @@ fn translate_to_zrg_with(
         files_without_match: opts.files_without_match,
         null_path: opts.null_path,
         has_max_count: opts.max_count.is_some(),
+        #[cfg(target_os = "linux")]
+        no_messages: opts.no_messages,
+        immediate_dir_outcome,
         #[cfg(unix)]
         inproc,
     })
@@ -1872,7 +2000,9 @@ fn parse_inproc_branch(branch: &str, flavor: RegexFlavor, ignore_case: bool) -> 
             let ok = match flavor {
                 RegexFlavor::Bre => {
                     matches!(esc, b'^' | b'.' | b'[' | b'$' | b'*' | b'\\')
-                        || (cfg!(target_env = "gnu") && matches!(esc, b']' | b'}' | b'-'))
+                        || (cfg!(target_env = "gnu")
+                            && (matches!(esc, b']' | b'}')
+                                || regex_xlate::is_gnu_literal_escaped_punct(esc as char)))
                 }
                 RegexFlavor::Ere => {
                     matches!(
@@ -1890,7 +2020,8 @@ fn parse_inproc_branch(branch: &str, flavor: RegexFlavor, ignore_case: bool) -> 
                             | b'{'
                             | b'}'
                             | b'\\'
-                    ) || (cfg!(target_env = "gnu") && esc == b'-')
+                    ) || (cfg!(target_env = "gnu")
+                        && regex_xlate::is_gnu_literal_escaped_punct(esc as char))
                 }
                 _ => false,
             };
@@ -2525,7 +2656,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                                 wall_us,
                                 cpu_us,
                                 rss_kib,
-                                1,
+                                0,
                             );
                         }
                         return InprocOutcome::Done(0);
@@ -2543,7 +2674,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                         let wall_us =
                             u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
                         let (cpu_us, rss_kib) = rusage_cpu_rss_kib(libc::RUSAGE_SELF);
-                        append_telemetry_row(prog, "single_or_seq", wall_us, cpu_us, rss_kib, 0);
+                        append_telemetry_row(prog, "single_or_seq", wall_us, cpu_us, rss_kib, 1);
                     }
                     return InprocOutcome::Done(1);
                 }
@@ -2615,7 +2746,6 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
     let mut out_buf = Vec::with_capacity(4096);
     let mut cstr_buf = Vec::with_capacity(256);
     let mut stdout = std::io::stdout().lock();
-    let mut total_matches = 0u64;
     let mut any_match = false;
 
     for (disp_name, data) in &inputs {
@@ -2644,7 +2774,6 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                 }
                 any_match = true;
                 file_matches += 1;
-                total_matches += 1;
                 if plan.quiet {
                     break;
                 }
@@ -2703,12 +2832,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
     }
     drop(stdout);
 
-    if let Some(start) = t0 {
-        let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-        let (cpu_us, rss_kib) = rusage_cpu_rss_kib(libc::RUSAGE_SELF);
-        append_telemetry_row(prog, "single_or_seq", wall_us, cpu_us, rss_kib, total_matches);
-    }
-    InprocOutcome::Done(if plan.quiet && any_match {
+    let exit_code: i32 = if plan.quiet && any_match {
         0
     } else if had_open_err {
         2
@@ -2716,7 +2840,13 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
         0
     } else {
         1
-    })
+    };
+    if let Some(start) = t0 {
+        let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let (cpu_us, rss_kib) = rusage_cpu_rss_kib(libc::RUSAGE_SELF);
+        append_telemetry_row(prog, "single_or_seq", wall_us, cpu_us, rss_kib, exit_code as u64);
+    }
+    InprocOutcome::Done(exit_code)
 }
 
 #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
@@ -2942,6 +3072,31 @@ fn main() {
         Ok(tx) => tx,
         Err(reason_opt) => delegate(reason_opt, consumed_pat_stdin.take(), &mut get_real_grep),
     };
+    if let Some(outcome) = tx.immediate_dir_outcome.take() {
+        let t0 = is_telemetry_enabled().then(Instant::now);
+        let code = match outcome {
+            ImmediateDirOutcome::AllSkippedDirs => 1,
+            #[cfg(target_os = "linux")]
+            ImmediateDirOutcome::AllNonRecursiveDirs(dirs) => {
+                if !tx.no_messages {
+                    let who = argv0.to_string_lossy();
+                    for d in &dirs {
+                        report(format_args!("{who}: {d}: Is a directory"));
+                    }
+                }
+                2
+            }
+        };
+        if let Some(start) = t0 {
+            let wall_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+            #[cfg(unix)]
+            let (cpu_us, rss_kib) = rusage_cpu_rss_kib(libc::RUSAGE_SELF);
+            #[cfg(not(unix))]
+            let (cpu_us, rss_kib) = (0u64, 0u64);
+            append_telemetry_row(prog, "single_or_seq", wall_us, cpu_us, rss_kib, code as u64);
+        }
+        std::process::exit(code);
+    }
     #[cfg(unix)]
     if let Some(ref inproc_plan) = tx.inproc {
         match try_run_inproc(prog, &argv0, inproc_plan) {
@@ -3206,5 +3361,49 @@ mod tests {
         assert_eq!(hex.len(), 8);
         assert!(hex.chars().all(|c| c.is_ascii_hexdigit()));
         assert!(!tag.contains("ZenGrep") && !tag.contains("grep-shim"));
+
+        let d_skip_only =
+            translate_to_zrg("grep", &to_args(&["-d", "skip", "needle", "src"])).unwrap();
+        assert!(matches!(
+            d_skip_only.immediate_dir_outcome,
+            Some(ImmediateDirOutcome::AllSkippedDirs)
+        ));
+        let d_skip_mixed =
+            translate_to_zrg("grep", &to_args(&["-d", "skip", "needle", "src", "Cargo.toml"]))
+                .unwrap();
+        assert!(d_skip_mixed.immediate_dir_outcome.is_none());
+        assert!(d_skip_mixed.args.iter().any(|a| a == "-H"));
+        let d_rec = translate_to_zrg("grep", &to_args(&["--directories=recurse", "needle", "src"]))
+            .unwrap();
+        assert!(d_rec.args.iter().any(|a| a == "--hidden"));
+        assert!(
+            translate_to_zrg("grep", &to_args(&["--include=*.toml", "needle", "Cargo.toml"]))
+                .is_ok()
+        );
+        assert_eq!(
+            translate_to_zrg("grep", &to_args(&["--include=sub/*.toml", "needle", "Cargo.toml"]))
+                .unwrap_err(),
+            Some("include_exclude_explicit_file")
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let non_rec_dir = translate_to_zrg("grep", &to_args(&["needle", "src"])).unwrap();
+            assert!(matches!(
+                non_rec_dir.immediate_dir_outcome,
+                Some(ImmediateDirOutcome::AllNonRecursiveDirs(ref ds)) if ds == &["src"]
+            ));
+            assert!(translate_to_zrg("grep", &to_args(&["[", "src"])).is_err());
+            assert!(translate_to_zrg("grep", &to_args(&["-d", "skip", "[", "src"])).is_err());
+        }
+        #[cfg(target_env = "gnu")]
+        {
+            for pat in [r"a\/b", r#"a\"b"#, r"a\:b", r"a\_b", r"a\=b", r"a\@b", r"a\ b"] {
+                assert!(translate_to_zrg("grep", &to_args(&[pat, "Cargo.toml"])).is_ok(), "{pat}");
+                assert!(
+                    translate_to_zrg("grep", &to_args(&["-E", pat, "Cargo.toml"])).is_ok(),
+                    "{pat}"
+                );
+            }
+        }
     }
 }
