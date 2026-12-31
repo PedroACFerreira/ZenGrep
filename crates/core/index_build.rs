@@ -1659,6 +1659,11 @@ pub(crate) fn build_index_for_root_opts(
     let prep = prepare_repo_scan(canon_root, worker_threads);
 
     let num_raw = prep.grouped_raw.len();
+    if num_raw > super::MAX_INDEXED_REPO_FILES
+        || prep.raw_names.len() > (super::MAX_ZIDX_META_LEN as usize) / 2
+    {
+        return Ok(());
+    }
     let mut str_pool: Vec<u8> = Vec::with_capacity(num_raw * 18 + 4096);
     let canon_str = canon_root
         .to_str()
@@ -1771,6 +1776,10 @@ pub(crate) fn build_index_for_root_opts(
     {
         let _ = fs::remove_file(&tmp_path);
         return Err(err);
+    }
+    if super::inspect_zidx_header(&tmp_path, true).is_none() {
+        let _ = fs::remove_file(&tmp_path);
+        return Ok(());
     }
     finalize_published_index(
         &tmp_path,

@@ -3016,4 +3016,24 @@ fn deep_monorepo_ancestor_climb_hits_enclosing_index() {
             || status_txt.contains("monorepo"),
         "expected 12-level ancestor climb to resolve enclosing monorepo index, got: {status_txt}"
     );
+
+    // Dead-PID `.zidx.tmp.<pid>` artifacts older than 60s are swept immediately by `prune_cache`:
+    let dead_tmp_path =
+        env.cache.join("deadbeefdeadbeefdeadbeefdeadbeef.zidx.tmp.2147483646");
+    fs::write(&dead_tmp_path, b"partial_tmp_payload").unwrap();
+    #[cfg(unix)]
+    {
+        let stale = libc::timespec { tv_sec: 1_700_000_000, tv_nsec: 0 };
+        let ts = [stale, stale];
+        let cpath =
+            std::ffi::CString::new(dead_tmp_path.to_str().unwrap()).unwrap();
+        unsafe {
+            libc::utimensat(libc::AT_FDCWD, cpath.as_ptr(), ts.as_ptr(), 0);
+        }
+        assert!(env.run_in(&repo, &["--zrg-warm", "."]).status.success());
+        assert!(
+            !dead_tmp_path.exists(),
+            "dead-PID .zidx.tmp.<pid> older than 60s must be evicted by prune_cache"
+        );
+    }
 }

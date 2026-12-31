@@ -670,7 +670,7 @@ pub(super) fn global_excludes_follow_cwd(
                     || !root
                         .ancestors()
                         .skip(1)
-                        .take(8)
+                        .take(super::MAX_ANCESTOR_CLIMB)
                         .any(|above| index_file_path(above).exists());
             if owns_index {
                 return false;

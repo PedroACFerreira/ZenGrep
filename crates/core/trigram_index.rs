@@ -110,6 +110,14 @@ pub(crate) const AUTO_INDEX_MIN_BYTES: u64 = 256 * 1024;
 pub(crate) const AUTO_INDEX_MIN_MILLIS: u128 = 2;
 pub(crate) const AUTO_INDEX_SLOW_WALK_MILLIS: u128 = 15;
 pub(super) const MAX_ANCESTOR_CLIMB: usize = 16;
+pub(super) const MAX_ZIDX_META_LEN: u64 = if cfg!(target_pointer_width = "64")
+{
+    512 * 1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
+pub(super) const MAX_INDEXED_REPO_FILES: usize =
+    if cfg!(target_pointer_width = "64") { 4_500_000 } else { 1_500_000 };
 const REFRESH_DIRTY_THRESHOLD: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -625,7 +633,7 @@ fn open_verified_zidx_header(
     if &hdr.magic != MAGIC
         || (require_v8_flags
             && (hdr.flags & REQUIRED_V8_FLAGS) != REQUIRED_V8_FLAGS)
-        || hdr.meta_len > 256 * 1024 * 1024
+        || hdr.meta_len > MAX_ZIDX_META_LEN
         || file_len
             != (HDR_SIZE as u64)
                 .checked_add(hdr.meta_len)?
