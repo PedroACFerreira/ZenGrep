@@ -1102,6 +1102,10 @@ fn scan_dir_slice(
             out.sd.extend(dir_sd);
             out.cand.extend(dir_cand);
         } else {
+            out.sd.extend(dir_sd.into_iter().filter(|s| s.ends_with("/.git")));
+            out.cand.extend(
+                dir_cand.into_iter().filter(|(s, _)| s.ends_with("/.git")),
+            );
             out.mut_dirs.insert(drel.clone());
         }
     }

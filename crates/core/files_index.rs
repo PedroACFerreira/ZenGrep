@@ -26,8 +26,8 @@ use super::{
     spawn_background_index_build, spawn_background_index_build_urgent,
     spawn_opportunistic_index_refresh, stat_root_dir,
     zidx_scope::{
-        ScopedTargetIndex, dir_allowed_by_globs, is_rel_or_descendant,
-        truncate_path,
+        ScopedTargetIndex, WorktreeSeedMode, dir_allowed_by_globs,
+        is_rel_or_descendant, truncate_path,
     },
     zidx_vfs::{ParentDirFd, open_indexed_dir_guard, run_scoped_workers},
 };
@@ -654,6 +654,7 @@ fn verify_files_root_plan(
         && resolve_index_for_target_cached(
             canon_root,
             args.hidden(),
+            WorktreeSeedMode::Forced,
             cached_idx,
         )
         .is_none()

@@ -16,11 +16,12 @@ use super::{
     DiskDirRec, DiskFileRec, DiskStrSpan, FILE_FLAG_HIDDEN_DEFAULT,
     FILE_FLAG_IN_HIDDEN_DIR, FILE_FLAG_SYMLINK, HDR_FLAG_FOLLOW_READY,
     HDR_FLAG_HAD_WALK_ERRORS, HDR_FLAG_HAS_NESTED_GIT, HDR_FLAG_HAS_NON_UTF8,
-    LoadedIndex, build_index_for_root, dir_rel_cstr,
+    IndexMode, LoadedIndex, build_index_for_root, dir_rel_cstr,
     index_exec::build_repo_ignore_walk,
     index_file_path, load_index, open_indexed_dir_owned, run_scoped_workers,
     should_retry_walk_error_index, spawn_background_index_build,
-    spawn_background_index_build_urgent, zidx_codec,
+    spawn_background_index_build_urgent, spawn_opportunistic_index_refresh,
+    zidx_codec,
     zidx_vfs::{
         DirEntryKind, OwnedDirFd, RawDirRef, RawRootDir, RootDirHandle,
         is_valid_basename, join_rel, push_rel_segments, raw_dir_has_entry,
@@ -1794,15 +1795,49 @@ pub(super) fn changed_nonroot_dir_has_nested_git_mutation(
     if drel.is_empty() {
         return false;
     }
-    if (idx.hdr.flags & HDR_FLAG_HAS_NESTED_GIT) != 0 {
-        return true;
-    }
-    match dir_opt {
+    let live_has_dot_git = match dir_opt {
         Some(dir) => raw_dir_has_entry(dir, c".git", false),
         None => {
             join_rel(idx_root, drel).join(".git").symlink_metadata().is_ok()
         }
+    };
+    if live_has_dot_git {
+        return true;
     }
+    if (idx.hdr.flags & HDR_FLAG_HAS_NESTED_GIT) == 0 {
+        return false;
+    }
+    let had_indexed_dot_git = |rel: &str| -> bool {
+        let dot_git = format!("{rel}/.git");
+        if sorted_spans_contain(idx, idx.skipped_dirs(), &dot_git)
+            || sorted_spans_contain(idx, idx.skipped_files(), &dot_git)
+        {
+            return true;
+        }
+        let igs = idx.ignore_files();
+        let pos = igs.partition_point(|ig| {
+            idx.str_at(ig.rel_off, ig.rel_len).unwrap_or("") < dot_git.as_str()
+        });
+        igs.get(pos).is_some_and(|ig| {
+            idx.str_at(ig.rel_off, ig.rel_len).is_some_and(|s| {
+                s == dot_git
+                    || s.strip_prefix(&dot_git)
+                        .is_some_and(|r| r.starts_with('/'))
+            })
+        })
+    };
+    if had_indexed_dot_git(drel) {
+        return true;
+    }
+    drel.match_indices('/').any(|(i, _)| {
+        let anc = &drel[..i];
+        !anc.is_empty()
+            && (had_indexed_dot_git(anc)
+                || join_rel(idx_root, anc)
+                    .join(".git")
+                    .symlink_metadata()
+                    .is_ok())
+    })
 }
 
 pub(super) fn dir_has_untracked_ignore_or_nested_git(
@@ -2008,12 +2043,22 @@ fn check_sub_indexed_in_loaded(
         })
     {
         crate::telemetry::record_index_miss(crate::telemetry::MISS_STALE_ZIDX);
-        spawn_background_index_build(cur);
+        spawn_opportunistic_index_refresh(cur);
     }
     None
 }
 
-fn try_seed_linked_worktree_index(wt_root: &Path) -> Option<LoadedIndex> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum WorktreeSeedMode {
+    AsyncOnly,
+    AutoSearch,
+    Forced,
+}
+
+fn try_seed_linked_worktree_index(
+    wt_root: &Path,
+    seed_mode: WorktreeSeedMode,
+) -> Option<LoadedIndex> {
     const DISQUALIFYING: u32 =
         HDR_FLAG_HAS_NON_UTF8 | HDR_FLAG_HAD_WALK_ERRORS;
     let wt_paths = zidx_codec::resolve_linked_worktree(wt_root)?;
@@ -2026,9 +2071,16 @@ fn try_seed_linked_worktree_index(wt_root: &Path) -> Option<LoadedIndex> {
         spawn_background_index_build(&wt_paths.main_root);
         return None;
     }
-    let small = main_idx.hdr.num_files <= 65_536;
+    let sync_seed = match seed_mode {
+        WorktreeSeedMode::AsyncOnly => false,
+        WorktreeSeedMode::AutoSearch => {
+            main_idx.hdr.num_files <= 4_096
+                && main_idx.file_len <= 4 * 1024 * 1024
+        }
+        WorktreeSeedMode::Forced => main_idx.hdr.num_files <= 65_536,
+    };
     drop(main_idx);
-    if small {
+    if sync_seed {
         let _ = build_index_for_root(wt_root, 8);
         // While another process builds, this can still be the index that was just found outdated.
         load_index(wt_root).filter(|i| {
@@ -2070,10 +2122,11 @@ fn load_usable_query_index(root: &Path) -> Option<LoadedIndex> {
 fn resolve_index_for_target(
     canon_target: &Path,
     allow_hidden_sub: bool,
+    seed_mode: WorktreeSeedMode,
 ) -> Option<(LoadedIndex, PathBuf, Option<String>)> {
     let load_or_seed = |dir: &Path| {
         load_usable_query_index(dir)
-            .or_else(|| try_seed_linked_worktree_index(dir))
+            .or_else(|| try_seed_linked_worktree_index(dir, seed_mode))
             .filter(|i| (i.hdr.flags & HDR_FLAG_HAS_NON_UTF8) == 0)
     };
     if let Some(idx) = load_or_seed(canon_target) {
@@ -2110,6 +2163,7 @@ fn resolve_index_for_target(
 pub(super) fn resolve_index_for_target_cached(
     canon_target: &Path,
     allow_hidden_sub: bool,
+    seed_mode: WorktreeSeedMode,
     cached: &mut Option<(PathBuf, Arc<LoadedIndex>)>,
 ) -> Option<(Arc<LoadedIndex>, PathBuf, Option<String>)> {
     if let Some((ref cached_root, ref cached_arc)) = *cached {
@@ -2155,7 +2209,7 @@ pub(super) fn resolve_index_for_target_cached(
         }
     }
     let (idx, idx_root, sub_prefix) =
-        resolve_index_for_target(canon_target, allow_hidden_sub)?;
+        resolve_index_for_target(canon_target, allow_hidden_sub, seed_mode)?;
     let arc = Arc::new(idx);
     *cached = Some((idx_root.clone(), Arc::clone(&arc)));
     Some((arc, idx_root, sub_prefix))
@@ -2194,9 +2248,19 @@ pub(super) fn resolve_and_gate_root_scope(
     canon_root: &Path,
     cached_idx: &mut Option<(PathBuf, Arc<LoadedIndex>)>,
 ) -> Option<ScopedTargetIndex> {
-    let Some((idx, idx_root, sub_prefix)) =
-        resolve_index_for_target_cached(canon_root, args.hidden(), cached_idx)
-    else {
+    let seed_mode = if args.index_mode() == IndexMode::Force {
+        WorktreeSeedMode::Forced
+    } else if matches!(args.mode(), crate::flags::Mode::Files) {
+        WorktreeSeedMode::AsyncOnly
+    } else {
+        WorktreeSeedMode::AutoSearch
+    };
+    let Some((idx, idx_root, sub_prefix)) = resolve_index_for_target_cached(
+        canon_root,
+        args.hidden(),
+        seed_mode,
+        cached_idx,
+    ) else {
         crate::telemetry::record_index_miss(
             crate::telemetry::MISS_COLD_NO_ZIDX,
         );

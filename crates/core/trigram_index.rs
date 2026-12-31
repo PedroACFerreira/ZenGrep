@@ -549,9 +549,10 @@ use self::zidx_codec::EvalSet;
 #[path = "zidx_scope.rs"]
 mod zidx_scope;
 use self::zidx_scope::{
-    CachedRepoState, QueryScope, dir_has_untracked_ignore_or_nested_git,
-    for_each_dot_git_supplement, is_ignore_name, push_dot_git_supplement,
-    rel_has_dot_component, rel_within_sub, resolve_and_gate_root_scope,
+    CachedRepoState, QueryScope, WorktreeSeedMode,
+    dir_has_untracked_ignore_or_nested_git, for_each_dot_git_supplement,
+    is_ignore_name, push_dot_git_supplement, rel_has_dot_component,
+    rel_within_sub, resolve_and_gate_root_scope,
     resolve_index_for_target_cached,
 };
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -1704,6 +1705,7 @@ fn ensure_forced_search_index(
         || resolve_index_for_target_cached(
             canon_root,
             args.hidden(),
+            WorktreeSeedMode::Forced,
             cached_idx,
         )
         .is_some()

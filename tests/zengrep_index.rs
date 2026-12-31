@@ -3037,3 +3037,110 @@ fn deep_monorepo_ancestor_climb_hits_enclosing_index() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn disjoint_nested_git_live_delta_and_multiburst_pipe_telemetry() {
+    let env = TestEnv::new("disjoint_nested_git_delta");
+    let repo = env.path("repo");
+    init_git_stub(&repo);
+    let nested = repo.join("vendor/subrepo");
+    fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-q"]);
+    write_tree(
+        &repo,
+        &[
+            ("vendor/subrepo/.gitignore", "*.subign\n"),
+            ("vendor/subrepo/sub.rs", "pub const SUB_TOK: usize = 1;\n"),
+            ("vendor/subrepo/skip.subign", "IGNORED_SUB_TOK\n"),
+            ("active/exp_01.rs", "pub const ACTIVE_TOK_A: usize = 1;\n"),
+        ],
+    );
+    assert!(
+        env.run_in(&repo, &["--no-watch", "--zrg-warm", "."]).status.success()
+    );
+
+    // Mutate a directory completely disjoint from `vendor/subrepo/.git`:
+    // both `--files` and content search must stay on the warm index via live delta
+    // instead of poisoning the whole repo with `stale_zidx`.
+    write_tree(
+        &repo,
+        &[("active/exp_02.rs", "pub const ACTIVE_TOK_B: usize = 2;\n")],
+    );
+    let tel = env.cache.with_extension("tel_nested");
+    fs::create_dir_all(&tel).unwrap();
+    let files_out = env
+        .cmd_in(&repo)
+        .env("ZRG_TELEMETRY", "1")
+        .env("ZRG_TELEMETRY_DIR", &tel)
+        .args(["--no-watch", "--files"])
+        .output()
+        .unwrap();
+    assert!(files_out.status.success());
+    let files_stdout = String::from_utf8_lossy(&files_out.stdout);
+    assert!(
+        files_stdout.contains("active/exp_02.rs")
+            && !files_stdout.contains("skip.subign"),
+        "unexpected --files output: {files_stdout}"
+    );
+    let files_events = fs::read_to_string(tel.join("events.tsv")).unwrap();
+    assert!(
+        files_events.contains("\tfiles_indexed\t"),
+        "expected files_indexed on disjoint dirty dir with nested .git, got: {files_events}"
+    );
+
+    let hit_out = assert_indexed(&env, &repo, &["--no-watch", "ACTIVE_TOK_B"]);
+    assert!(
+        String::from_utf8_lossy(&hit_out.stdout).contains("active/exp_02.rs")
+    );
+
+    // Conversely, adding a brand-new `.git` inside `active` + a local `.gitignore` rule
+    // must safely invalidate live delta and match `--no-index` byte-for-byte.
+    fs::create_dir_all(repo.join("active/.git")).unwrap();
+    write_tree(
+        &repo,
+        &[
+            ("active/.gitignore", "exp_02.rs\n"),
+            ("active/exp_03.rs", "pub const ACTIVE_TOK_B: usize = 3;\n"),
+        ],
+    );
+    let got_nested_mut =
+        env.run_in(&repo, &["--no-watch", "--sort", "path", "ACTIVE_TOK_B"]);
+    let exp_nested_mut = env.run_in(
+        &repo,
+        &["--no-index", "--no-watch", "--sort", "path", "ACTIVE_TOK_B"],
+    );
+    assert_eq!(got_nested_mut.status.code(), exp_nested_mut.status.code());
+    assert_eq!(got_nested_mut.stdout, exp_nested_mut.stdout);
+
+    // Multi-burst upstream pipe stall (header written immediately, 300ms pause, then body)
+    // must exclude the empty-pipe wait from `zrg`'s reported `wall_us`.
+    let _ = fs::remove_file(tel.join("events.tsv"));
+    let mut child = env
+        .cmd_in(&repo)
+        .env("ZRG_TELEMETRY", "1")
+        .env("ZRG_TELEMETRY_DIR", &tel)
+        .args(["MULTI_BURST_NEEDLE"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        let mut sin = child.stdin.take().unwrap();
+        sin.write_all(b"warmup header line\n").unwrap();
+        sin.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(320));
+        sin.write_all(b"second burst MULTI_BURST_NEEDLE hit\n").unwrap();
+    }
+    let pipe_out = child.wait_with_output().unwrap();
+    assert!(pipe_out.status.success());
+    let pipe_events = fs::read_to_string(tel.join("events.tsv")).unwrap();
+    let cols: Vec<&str> =
+        pipe_events.lines().next().unwrap().split('\t').collect();
+    let wall_us: u64 = cols[3].parse().unwrap();
+    assert!(
+        wall_us < 150_000,
+        "expected multi-burst empty-pipe stall (<150ms) excluded from wall_us, got {wall_us}us in {pipe_events}"
+    );
+}

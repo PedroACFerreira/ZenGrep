@@ -2463,6 +2463,43 @@ enum InprocOutcome {
 
 #[cfg(unix)]
 #[inline]
+fn read_raw_stdin_excluding_pipe_wait(
+    buf: &mut [u8],
+    t0: &mut Option<Instant>,
+) -> std::io::Result<usize> {
+    if t0.is_some() {
+        let mut pfd = libc::pollfd { fd: libc::STDIN_FILENO, events: libc::POLLIN, revents: 0 };
+        if unsafe { libc::poll(&mut pfd, 1, 0) } == 0 {
+            let wait_t0 = Instant::now();
+            loop {
+                let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
+                if rc >= 0
+                    || std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted
+                {
+                    break;
+                }
+            }
+            if let Some(start) = t0 {
+                *start += wait_t0.elapsed();
+            }
+        }
+    }
+    loop {
+        let n = unsafe {
+            libc::read(libc::STDIN_FILENO, buf.as_mut_ptr().cast::<libc::c_void>(), buf.len())
+        };
+        if n >= 0 {
+            return Ok(n as usize);
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(err);
+        }
+    }
+}
+
+#[cfg(unix)]
+#[inline]
 fn match_inproc_pat(
     line: &[u8],
     pat: &InprocPat,
@@ -2599,21 +2636,11 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
             let mut chunk = [0u8; 8192];
             let mut cstr_buf = Vec::with_capacity(256);
             let mut scan_pos = 0usize;
-            let mut stdin = std::io::stdin().lock();
-            let mut first_read = true;
             loop {
-                let w0 = (first_read && t0.is_some()).then(Instant::now);
-                let n = match stdin.read(&mut chunk) {
+                let n = match read_raw_stdin_excluding_pipe_wait(&mut chunk, &mut t0) {
                     Ok(n) => n,
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => return InprocOutcome::ForwardStdin(buf),
                 };
-                if first_read {
-                    first_read = false;
-                    if let (Some(start), Some(wait_t0)) = (&mut t0, w0) {
-                        *start += wait_t0.elapsed();
-                    }
-                }
                 if n > 0 {
                     buf.extend_from_slice(&chunk[..n]);
                     if buf.len() > stdin_cap || inproc_chunk_disallowed(plan, &chunk[..n]) {
@@ -2638,7 +2665,6 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                     let raw_hit = match_inproc_line(plan, line, &mut cstr_buf);
                     let matched = if plan.invert_match { !raw_hit } else { raw_hit };
                     if matched {
-                        drop(stdin);
                         arm_sigpipe();
                         if !plan.quiet {
                             let mut stdout = std::io::stdout().lock();
@@ -2669,7 +2695,6 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                     }
                 }
                 if n == 0 {
-                    drop(stdin);
                     arm_sigpipe();
                     let mut stdout = std::io::stdout().lock();
                     if let Err(e) = stdout.flush() {
@@ -2688,18 +2713,25 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
         }
         StdinMode::Piped => {
             let mut buf = Vec::with_capacity(8192);
-            let read_ok =
-                std::io::stdin().lock().take((stdin_cap as u64) + 1).read_to_end(&mut buf).is_ok();
+            let mut chunk = [0u8; 8192];
+            let mut read_ok = true;
+            while buf.len() <= stdin_cap {
+                let want = (stdin_cap + 1 - buf.len()).min(chunk.len());
+                match read_raw_stdin_excluding_pipe_wait(&mut chunk[..want], &mut t0) {
+                    Ok(0) => break,
+                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    Err(_) => {
+                        read_ok = false;
+                        break;
+                    }
+                }
+            }
             if !read_ok
                 || buf.len() > stdin_cap
                 || inproc_chunk_disallowed(plan, &buf)
                 || (!plan.binary_text && !plan.is_c_locale && std::str::from_utf8(&buf).is_err())
             {
                 return InprocOutcome::ForwardStdin(buf);
-            }
-            if t0.is_some() {
-                // Exclude upstream pipe producer idle/sleep time from grep's own compute latency.
-                t0 = Some(Instant::now());
             }
             inputs.push(("(standard input)", buf));
         }

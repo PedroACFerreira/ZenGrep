@@ -249,44 +249,81 @@ impl<W: WriteColor> SearchWorker<W> {
 
         self.searcher.set_binary_detection(bin);
         if haystack.is_stdin() {
-            struct StdinFirstReadGuard<R> {
-                inner: R,
-                armed: bool,
-            }
-            impl<R: io::Read> io::Read for StdinFirstReadGuard<R> {
-                #[inline]
-                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
-                    if self.armed {
-                        let w0 = std::time::Instant::now();
-                        let res = self.inner.read(buf);
-                        if !matches!(
-                            &res,
-                            Err(e) if e.kind() == io::ErrorKind::Interrupted
-                        ) {
-                            self.armed = false;
-                            crate::telemetry::record_upstream_stdin_wait(
-                                w0.elapsed(),
-                            );
-                        }
-                        return res;
-                    }
-                    self.inner.read(buf)
-                }
-            }
-            let armed = crate::telemetry::should_measure_stdin_pipe_wait();
+            let measure_pipe_wait =
+                crate::telemetry::should_measure_stdin_pipe_wait();
             #[cfg(unix)]
             {
+                struct StdinPipeReadGuard<R> {
+                    inner: R,
+                    measure_pipe_wait: bool,
+                }
+                impl<R: io::Read> io::Read for StdinPipeReadGuard<R> {
+                    #[inline]
+                    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                        if self.measure_pipe_wait {
+                            let mut pfd = libc::pollfd {
+                                fd: libc::STDIN_FILENO,
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            if unsafe { libc::poll(&mut pfd, 1, 0) } == 0 {
+                                let w0 = std::time::Instant::now();
+                                loop {
+                                    let rc =
+                                        unsafe { libc::poll(&mut pfd, 1, -1) };
+                                    if rc >= 0
+                                        || io::Error::last_os_error().kind()
+                                            != io::ErrorKind::Interrupted
+                                    {
+                                        break;
+                                    }
+                                }
+                                crate::telemetry::record_upstream_stdin_wait(
+                                    w0.elapsed(),
+                                );
+                            }
+                        }
+                        self.inner.read(buf)
+                    }
+                }
                 use std::os::fd::FromRawFd;
                 let raw = std::mem::ManuallyDrop::new(unsafe {
                     std::fs::File::from_raw_fd(libc::STDIN_FILENO)
                 });
-                let mut reader = StdinFirstReadGuard { inner: &*raw, armed };
+                let mut reader =
+                    StdinPipeReadGuard { inner: &*raw, measure_pipe_wait };
                 return self.search_reader(path, &mut reader);
             }
             #[cfg(not(unix))]
             {
-                let mut reader =
-                    StdinFirstReadGuard { inner: io::stdin().lock(), armed };
+                struct StdinFirstReadGuard<R> {
+                    inner: R,
+                    armed: bool,
+                }
+                impl<R: io::Read> io::Read for StdinFirstReadGuard<R> {
+                    #[inline]
+                    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                        if self.armed {
+                            let w0 = std::time::Instant::now();
+                            let res = self.inner.read(buf);
+                            if !matches!(
+                                &res,
+                                Err(e) if e.kind() == io::ErrorKind::Interrupted
+                            ) {
+                                self.armed = false;
+                                crate::telemetry::record_upstream_stdin_wait(
+                                    w0.elapsed(),
+                                );
+                            }
+                            return res;
+                        }
+                        self.inner.read(buf)
+                    }
+                }
+                let mut reader = StdinFirstReadGuard {
+                    inner: io::stdin().lock(),
+                    armed: measure_pipe_wait,
+                };
                 return self.search_reader(path, &mut reader);
             }
         } else if self.should_preprocess(path) {
