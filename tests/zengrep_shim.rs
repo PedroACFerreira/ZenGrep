@@ -2395,7 +2395,7 @@ fn shim_wave2_zero_handoff_ere_null_data_stdin_pat_and_inproc() {
     fs::write(
         dir.path().join("code.txt"),
         "fn alpha() {\nfoo mid1 bar mid2 bar end\nababab\na)b\n(a))b\na & b ~ c - d 5\n\
-         item] item} item-\n"
+         item] item} item- -item\n"
             .to_owned()
             + &"x".repeat(260)
             + "\n",
@@ -2421,10 +2421,10 @@ fn shim_wave2_zero_handoff_ere_null_data_stdin_pat_and_inproc() {
         &["-E", "[--9]", "code.txt"],
         &["-E", "[---]", "code.txt"],
         &["-E", "x{256}", "code.txt"],
-        &["-E", r"item\-", "code.txt"],
+        &["-E", r"\-item", "code.txt"],
         &[r"item\]", "code.txt"],
         &[r"item\}", "code.txt"],
-        &[r"item\-", "code.txt"],
+        &[r"\-item", "code.txt"],
     ];
     for lc in ["C", "C.UTF-8"] {
         for &args in regex_cases {
@@ -2447,6 +2447,41 @@ fn shim_wave2_zero_handoff_ere_null_data_stdin_pat_and_inproc() {
                 args,
             );
             assert_same(&got, &exp, false, &format!("lc={lc} {args:?}"));
+            assert_eq!(
+                got.stderr.is_empty(),
+                exp.stderr.is_empty(),
+                "stderr warning parity lc={lc} {args:?}: got={:?} exp={:?}",
+                String::from_utf8_lossy(&got.stderr),
+                String::from_utf8_lossy(&exp.stderr),
+            );
+        }
+        for warn_args in [
+            &["-E", r"item\-", "code.txt"][..],
+            &[r"item\-", "code.txt"][..],
+            &["-E", "-e", r"\-item", "code.txt"][..],
+        ] {
+            let got = run_prog_lc(
+                &lay.grep,
+                Some(dir.path()),
+                &lay.path,
+                lc,
+                false,
+                warn_args,
+            );
+            let exp = run_prog_lc(
+                &lay.sys,
+                Some(dir.path()),
+                &lay.path,
+                lc,
+                false,
+                warn_args,
+            );
+            assert_same(&got, &exp, false, &format!("lc={lc} {warn_args:?}"));
+            assert_eq!(
+                got.stderr.is_empty(),
+                exp.stderr.is_empty(),
+                "stray-backslash stderr parity lc={lc} {warn_args:?}",
+            );
         }
     }
 

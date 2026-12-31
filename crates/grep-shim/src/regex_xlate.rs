@@ -712,6 +712,7 @@ pub(crate) fn posix_to_rust_regex(
     allow_ranges: bool,
     icase: bool,
     word_regexp: bool,
+    allow_leading_escaped_hyphen: bool,
 ) -> Option<String> {
     let (b, n, mut out) = (pat.as_bytes(), pat.len(), String::with_capacity(pat.len() + 8));
     let (mut i, mut atom_start, mut quantified) = (0usize, None::<usize>, false);
@@ -959,9 +960,12 @@ pub(crate) fn posix_to_rust_regex(
                 });
             }
             (true, _) => {
+                let gnu_leading_hyphen =
+                    cfg!(target_env = "gnu") && ch == '-' && allow_leading_escaped_hyphen && i == 0;
                 let ok = if is_bre {
                     matches!(ch, '^' | '.' | '[' | '$' | '*' | '\\')
-                        || (cfg!(target_env = "gnu") && matches!(ch, ']' | '}' | '-'))
+                        || (cfg!(target_env = "gnu") && matches!(ch, ']' | '}'))
+                        || gnu_leading_hyphen
                 } else {
                     matches!(
                         ch,
@@ -978,7 +982,7 @@ pub(crate) fn posix_to_rust_regex(
                             | '{'
                             | '}'
                             | '\\'
-                    ) || (cfg!(target_env = "gnu") && ch == '-')
+                    ) || gnu_leading_hyphen
                 };
                 if !ok {
                     return None;
@@ -1920,10 +1924,10 @@ mod tests {
     use super::*;
 
     fn bre_to_rust_regex(pat: &str) -> Option<String> {
-        posix_to_rust_regex(pat, true, true, true, false, false)
+        posix_to_rust_regex(pat, true, true, true, false, false, true)
     }
     fn ere_to_rust_regex(pat: &str) -> Option<String> {
-        posix_to_rust_regex(pat, false, true, true, false, false)
+        posix_to_rust_regex(pat, false, true, true, false, false, true)
     }
 
     #[test]
@@ -1984,6 +1988,10 @@ mod tests {
             assert_eq!(bre_to_rust_regex(r"foo\}").as_deref(), Some(r"foo\}"));
             assert_eq!(bre_to_rust_regex(r"\-foo").as_deref(), Some(r"\-foo"));
             assert_eq!(ere_to_rust_regex(r"\-foo").as_deref(), Some(r"\-foo"));
+            assert_eq!(bre_to_rust_regex(r"a\-b"), None);
+            assert_eq!(ere_to_rust_regex(r"a\-b"), None);
+            assert_eq!(posix_to_rust_regex(r"\-foo", true, true, true, false, false, false), None);
+            assert_eq!(posix_to_rust_regex(r"\-foo", false, true, true, false, false, false), None);
         }
         assert_eq!(ere_to_rust_regex("[&&]").as_deref(), Some(r"[\&\&]"));
         assert_eq!(ere_to_rust_regex("[--9]").as_deref(), Some(r"[\--9]"));
@@ -2024,18 +2032,18 @@ mod tests {
         assert!(!has_unclosed_glob_bracket("*.[ch]"));
         assert!(has_unclosed_glob_bracket("[") && has_unclosed_glob_bracket("foo[bar"));
         assert_eq!(
-            posix_to_rust_regex(r"\(^a\)", true, true, true, false, false).as_deref(),
+            posix_to_rust_regex(r"\(^a\)", true, true, true, false, false, false).as_deref(),
             Some("(^a)")
         );
         assert_eq!(
-            posix_to_rust_regex(r"\(a\|^b\)", true, true, true, false, false).as_deref(),
+            posix_to_rust_regex(r"\(a\|^b\)", true, true, true, false, false, false).as_deref(),
             Some("(a|^b)")
         );
         assert_eq!(
-            posix_to_rust_regex(r"\\(^a", true, true, true, false, false).as_deref(),
+            posix_to_rust_regex(r"\\(^a", true, true, true, false, false, false).as_deref(),
             Some(r"\\\(\^a")
         );
-        assert_eq!(posix_to_rust_regex("{x", false, true, true, false, true), None);
+        assert_eq!(posix_to_rust_regex("{x", false, true, true, false, true, false), None);
         assert_eq!(bre_to_rust_regex(r"\`foo\'").as_deref(), Some("^foo$"));
         assert_eq!(ere_to_rust_regex(r"\bfoo\b").as_deref(), Some(r"\bfoo\b"));
         assert_eq!(bre_to_rust_regex(r"\<foo\>").as_deref(), Some(r"\b{start}foo\b{end}"));
@@ -2044,24 +2052,39 @@ mod tests {
             Some(r"[0-9A-Za-z_]+[\t\n\x0B\x0C\r ]+[^\t\n\x0B\x0C\r ]+[^0-9A-Za-z_]+")
         );
         assert_eq!(
-            posix_to_rust_regex("[[:digit:]][[:xdigit:]]", false, false, false, false, false)
-                .map(|m| render(&m, Rendering::Dfa))
-                .as_deref(),
+            posix_to_rust_regex(
+                "[[:digit:]][[:xdigit:]]",
+                false,
+                false,
+                false,
+                false,
+                false,
+                false
+            )
+            .map(|m| render(&m, Rendering::Dfa))
+            .as_deref(),
             Some("[0-9][0-9A-Fa-f]")
         );
         #[cfg(all(unix, not(target_os = "illumos"), not(target_os = "solaris")))]
         {
-            let cross = posix_to_rust_regex("[!-~]", false, false, false, false, false).unwrap();
+            let cross =
+                posix_to_rust_regex("[!-~]", false, false, false, false, false, false).unwrap();
             assert!(cross.contains(ASCII_NEEDS_POSIX) && cross.contains(CROSS_LOCALE));
             assert_eq!(render(&cross, Rendering::Dfa), "(?:(?-u:.)+)");
         }
         #[cfg(any(not(unix), target_os = "illumos", target_os = "solaris"))]
         {
-            assert_eq!(posix_to_rust_regex("[!-~]", false, false, false, false, false), None);
-            assert_eq!(posix_to_rust_regex("[A-z]", false, false, false, false, false), None);
+            assert_eq!(
+                posix_to_rust_regex("[!-~]", false, false, false, false, false, false),
+                None
+            );
+            assert_eq!(
+                posix_to_rust_regex("[A-z]", false, false, false, false, false, false),
+                None
+            );
         }
-        assert_eq!(posix_to_rust_regex("[z-a]", false, false, false, false, false), None);
-        assert_eq!(posix_to_rust_regex(r"\b+", false, true, true, false, false), None);
+        assert_eq!(posix_to_rust_regex("[z-a]", false, false, false, false, false, false), None);
+        assert_eq!(posix_to_rust_regex(r"\b+", false, true, true, false, false, false), None);
     }
 
     #[test]

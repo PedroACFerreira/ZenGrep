@@ -23,7 +23,7 @@ use super::{
     build_index_for_root_opts, cache_dir, dir_rel_cstr, index_file_path,
     inspect_zidx_header, load_index, promote_to_enclosing_git_root,
     rel_has_dot_component, should_trigger_async_refresh,
-    spawn_background_index_build,
+    spawn_opportunistic_index_refresh,
     zidx_scope::{is_rel_or_descendant, truncate_path},
     zidx_vfs::{
         CachedIndexedDirFd, RawRootDir, RootDirHandle, is_eloop_err,
@@ -948,7 +948,7 @@ pub(super) fn execute_fused_dirfd_search(
         total_muts.load(Ordering::Relaxed),
         0,
     ) {
-        spawn_background_index_build(qsc.idx_root);
+        spawn_opportunistic_index_refresh(qsc.idx_root);
     }
 
     let (total_eligible, total_pruned_searches, total_pruned_bytes) =

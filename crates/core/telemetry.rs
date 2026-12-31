@@ -11,8 +11,8 @@ use std::{
     fs::{self, File},
     io::{BufRead, BufReader, IsTerminal, Read, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, AtomicU8, Ordering},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 #[cfg(unix)]
@@ -96,6 +96,35 @@ const MISS_LABELS: [&str; 15] = [
 static ENGINE_PATH: AtomicU8 = AtomicU8::new(PATH_UNSET as u8);
 static MISS_REASON: AtomicU8 = AtomicU8::new(MISS_NONE as u8);
 static SKIP_TELEMETRY: AtomicBool = AtomicBool::new(false);
+static UPSTREAM_STDIN_WAIT_US: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+pub(crate) fn should_measure_stdin_pipe_wait() -> bool {
+    if !is_enabled() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        if unsafe { libc::fstat(libc::STDIN_FILENO, st.as_mut_ptr()) } == 0 {
+            let mode = unsafe { st.assume_init() }.st_mode & libc::S_IFMT;
+            return mode == libc::S_IFIFO || mode == libc::S_IFSOCK;
+        }
+        false
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+#[inline]
+pub(crate) fn record_upstream_stdin_wait(wait: Duration) {
+    let us = wait.as_micros().min(u64::MAX as u128) as u64;
+    if us > 0 {
+        UPSTREAM_STDIN_WAIT_US.fetch_add(us, Ordering::Relaxed);
+    }
+}
 
 #[inline]
 pub(crate) fn mark_skip() {
@@ -303,7 +332,10 @@ pub(crate) fn emit_telemetry_on_exit(started: Instant, exit_code: u8) {
 #[cold]
 #[inline(never)]
 fn emit_telemetry_slow(started: Instant, exit_code: u8) {
-    let wall_us = started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let raw_wall_us =
+        started.elapsed().as_micros().min(u64::MAX as u128) as u64;
+    let wall_us = raw_wall_us
+        .saturating_sub(UPSTREAM_STDIN_WAIT_US.load(Ordering::Relaxed));
     let (cpu_us, rss_kb) = self_rusage_us_and_rss_kb();
     let epoch_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)

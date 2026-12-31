@@ -249,16 +249,46 @@ impl<W: WriteColor> SearchWorker<W> {
 
         self.searcher.set_binary_detection(bin);
         if haystack.is_stdin() {
+            struct StdinFirstReadGuard<R> {
+                inner: R,
+                armed: bool,
+            }
+            impl<R: io::Read> io::Read for StdinFirstReadGuard<R> {
+                #[inline]
+                fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                    if self.armed {
+                        let w0 = std::time::Instant::now();
+                        let res = self.inner.read(buf);
+                        if !matches!(
+                            &res,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted
+                        ) {
+                            self.armed = false;
+                            crate::telemetry::record_upstream_stdin_wait(
+                                w0.elapsed(),
+                            );
+                        }
+                        return res;
+                    }
+                    self.inner.read(buf)
+                }
+            }
+            let armed = crate::telemetry::should_measure_stdin_pipe_wait();
             #[cfg(unix)]
             {
                 use std::os::fd::FromRawFd;
-                let mut raw = std::mem::ManuallyDrop::new(unsafe {
+                let raw = std::mem::ManuallyDrop::new(unsafe {
                     std::fs::File::from_raw_fd(libc::STDIN_FILENO)
                 });
-                return self.search_reader(path, &mut *raw);
+                let mut reader = StdinFirstReadGuard { inner: &*raw, armed };
+                return self.search_reader(path, &mut reader);
             }
             #[cfg(not(unix))]
-            return self.search_reader(path, &mut io::stdin().lock());
+            {
+                let mut reader =
+                    StdinFirstReadGuard { inner: io::stdin().lock(), armed };
+                return self.search_reader(path, &mut reader);
+            }
         } else if self.should_preprocess(path) {
             self.search_preprocessor(path)
         } else if self.should_decompress(path) {

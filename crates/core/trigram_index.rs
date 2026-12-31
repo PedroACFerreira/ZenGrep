@@ -1290,6 +1290,26 @@ fn min_healthy_rebuild_cooldown_secs(
     }
 }
 
+fn has_healthy_index_within_secs(canon_root: &Path, cooldown: u64) -> bool {
+    if cooldown == 0 {
+        return false;
+    }
+    let Some(summary) =
+        inspect_zidx_header(&index_file_path(canon_root), true)
+    else {
+        return false;
+    };
+    if (summary.hdr.flags & (HDR_FLAG_HAD_WALK_ERRORS | HDR_FLAG_HAS_NON_UTF8))
+        != 0
+    {
+        return false;
+    }
+    summary
+        .modified
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|el| el.as_secs() < cooldown)
+}
+
 fn has_fresh_healthy_index_within_cooldown(canon_root: &Path) -> bool {
     let Some(summary) =
         inspect_zidx_header(&index_file_path(canon_root), true)
@@ -1313,13 +1333,36 @@ fn has_fresh_healthy_index_within_cooldown(canon_root: &Path) -> bool {
             .is_some_and(|el| el.as_secs() < cooldown)
 }
 
-pub(crate) fn spawn_background_index_build(canon_root: &Path) {
-    let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
-    let canon_root = canon_root_cow.as_ref();
+fn has_healthy_index_within_anti_stampede(canon_root: &Path) -> bool {
+    let Some(summary) =
+        inspect_zidx_header(&index_file_path(canon_root), true)
+    else {
+        return false;
+    };
+    if (summary.hdr.flags & (HDR_FLAG_HAD_WALK_ERRORS | HDR_FLAG_HAS_NON_UTF8))
+        != 0
+    {
+        return false;
+    }
+    let guard_secs = if summary.hdr.num_files >= 1_000_000
+        || summary.file_len >= (512 << 20)
+    {
+        60
+    } else if summary.hdr.num_files >= 250_000
+        || summary.file_len >= (128 << 20)
+    {
+        15
+    } else {
+        0
+    };
+    has_healthy_index_within_secs(canon_root, guard_secs)
+}
+
+fn spawn_background_index_build_inner(canon_root: &Path, urgent: bool) {
     if std::env::var_os("ZRG_CACHE_DIR").is_none()
         && (is_ephemeral_or_daemon_target(canon_root)
             || crate::safety_guard::is_umbrella_dir(canon_root)
-            || has_fresh_healthy_index_within_cooldown(canon_root))
+            || (!urgent && has_healthy_index_within_anti_stampede(canon_root)))
     {
         return;
     }
@@ -1334,6 +1377,27 @@ pub(crate) fn spawn_background_index_build(canon_root: &Path) {
         &lock_file_path(canon_root),
         canon_root,
     );
+}
+
+pub(crate) fn spawn_background_index_build(canon_root: &Path) {
+    let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
+    spawn_background_index_build_inner(canon_root_cow.as_ref(), false);
+}
+
+pub(crate) fn spawn_background_index_build_urgent(canon_root: &Path) {
+    let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
+    spawn_background_index_build_inner(canon_root_cow.as_ref(), true);
+}
+
+pub(crate) fn spawn_opportunistic_index_refresh(canon_root: &Path) {
+    let canon_root_cow = zidx_vfs::clean_verbatim_path(canon_root);
+    let canon_root = canon_root_cow.as_ref();
+    if std::env::var_os("ZRG_CACHE_DIR").is_none()
+        && has_fresh_healthy_index_within_cooldown(canon_root)
+    {
+        return;
+    }
+    spawn_background_index_build_inner(canon_root, false);
 }
 
 pub(crate) fn promote_to_enclosing_git_root(canon_root: &Path) -> PathBuf {
@@ -2248,9 +2312,11 @@ fn stat_candidate_slices(
         *slots[wi].lock().unwrap() = Some(w);
     });
 
-    if ignore_added.load(Ordering::Relaxed)
-        || unreadable_dir.load(Ordering::Relaxed)
-    {
+    if ignore_added.load(Ordering::Relaxed) {
+        spawn_background_index_build_urgent(qsc.idx_root);
+        return None;
+    }
+    if unreadable_dir.load(Ordering::Relaxed) {
         spawn_background_index_build(qsc.idx_root);
         return None;
     }
@@ -2301,7 +2367,10 @@ fn finalize_root_candidates(
     let mut new_files_found = 0usize;
     if !st_out.changed_dir_indices.is_empty() {
         if qsc.args.max_depth().is_some() {
-            spawn_background_index_build(qsc.idx_root);
+            crate::telemetry::record_index_miss(
+                crate::telemetry::MISS_MAX_DEPTH,
+            );
+            spawn_opportunistic_index_refresh(qsc.idx_root);
             return None;
         }
         st_out.changed_dir_indices.sort_unstable();
@@ -2343,7 +2412,7 @@ fn finalize_root_candidates(
         st_out.total_muts + new_files_found,
         st_out.changed_dir_indices.len(),
     ) {
-        spawn_background_index_build(qsc.idx_root);
+        spawn_opportunistic_index_refresh(qsc.idx_root);
     }
 
     let follow_on = qsc.args.follow();

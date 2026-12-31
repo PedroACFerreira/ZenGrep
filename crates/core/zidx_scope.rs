@@ -19,7 +19,8 @@ use super::{
     LoadedIndex, build_index_for_root, dir_rel_cstr,
     index_exec::build_repo_ignore_walk,
     index_file_path, load_index, open_indexed_dir_owned, run_scoped_workers,
-    should_retry_walk_error_index, spawn_background_index_build, zidx_codec,
+    should_retry_walk_error_index, spawn_background_index_build,
+    spawn_background_index_build_urgent, zidx_codec,
     zidx_vfs::{
         DirEntryKind, OwnedDirFd, RawDirRef, RawRootDir, RootDirHandle,
         is_valid_basename, join_rel, push_rel_segments, raw_dir_has_entry,
@@ -800,7 +801,7 @@ impl<'a> QueryScope<'a> {
             crate::telemetry::record_index_miss(
                 crate::telemetry::MISS_STALE_ZIDX,
             );
-            spawn_background_index_build(self.idx_root);
+            spawn_background_index_build_urgent(self.idx_root);
             return false;
         }
         true
@@ -1109,7 +1110,7 @@ impl<'a> QueryScope<'a> {
                         )
                 })
             else {
-                spawn_background_index_build(self.idx_root);
+                spawn_background_index_build_urgent(self.idx_root);
                 return None;
             };
             drop(dfd);
@@ -2060,7 +2061,7 @@ fn load_usable_query_index(root: &Path) -> Option<LoadedIndex> {
     }
     if !idx.matches_live_external_ignores(root) {
         crate::telemetry::record_index_miss(crate::telemetry::MISS_STALE_ZIDX);
-        spawn_background_index_build(root);
+        spawn_background_index_build_urgent(root);
         return None;
     }
     Some(idx)
@@ -2290,7 +2291,7 @@ impl CachedRepoState {
                 crate::telemetry::record_index_miss(
                     crate::telemetry::MISS_STALE_ZIDX,
                 );
-                spawn_background_index_build(idx_root);
+                spawn_background_index_build_urgent(idx_root);
                 return None;
             };
             let (base_candidate_bits, is_all_plan) = base_bits()?;

@@ -23,7 +23,8 @@ use super::{
     promote_to_enclosing_git_root, read_exact_at_file, rel_within_sub,
     resolve_and_gate_root_scope, resolve_index_for_target_cached,
     root_dir_stat_is_rx, should_trigger_async_refresh,
-    spawn_background_index_build, stat_root_dir,
+    spawn_background_index_build, spawn_background_index_build_urgent,
+    spawn_opportunistic_index_refresh, stat_root_dir,
     zidx_scope::{
         ScopedTargetIndex, dir_allowed_by_globs, is_rel_or_descendant,
         truncate_path,
@@ -632,9 +633,13 @@ pub(crate) fn try_files_indexed(
 }
 
 #[inline]
-fn bail_stale_files_zidx<T>(idx_root: &Path) -> Option<T> {
+fn bail_stale_files_zidx<T>(idx_root: &Path, urgent: bool) -> Option<T> {
     crate::telemetry::record_index_miss(crate::telemetry::MISS_STALE_ZIDX);
-    spawn_background_index_build(idx_root);
+    if urgent {
+        spawn_background_index_build_urgent(idx_root);
+    } else {
+        spawn_background_index_build(idx_root);
+    }
     None
 }
 
@@ -747,10 +752,11 @@ fn verify_files_root_plan(
     }
     let max_live_delta_dirs = (scoped_dir_count / 8).clamp(128, 4_096);
 
-    let stat_one_dir = |di: u32| -> Result<Option<(u32, bool)>, ()> {
-        let drec = dirs.get(di as usize).ok_or(())?;
-        let dr = scoped.idx.str_at(drec.rel_off, drec.rel_len()).ok_or(())?;
-        let dir_cstr = dir_rel_cstr(&scoped.idx, drec).ok_or(())?;
+    let stat_one_dir = |di: u32| -> Result<Option<(u32, bool)>, bool> {
+        let drec = dirs.get(di as usize).ok_or(false)?;
+        let dr =
+            scoped.idx.str_at(drec.rel_off, drec.rel_len()).ok_or(false)?;
+        let dir_cstr = dir_rel_cstr(&scoped.idx, drec).ok_or(false)?;
         let st =
             match stat_root_dir(root_raw, dir_cstr, dr, drec.is_follow_only())
             {
@@ -763,14 +769,14 @@ fn verify_files_root_plan(
                 {
                     return Ok(Some((di, true)));
                 }
-                Err(_) => return Err(()),
+                Err(_) => return Err(false),
             };
         if !root_dir_stat_is_rx(root_raw, dir_cstr, &st) {
-            return Err(());
+            return Err(false);
         }
         if !drec.matches_vfs_dir(&st) {
             let dfd = open_indexed_dir_guard(&scoped.idx, root_raw, drec)
-                .ok_or(())?;
+                .ok_or(false)?;
             if dir_has_untracked_ignore_or_nested_git(
                 &scoped.idx,
                 &scoped.idx_root,
@@ -778,7 +784,7 @@ fn verify_files_root_plan(
                 dfd.raw_opt(),
                 known_ig_rels,
             ) {
-                return Err(());
+                return Err(true);
             }
             return Ok(Some((di, false)));
         }
@@ -801,8 +807,12 @@ fn verify_files_root_plan(
     if scoped_dis.len() >= 256 {
         let max_t = args.intra_file_threads().max(args.threads()).max(1);
         let n_workers = (scoped_dis.len() / 256).clamp(2, 8).min(max_t);
-        let (abort, next_i, n_changed) =
-            (AtomicBool::new(false), AtomicUsize::new(0), AtomicUsize::new(0));
+        let (abort, urgent_abort, next_i, n_changed) = (
+            AtomicBool::new(false),
+            AtomicBool::new(false),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
         let found: Mutex<Vec<(u32, bool)>> = Mutex::new(Vec::new());
         run_scoped_workers(n_workers, 64 * 1024, || {
             let mut local = Vec::new();
@@ -824,7 +834,11 @@ fn verify_files_root_plan(
                             local.push(hit);
                         }
                         Ok(None) => {}
-                        Err(()) => {
+                        Err(urgent) => {
+                            if urgent {
+                                urgent_abort
+                                    .store(true, AtomicOrdering::Relaxed);
+                            }
                             abort.store(true, AtomicOrdering::Relaxed);
                             break;
                         }
@@ -836,7 +850,10 @@ fn verify_files_root_plan(
             }
         });
         if abort.load(AtomicOrdering::Relaxed) {
-            return Ok(bail_stale_files_zidx(&scoped.idx_root));
+            return Ok(bail_stale_files_zidx(
+                &scoped.idx_root,
+                urgent_abort.load(AtomicOrdering::Relaxed),
+            ));
         }
         for (d, deleted) in found.into_inner().unwrap() {
             saw_deleted_entry |= deleted;
@@ -847,13 +864,21 @@ fn verify_files_root_plan(
             match stat_one_dir(di) {
                 Ok(Some((d, deleted))) => {
                     if changed_dir_indices.len() >= max_live_delta_dirs {
-                        return Ok(bail_stale_files_zidx(&scoped.idx_root));
+                        return Ok(bail_stale_files_zidx(
+                            &scoped.idx_root,
+                            false,
+                        ));
                     }
                     saw_deleted_entry |= deleted;
                     changed_dir_indices.insert(d);
                 }
                 Ok(None) => {}
-                Err(()) => return Ok(bail_stale_files_zidx(&scoped.idx_root)),
+                Err(urgent) => {
+                    return Ok(bail_stale_files_zidx(
+                        &scoped.idx_root,
+                        urgent,
+                    ));
+                }
             }
         }
     }
@@ -861,7 +886,9 @@ fn verify_files_root_plan(
     if args.max_depth().is_some()
         && (!changed_dir_indices.is_empty() || saw_deleted_entry)
     {
-        return Ok(bail_stale_files_zidx(&scoped.idx_root));
+        crate::telemetry::record_index_miss(crate::telemetry::MISS_MAX_DEPTH);
+        spawn_opportunistic_index_refresh(&scoped.idx_root);
+        return Ok(None);
     }
 
     if should_spawn_watcher
@@ -944,12 +971,12 @@ fn execute_verified_files_root(
                 vr.changed_dir_indices.len(),
             )
         {
-            spawn_background_index_build(&vr.scoped.idx_root);
+            spawn_opportunistic_index_refresh(&vr.scoped.idx_root);
         }
     } else if vr.saw_deleted_entry
         && !index_built_within_secs(&vr.scoped.idx_root, 30)
     {
-        spawn_background_index_build(&vr.scoped.idx_root);
+        spawn_opportunistic_index_refresh(&vr.scoped.idx_root);
     }
 
     let use_parallel_slices = !globs_and_types_empty
@@ -1104,6 +1131,7 @@ fn execute_verified_files_root(
                         Err(_) => {
                             return Ok(bail_stale_files_zidx(
                                 &vr.scoped.idx_root,
+                                false,
                             ));
                         }
                     }
@@ -1168,7 +1196,7 @@ fn execute_verified_files_root(
         }
     }
     if saw_deleted_entry {
-        spawn_background_index_build(&vr.scoped.idx_root);
+        spawn_opportunistic_index_refresh(&vr.scoped.idx_root);
     }
 
     let mut emit_late = |dp: &Path| -> anyhow::Result<bool> {

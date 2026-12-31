@@ -1658,6 +1658,7 @@ fn translate_to_zrg_with(
                     allow_ranges,
                     opts.ignore_case,
                     opts.word_regexp,
+                    !opts.has_pattern_flag && opts.patterns.len() == 1,
                 )
                 .ok_or_else(|| Some(regex_xlate::diagnose_posix_failure(pat, is_bre)))?;
                 if needs_gnu_utf8_icase {
@@ -2599,12 +2600,20 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
             let mut cstr_buf = Vec::with_capacity(256);
             let mut scan_pos = 0usize;
             let mut stdin = std::io::stdin().lock();
+            let mut first_read = true;
             loop {
+                let w0 = (first_read && t0.is_some()).then(Instant::now);
                 let n = match stdin.read(&mut chunk) {
                     Ok(n) => n,
                     Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(_) => return InprocOutcome::ForwardStdin(buf),
                 };
+                if first_read {
+                    first_read = false;
+                    if let (Some(start), Some(wait_t0)) = (&mut t0, w0) {
+                        *start += wait_t0.elapsed();
+                    }
+                }
                 if n > 0 {
                     buf.extend_from_slice(&chunk[..n]);
                     if buf.len() > stdin_cap || inproc_chunk_disallowed(plan, &chunk[..n]) {
@@ -3394,11 +3403,13 @@ mod tests {
         }
         #[cfg(target_env = "gnu")]
         {
-            for pat in [r"a\-b", r"a\]b", r"a\}b"] {
+            for pat in [r"\-b", r"a\]b", r"a\}b"] {
                 assert!(translate_to_zrg("grep", &to_args(&[pat, "Cargo.toml"])).is_ok(), "{pat}");
             }
-            // GNU grep 3.8+ emits `warning: stray \ before /` on stderr, so stray escapes stay delegated.
+            // GNU grep 3.8+ emits `warning: stray \ before <c>` on stderr for `a\/b`, `a\-b`, and `-e \-b`.
             assert!(translate_to_zrg("grep", &to_args(&[r"a\/b", "Cargo.toml"])).is_err());
+            assert!(translate_to_zrg("grep", &to_args(&[r"a\-b", "Cargo.toml"])).is_err());
+            assert!(translate_to_zrg("grep", &to_args(&["-e", r"\-b", "Cargo.toml"])).is_err());
         }
     }
 }

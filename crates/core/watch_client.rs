@@ -16,6 +16,7 @@ use crate::trigram_index::{
     RootDirHandle, RootSearchPrep, format_display_path, index_file_path,
     indexed_dir_in_scope, push_dot_git_supplement, rel_within_sub,
     should_trigger_async_refresh, spawn_background_index_build,
+    spawn_opportunistic_index_refresh,
     zidx_scope::{
         ancestor_scope_has_stale_ignore_or_nested_git,
         dir_gained_ignore_or_git, ignore_stamps_match,
@@ -1171,7 +1172,7 @@ fn collect_dirty_dir_changes(
         total_muts,
         dirty_dis.len(),
     ) {
-        spawn_background_index_build(qsc.idx_root);
+        spawn_opportunistic_index_refresh(qsc.idx_root);
     } else if delta.saw_new_subdir || gained_hardlink {
         refresh_outgrown_index(qsc.idx_root, idx.num_files());
     }
