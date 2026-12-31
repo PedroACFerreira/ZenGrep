@@ -1685,16 +1685,31 @@ fn npm_codex_wiring_dedup_and_stock_safe_unwire() {
     };
     let path = format!("{}:{}:{SAFE_PATH}", bin.display(), node_bin.display());
     let run = |cmd: &mut Command| -> String {
-        let out = cmd
-            .env("HOME", &env.home)
+        cmd.env("HOME", &env.home)
             .env("TMPDIR", &env.home)
             .env("PATH", &path)
             .env("ZRG_CACHE_DIR", &env.cache)
             .env_remove("XDG_CONFIG_HOME")
             .env_remove("XDG_DATA_HOME")
-            .env_remove("XDG_CACHE_HOME")
-            .output()
-            .unwrap();
+            .env_remove("XDG_CACHE_HOME");
+        let mut last = None;
+        for attempt in 0..10 {
+            match cmd.output() {
+                Ok(o) => {
+                    last = Some(Ok(o));
+                    break;
+                }
+                Err(e) if attempt < 9 && e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    last = Some(Err(e));
+                }
+                Err(e) => {
+                    last = Some(Err(e));
+                    break;
+                }
+            }
+        }
+        let out = last.unwrap().unwrap();
         assert!(
             out.status.success(),
             "{cmd:?}\n{}{}",

@@ -2851,4 +2851,38 @@ fn round1_bracket_collating_and_inproc_word_recursive_parity() {
         .unwrap();
     assert_eq!(bad_s.status.code(), Some(2));
     assert!(!bad_s.stderr.is_empty(), "invalid regex under -s must still emit stderr");
+
+    // 1-byte and 2-byte literal needles in `contains_subslice_word` / `contains_subslice_icase_word`
+    // (including 1-byte files without trailing newline):
+    fs::write(dir.path().join("one_char.txt"), b"x").unwrap();
+    fs::write(dir.path().join("short_words.txt"), b"ax x X ab a_b\n").unwrap();
+    for args in [
+        &["x", "one_char.txt"][..],
+        &["-i", "X", "one_char.txt"],
+        &["-w", "x", "one_char.txt"],
+        &["-iw", "X", "one_char.txt"],
+        &["x", "short_words.txt"],
+        &["-w", "x", "short_words.txt"],
+        &["-iw", "x", "short_words.txt"],
+        &["ab", "short_words.txt"],
+        &["-iw", "AB", "short_words.txt"],
+    ] {
+        let got = Command::new(broken_dir.join("grep"))
+            .current_dir(dir.path())
+            .env("PATH", &broken_dir)
+            .env("ZRG_REAL_GREP", "/bin/false")
+            .env("ZRG_TELEMETRY", "0")
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap();
+        let exp = Command::new(&lay.sys)
+            .current_dir(dir.path())
+            .env("LC_ALL", "C.UTF-8")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(got.status.code(), exp.status.code(), "1-2 char needle {args:?}");
+        assert_eq!(got.stdout, exp.stdout, "1-2 char needle stdout {args:?}");
+    }
 }

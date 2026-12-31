@@ -1048,13 +1048,33 @@ fn download_verify_and_stage_target(
         let _ =
             fs::set_permissions(&new_zrg, fs::Permissions::from_mode(0o755));
     }
-    let ver_probe = Command::new(&new_zrg)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| {
-            anyhow::anyhow!("unpacked zrg binary could not execute: {e}")
-        })?;
+    let ver_probe = {
+        let mut res = Err(std::io::Error::other("unprobed"));
+        for attempt in 0..6 {
+            match Command::new(&new_zrg)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .output()
+            {
+                Ok(out) => {
+                    res = Ok(out);
+                    break;
+                }
+                Err(e) if attempt < 5 && e.raw_os_error() == Some(26) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    res = Err(e);
+                }
+                Err(e) => {
+                    res = Err(e);
+                    break;
+                }
+            }
+        }
+        res
+    }
+    .map_err(|e| {
+        anyhow::anyhow!("unpacked zrg binary could not execute: {e}")
+    })?;
     if !ver_probe.status.success() {
         anyhow::bail!("unpacked zrg --version returned non-zero status");
     }

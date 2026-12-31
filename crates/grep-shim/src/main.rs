@@ -2192,10 +2192,27 @@ fn has_word_bounds(line: &[u8], idx: usize, end: usize) -> bool {
 #[inline]
 fn contains_subslice_word(hay: &[u8], needle: &[u8], word: bool) -> bool {
     let n = needle.len();
+    if n == 0 {
+        return !word;
+    }
     if n > hay.len() {
         return false;
     }
     let first = needle[0];
+    if n == 1 {
+        if !word {
+            return hay.contains(&first);
+        }
+        let mut pos = 0;
+        while let Some(rel) = hay[pos..].iter().position(|&b| b == first) {
+            let idx = pos + rel;
+            if has_word_bounds(hay, idx, idx + 1) {
+                return true;
+            }
+            pos = idx + 1;
+        }
+        return false;
+    }
     let last = needle[n - 1];
     let end = hay.len() - n;
     let mut pos = 0;
@@ -2216,11 +2233,28 @@ fn contains_subslice_word(hay: &[u8], needle: &[u8], word: bool) -> bool {
 #[inline]
 fn contains_subslice_icase_word(hay: &[u8], needle_lower: &[u8], word: bool) -> bool {
     let n = needle_lower.len();
+    if n == 0 {
+        return !word;
+    }
     if n > hay.len() {
         return false;
     }
     let first_lo = needle_lower[0];
     let first_hi = first_lo.to_ascii_uppercase();
+    if n == 1 {
+        if !word {
+            return hay.iter().any(|&b| b == first_lo || b == first_hi);
+        }
+        let mut pos = 0;
+        while let Some(rel) = hay[pos..].iter().position(|&b| b == first_lo || b == first_hi) {
+            let idx = pos + rel;
+            if has_word_bounds(hay, idx, idx + 1) {
+                return true;
+            }
+            pos = idx + 1;
+        }
+        return false;
+    }
     let last_lo = needle_lower[n - 1];
     let end = hay.len() - n;
     let mut pos = 0;
