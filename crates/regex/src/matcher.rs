@@ -75,6 +75,11 @@ impl RegexMatcherBuilder {
         &self,
         pattern: &str,
     ) -> Result<TrigramPlan, Error> {
+        #[cfg(unix)]
+        if let Some((_, _, ref superset_pats, _)) = self.gnu_posix {
+            let sup_chir = self.config.build_many(superset_pats)?;
+            return Ok(TrigramPlan::from_hir(sup_chir.hir()));
+        }
         let chir = self.config.build_many(&[pattern])?;
         Ok(TrigramPlan::from_hir(chir.hir()))
     }

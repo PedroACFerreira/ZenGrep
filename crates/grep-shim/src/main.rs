@@ -221,17 +221,15 @@ fn has_closed_stdio_fd() -> bool {
 
 #[cfg(unix)]
 fn stdin_reg_file_remaining() -> Option<u64> {
-    unsafe {
-        let mut st: libc::stat = std::mem::zeroed();
-        if libc::fstat(libc::STDIN_FILENO, &mut st) != 0
-            || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-            || st.st_size < 0
-        {
-            return None;
-        }
-        let pos = libc::lseek(libc::STDIN_FILENO, 0, libc::SEEK_CUR);
-        (pos >= 0).then(|| (st.st_size as u64).saturating_sub(pos as u64))
+    use std::io::{Seek, SeekFrom};
+    use std::os::fd::FromRawFd;
+    let mut f = std::mem::ManuallyDrop::new(unsafe { fs::File::from_raw_fd(libc::STDIN_FILENO) });
+    let md = f.metadata().ok()?;
+    if !md.is_file() {
+        return None;
     }
+    let pos = f.seek(SeekFrom::Current(0)).ok()?;
+    Some(md.len().saturating_sub(pos))
 }
 
 #[cfg(windows)]
@@ -637,8 +635,10 @@ fn exec_real_grep(
 }
 
 fn clamp_gnu_numeric_arg(v: &str, max_val: u64) -> String {
-    match v.parse::<u64>() {
-        Ok(n) if n <= max_val => v.to_owned(),
+    let trimmed = v.trim();
+    let digits = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    match digits.parse::<u64>() {
+        Ok(n) if n <= max_val => n.to_string(),
         _ => max_val.to_string(),
     }
 }
@@ -810,12 +810,10 @@ impl GrepOpts {
                 "read" => {
                     self.recursive = false;
                     self.dir_skip = false;
-                    self.follow_symlinks = false;
                 }
                 "skip" => {
                     self.recursive = false;
                     self.dir_skip = true;
-                    self.follow_symlinks = false;
                 }
                 "recurse" => {
                     self.recursive = true;
@@ -1247,10 +1245,7 @@ fn translate_to_zrg_with(
             opts.files_without_match && opts.binary_handling == BinaryHandling::WithoutMatch,
             "files_without_match_ignore_binary",
         ),
-        (
-            opts.files_without_match && opts.max_count.as_deref() == Some("0"),
-            "files_without_match_m0",
-        ),
+        (opts.max_count.as_deref() == Some("0"), "max_count_zero"),
         (
             opts.only_matching && opts.invert_match && !opts.files_without_match,
             "only_matching_invert",
@@ -1284,8 +1279,8 @@ fn translate_to_zrg_with(
     }
     let has_context = opts.before_ctx.is_some() || opts.after_ctx.is_some();
 
-    let tty_auto_color =
-        check_stdio && opts.color_when.as_deref() == Some("auto") && stdout_is_tty();
+    let is_tty_out = check_stdio && stdout_is_tty();
+    let tty_auto_color = is_tty_out && opts.color_when.as_deref() == Some("auto");
     if tty_auto_color {
         let has_grep_colors = ["GREP_COLORS", "GREP_COLOR"]
             .iter()
@@ -1336,9 +1331,10 @@ fn translate_to_zrg_with(
 
     let _ = force_zrg;
 
+    let eff_follow = opts.recursive && opts.follow_symlinks;
     let need_sequential_walk =
         has_context || opts.line_buffered || (opts.quiet && raw_paths.len() > 1);
-    bail_if!(opts.follow_symlinks && need_sequential_walk, Some("follow_symlinks_sequential"));
+    bail_if!(eff_follow && need_sequential_walk, Some("follow_symlinks_sequential"));
     // With `-q -m N`, GNU stops early only once a single file reaches `N` matches, so it still
     // opens (and reports) later operands that `zrg` never gets to.
     bail_if!(
@@ -1438,9 +1434,9 @@ fn translate_to_zrg_with(
     );
     if check_stdio {
         #[cfg(unix)]
-        check_stdout_collision(&paths, &cached_mds, opts.recursive, opts.follow_symlinks)?;
+        check_stdout_collision(&paths, &cached_mds, opts.recursive, eff_follow)?;
         #[cfg(windows)]
-        win_stdio::check_stdout_collision(&paths, opts.recursive, opts.follow_symlinks)?;
+        win_stdio::check_stdout_collision(&paths, opts.recursive, eff_follow)?;
     }
 
     if !opts.stdin_pat_indices.is_empty() {
@@ -1790,13 +1786,9 @@ fn translate_to_zrg_with(
     for (cond, flag) in [
         (flavor == RegexFlavor::Fixed && !fixed_promoted && !synth_never_match, "-F"),
         (flavor == RegexFlavor::Pcre2 && !synth_never_match, "-P"),
-        (opts.follow_symlinks, "-L"),
-        (
-            opts.follow_symlinks
-                && std::thread::available_parallelism().map_or(1, |n| n.get()) <= 1,
-            "-j2",
-        ),
-        (!opts.follow_symlinks && need_sequential_walk, "-j1"),
+        (eff_follow, "-L"),
+        (eff_follow && std::thread::available_parallelism().map_or(1, |n| n.get()) <= 1, "-j2"),
+        (!eff_follow && need_sequential_walk, "-j1"),
         (opts.ignore_case, "-i"),
         (is_c_locale, "--no-unicode"),
         (opts.invert_match, "-v"),
@@ -1887,6 +1879,7 @@ fn translate_to_zrg_with(
             flavor,
             has_context,
             tty_auto_color,
+            is_tty_out,
             is_c_locale,
             check_stdio,
             force_zrg,
@@ -2126,6 +2119,57 @@ fn push_inproc_pattern(
 }
 
 #[cfg(all(unix, target_env = "gnu"))]
+fn has_unmatched_ere_parens(pat: &str) -> bool {
+    let b = pat.as_bytes();
+    let mut i = 0;
+    let mut depth = 0i32;
+    let mut in_bracket = false;
+    while i < b.len() {
+        if in_bracket {
+            if b[i] == b'['
+                && let Some(&d @ (b':' | b'.' | b'=')) = b.get(i + 1)
+                && let Some(rel) =
+                    b.get(i + 2..).and_then(|s| s.windows(2).position(|w| w == [d, b']']))
+            {
+                i += 4 + rel;
+                continue;
+            }
+            if b[i] == b']' {
+                in_bracket = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b[i] {
+            b'\\' => i = (i + 2).min(b.len()),
+            b'[' => {
+                in_bracket = true;
+                i += 1;
+                if b.get(i) == Some(&b'^') {
+                    i += 1;
+                }
+                if b.get(i) == Some(&b']') {
+                    i += 1;
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    depth != 0 || in_bracket
+}
+
+#[cfg(all(unix, target_env = "gnu"))]
 fn build_gnu_posix_matchers(
     opts: &GrepOpts,
     flavor: RegexFlavor,
@@ -2169,6 +2213,12 @@ fn build_gnu_posix_matchers(
         } else {
             std::borrow::Cow::Borrowed(p.as_str())
         };
+        if flavor == RegexFlavor::Ere
+            && (opts.line_regexp || opts.word_regexp)
+            && has_unmatched_ere_parens(&base)
+        {
+            return None;
+        }
         let wrapped = if opts.line_regexp {
             if flavor == RegexFlavor::Ere {
                 format!("^({base})$")
@@ -2201,6 +2251,7 @@ fn build_inproc_plan(
     flavor: RegexFlavor,
     has_context: bool,
     tty_auto_color: bool,
+    is_tty_out: bool,
     is_c_locale: bool,
     check_stdio: bool,
     force_zrg: bool,
@@ -2287,10 +2338,12 @@ fn build_inproc_plan(
             }
             StdinMode::Seekable
         } else if !opts.line_buffered
-            && (opts.binary_handling == BinaryHandling::Text
-                || (max_count.is_none()
-                    && (opts.binary_handling != BinaryHandling::WithoutMatch
-                        || (!opts.quiet && !opts.files_with_matches))))
+            && (opts.quiet
+                || opts.files_with_matches
+                || ((!is_tty_out || opts.count_only)
+                    && (opts.binary_handling == BinaryHandling::Text
+                        || (max_count.is_none()
+                            && opts.binary_handling != BinaryHandling::WithoutMatch))))
         {
             StdinMode::Piped
         } else {
@@ -2361,7 +2414,7 @@ fn has_word_bounds(line: &[u8], idx: usize, end: usize) -> bool {
 fn contains_subslice_word(hay: &[u8], needle: &[u8], word: bool) -> bool {
     let n = needle.len();
     if n == 0 {
-        return !word;
+        return !word || (0..=hay.len()).any(|idx| has_word_bounds(hay, idx, idx));
     }
     if n > hay.len() {
         return false;
@@ -2402,7 +2455,7 @@ fn contains_subslice_word(hay: &[u8], needle: &[u8], word: bool) -> bool {
 fn contains_subslice_icase_word(hay: &[u8], needle_lower: &[u8], word: bool) -> bool {
     let n = needle_lower.len();
     if n == 0 {
-        return !word;
+        return !word || (0..=hay.len()).any(|idx| has_word_bounds(hay, idx, idx));
     }
     if n > hay.len() {
         return false;
@@ -2726,6 +2779,9 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
                     }
                 }
             }
+            if !read_ok && buf.is_empty() {
+                return InprocOutcome::Fallback;
+            }
             if !read_ok
                 || buf.len() > stdin_cap
                 || inproc_chunk_disallowed(plan, &buf)
@@ -2922,12 +2978,12 @@ fn first_invalid_posix_pattern(raw_patterns: &[String], is_ere: bool, icase: boo
         let mut raw = std::mem::MaybeUninit::<libc::regex_t>::zeroed();
         // SAFETY: `cstr` is a valid NUL-terminated string and `raw` is writable.
         let rc = unsafe { libc::regcomp(raw.as_mut_ptr(), cstr.as_ptr(), base_flag | icase_flag) };
-        // SAFETY: `regfree` releases allocated pattern storage whether `regcomp` succeeded or failed.
-        unsafe {
-            libc::regfree(raw.as_mut_ptr());
-        }
         if rc != 0 {
             return Some(pat.as_str());
+        }
+        // SAFETY: `rc == 0` guarantees `raw` is initialized.
+        unsafe {
+            libc::regfree(raw.as_mut_ptr());
         }
     }
     None
@@ -3442,6 +3498,27 @@ mod tests {
             assert!(translate_to_zrg("grep", &to_args(&[r"a\/b", "Cargo.toml"])).is_err());
             assert!(translate_to_zrg("grep", &to_args(&[r"a\-b", "Cargo.toml"])).is_err());
             assert!(translate_to_zrg("grep", &to_args(&["-e", r"\-b", "Cargo.toml"])).is_err());
+        }
+
+        // Numeric normalization, -m 0 bailout, and -R -d skip -d recurse symlink preservation.
+        assert_eq!(super::clamp_gnu_numeric_arg("+2", 10), "2");
+        assert_eq!(super::clamp_gnu_numeric_arg("00", 10), "0");
+        assert_eq!(
+            translate_to_zrg("grep", &to_args(&["-m", "0", "needle", "Cargo.toml"])).unwrap_err(),
+            Some("max_count_zero")
+        );
+        let r_d = translate_to_zrg(
+            "grep",
+            &to_args(&["-R", "-d", "skip", "-d", "recurse", "needle", "src"]),
+        )
+        .unwrap();
+        assert!(r_d.args.iter().any(|a| a == "-L"));
+        #[cfg(unix)]
+        {
+            assert!(super::contains_subslice_word(b"", b"", true));
+            assert!(super::contains_subslice_word(b" ", b"", true));
+            assert!(!super::contains_subslice_word(b"foo", b"", true));
+            assert!(!super::contains_subslice_word(b"a b", b"", true));
         }
     }
 }

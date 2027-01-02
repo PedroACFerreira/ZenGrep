@@ -199,7 +199,7 @@ macro_rules! dispatch_matcher {
         }
     };
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use dispatch_matcher;
 
 /// The printer used by a search worker.

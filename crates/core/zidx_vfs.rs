@@ -360,10 +360,46 @@ pub(super) fn run_cloned_workers<S: Clone + Send, F: Fn(S) + Sync>(
     });
 }
 
-/// Unix `libc::stat` wrapper matching the cross-OS `VfsStat` interface.
+/// Unix 64-bit `stat` type (`stat64` on 32-bit glibc Linux so `i686` handles 64-bit inodes and >=2 GiB files).
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "32"
+))]
+pub(super) type UnixStat = libc::stat64;
+#[cfg(all(
+    unix,
+    not(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "32"
+    ))
+))]
+pub(super) type UnixStat = libc::stat;
+
+#[cfg(unix)]
+#[inline]
+pub(super) fn unix_fstat(fd: libc::c_int) -> Option<UnixStat> {
+    let mut st = std::mem::MaybeUninit::<UnixStat>::uninit();
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "32"
+    ))]
+    let rc = unsafe { libc::fstat64(fd, st.as_mut_ptr()) };
+    #[cfg(not(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "32"
+    )))]
+    let rc = unsafe { libc::fstat(fd, st.as_mut_ptr()) };
+    (rc == 0).then(|| unsafe { st.assume_init() })
+}
+
+/// Unix `stat` wrapper matching the cross-OS `VfsStat` interface.
 #[cfg(unix)]
 #[derive(Clone, Copy)]
-pub(super) struct VfsStat(pub(super) libc::stat);
+pub(super) struct VfsStat(pub(super) UnixStat);
 
 #[cfg(unix)]
 impl VfsStat {
@@ -533,16 +569,16 @@ impl OwnedDirFd {
         _follow_symlink: bool,
     ) -> bool {
         let Some(ref owned) = self.0 else { return false };
-        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        (unsafe { libc::fstat(owned.as_raw_fd(), st.as_mut_ptr()) == 0 })
-            && super::libc_times_ino_match(
-                unsafe { st.assume_init_ref() },
+        unix_fstat(owned.as_raw_fd()).is_some_and(|st| {
+            super::libc_times_ino_match(
+                &st,
                 stamp.mtime_sec,
                 stamp.mtime_nsec,
                 stamp.ctime_sec,
                 stamp.ctime_nsec,
                 stamp.ino,
             )
+        })
     }
 
     #[inline]
@@ -636,16 +672,14 @@ impl CachedIndexedDirFd {
         drec: &DiskDirRec,
     ) -> Result<bool, ()> {
         let dir_fd = self.fd.raw();
-        let mut dst = std::mem::MaybeUninit::<libc::stat>::uninit();
-        let drc = unsafe { libc::fstat(dir_fd, dst.as_mut_ptr()) };
-        if drc == 0
-            && !dir_stat_is_rx(root_fd, dir_cstr.as_ptr(), unsafe {
-                dst.assume_init_ref()
-            })
+        let dst = unix_fstat(dir_fd);
+        if let Some(ref st) = dst
+            && !dir_stat_is_rx(root_fd, dir_cstr.as_ptr(), st)
         {
             return Err(());
         }
-        if drc == 0 && drec.matches_libc_dir(unsafe { dst.assume_init_ref() })
+        if let Some(ref st) = dst
+            && drec.matches_libc_dir(st)
         {
             return Ok(true);
         }
@@ -787,7 +821,7 @@ impl ParentDirFd {
     }
 
     #[inline]
-    pub(crate) fn fstatat(&mut self, path: &Path) -> Option<libc::stat> {
+    pub(crate) fn fstatat(&mut self, path: &Path) -> Option<UnixStat> {
         let (dfd, base_cptr) = self.resolve_base(path, false)?;
         fstatat_dir(dfd, base_cptr, true).ok()
     }
@@ -811,10 +845,10 @@ impl ParentDirFd {
     #[inline]
     pub(crate) fn open_child(&mut self, path: &Path) -> Option<File> {
         let (dfd, base_cptr) = self.resolve_base(path, true)?;
-        let ffd = unsafe {
-            libc::openat(dfd, base_cptr, libc::O_RDONLY | libc::O_CLOEXEC)
-        };
-        (ffd >= 0).then(|| unsafe { File::from_raw_fd(ffd) })
+        openat_regular_file(dfd, base_cptr, true)
+            .ok()
+            .flatten()
+            .map(|(f, _)| f)
     }
 }
 
@@ -1068,11 +1102,22 @@ pub(super) fn acquire_or_adopt_flock(
         {
             let fl = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
             if fl >= 0 {
-                let _ = unsafe {
-                    libc::fcntl(raw_fd, libc::F_SETFD, fl | libc::FD_CLOEXEC)
-                };
-                let adopted = unsafe { File::from_raw_fd(raw_fd) };
-                if lock_fd_matches_path(&adopted, lock_path) {
+                let probe = std::mem::ManuallyDrop::new(unsafe {
+                    File::from_raw_fd(raw_fd)
+                });
+                if lock_fd_matches_path(&probe, lock_path)
+                    && probe.metadata().is_ok_and(|m| {
+                        m.is_file() && m.uid() == unsafe { libc::geteuid() }
+                    })
+                {
+                    let _ = unsafe {
+                        libc::fcntl(
+                            raw_fd,
+                            libc::F_SETFD,
+                            fl | libc::FD_CLOEXEC,
+                        )
+                    };
+                    let adopted = std::mem::ManuallyDrop::into_inner(probe);
                     if unsafe { libc::flock(adopted.as_raw_fd(), flock_op) }
                         != 0
                     {
@@ -1081,8 +1126,8 @@ pub(super) fn acquire_or_adopt_flock(
                     if lock_fd_matches_path(&adopted, lock_path) {
                         return Ok(Some(adopted));
                     }
+                    drop(adopted);
                 }
-                drop(adopted);
             }
         }
         open_and_flock_verified(lock_path, wait_lock)
@@ -1247,7 +1292,9 @@ pub(super) fn is_zrg_cache_artifact_name(name: &str) -> bool {
 }
 
 /// Open a regular file owned by `geteuid()` without following symlinks or blocking on FIFOs.
-fn open_verified_owner_regular(path: &Path) -> Option<(File, fs::Metadata)> {
+pub(crate) fn open_verified_owner_regular(
+    path: &Path,
+) -> Option<(File, fs::Metadata)> {
     #[cfg(unix)]
     {
         // Only `record_index_use` may move an index's access time, not `prune_cache` reading its header.
@@ -1343,24 +1390,26 @@ pub(super) fn read_exact_at_file(
     }
 }
 
-pub(super) fn pread_pod_vec<T: Copy>(
+pub(super) fn pread_u32_vec(
     file: &File,
+    file_len: u64,
     abs_off: u64,
     count: usize,
-) -> Option<Vec<T>> {
+) -> Option<Vec<u32>> {
     if count == 0 {
         return Some(Vec::new());
     }
-    let byte_len = count.checked_mul(std::mem::size_of::<T>())?;
-    let mut out: Vec<T> = Vec::with_capacity(count);
-    unsafe {
-        let raw = std::slice::from_raw_parts_mut(
-            out.as_mut_ptr().cast::<u8>(),
-            byte_len,
-        );
-        read_exact_at_file(file, raw, abs_off).ok()?;
-        out.set_len(count);
+    let byte_len = count.checked_mul(std::mem::size_of::<u32>())?;
+    if abs_off.checked_add(byte_len as u64)? > file_len {
+        return None;
     }
+    let mut out = vec![0u32; count];
+    // SAFETY: `out` has `count` initialized `u32` elements (`byte_len` bytes), and all bit
+    // patterns are valid for `u32`.
+    let raw = unsafe {
+        std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), byte_len)
+    };
+    read_exact_at_file(file, raw, abs_off).ok()?;
     Some(out)
 }
 
@@ -1638,11 +1687,24 @@ pub(super) fn fstatat_dir(
     root_fd: libc::c_int,
     dir_cptr: *const libc::c_char,
     follow_only: bool,
-) -> io::Result<libc::stat> {
-    let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+) -> io::Result<UnixStat> {
+    let mut st = std::mem::MaybeUninit::<UnixStat>::uninit();
     let flags = if follow_only { 0 } else { libc::AT_SYMLINK_NOFOLLOW };
-    if unsafe { libc::fstatat(root_fd, dir_cptr, st.as_mut_ptr(), flags) } == 0
-    {
+    #[cfg(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "32"
+    ))]
+    let rc =
+        unsafe { libc::fstatat64(root_fd, dir_cptr, st.as_mut_ptr(), flags) };
+    #[cfg(not(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "32"
+    )))]
+    let rc =
+        unsafe { libc::fstatat(root_fd, dir_cptr, st.as_mut_ptr(), flags) };
+    if rc == 0 {
         Ok(unsafe { st.assume_init() })
     } else {
         Err(io::Error::last_os_error())
@@ -1707,7 +1769,7 @@ pub(super) fn fstatat_entry(
     dir_fd: libc::c_int,
     cname: &std::ffi::CStr,
     follow_symlink: bool,
-) -> Option<libc::stat> {
+) -> Option<UnixStat> {
     fstatat_dir(dir_fd, cname.as_ptr(), follow_symlink).ok()
 }
 
@@ -1894,7 +1956,7 @@ pub(super) fn for_each_dir_entry_fd<R>(
 pub(super) fn dir_stat_is_rx(
     root_fd: libc::c_int,
     dir_cptr: *const libc::c_char,
-    st: &libc::stat,
+    st: &UnixStat,
 ) -> bool {
     #[cfg(target_os = "android")]
     const ACCESS_FLAGS: libc::c_int = 0;

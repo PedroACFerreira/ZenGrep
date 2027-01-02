@@ -1959,7 +1959,10 @@ fn unwire_claude_settings(
                         .collect()
                 })
                 .unwrap_or_default();
-            if let Some(d) = zrg_dir_opt.and_then(|d| d.to_str())
+            if st.get("added_prefixes").is_none()
+                && st.get("added_prefix").and_then(|v| v.as_bool())
+                    == Some(true)
+                && let Some(d) = zrg_dir_opt.and_then(|d| d.to_str())
                 && !rem.iter().any(|x| x == d)
             {
                 rem.push(d.to_owned());

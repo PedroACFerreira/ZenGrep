@@ -111,6 +111,7 @@ mod imp {
         let b = pat.as_bytes();
         let mut i = 0;
         let mut in_bracket = false;
+        let mut at_branch_start = true;
         while i < b.len() {
             if in_bracket {
                 if b[i] == b'['
@@ -134,6 +135,7 @@ mod imp {
             }
             if b[i] == b'[' {
                 in_bracket = true;
+                at_branch_start = false;
                 out.push('[');
                 i += 1;
                 if b.get(i) == Some(&b'^') {
@@ -149,30 +151,91 @@ mod imp {
             if b[i] == b'\\' && i + 1 < b.len() {
                 let nxt = pat[i + 1..].chars().next().unwrap();
                 match nxt {
-                    's' => out.push_str("[[:space:]]"),
-                    'S' => out.push_str("[^[:space:]]"),
-                    'w' => out.push_str("[[:alnum:]_]"),
-                    'W' => out.push_str("[^[:alnum:]_]"),
-                    '`' => out.push('^'),
-                    '\'' => out.push('$'),
+                    's' => {
+                        out.push_str("[[:space:]]");
+                        at_branch_start = false;
+                    }
+                    'S' => {
+                        out.push_str("[^[:space:]]");
+                        at_branch_start = false;
+                    }
+                    'w' => {
+                        out.push_str("[[:alnum:]_]");
+                        at_branch_start = false;
+                    }
+                    'W' => {
+                        out.push_str("[^[:alnum:]_]");
+                        at_branch_start = false;
+                    }
+                    '`' => {
+                        out.push('^');
+                    }
+                    '\'' => {
+                        out.push('$');
+                        at_branch_start = false;
+                    }
                     '(' | ')' | '|' | '+' | '?' | '{' | '}' if !is_ere => {
                         out.push(nxt);
+                        at_branch_start = matches!(nxt, '(' | '|');
                     }
                     _ => {
                         out.push('\\');
                         out.push(nxt);
+                        at_branch_start = false;
                     }
                 }
                 i += 1 + nxt.len_utf8();
                 continue;
             }
             let ch = pat[i..].chars().next().unwrap();
-            if !is_ere && matches!(ch, '(' | ')' | '|' | '+' | '?' | '{' | '}')
-            {
-                out.push('\\');
+            let next_i = i + ch.len_utf8();
+            if !is_ere {
+                if matches!(ch, '(' | ')' | '|' | '+' | '?' | '{' | '}') {
+                    out.push('\\');
+                    out.push(ch);
+                    at_branch_start = false;
+                    i = next_i;
+                    continue;
+                }
+                if ch == '^' {
+                    if !at_branch_start {
+                        out.push('\\');
+                    }
+                    out.push('^');
+                    i = next_i;
+                    continue;
+                }
+                if ch == '$' {
+                    let at_branch_end = next_i == b.len()
+                        || b.get(next_i..next_i + 2) == Some(b"\\|")
+                        || b.get(next_i..next_i + 2) == Some(b"\\)");
+                    if !at_branch_end {
+                        out.push('\\');
+                    }
+                    out.push('$');
+                    at_branch_start = false;
+                    i = next_i;
+                    continue;
+                }
+                if ch == '*' && at_branch_start {
+                    out.push_str(r"\*");
+                    at_branch_start = false;
+                    i = next_i;
+                    continue;
+                }
+            } else if matches!(ch, '(' | '|') {
+                out.push(ch);
+                at_branch_start = true;
+                i = next_i;
+                continue;
+            } else if ch == '^' {
+                out.push('^');
+                i = next_i;
+                continue;
             }
             out.push(ch);
-            i += ch.len_utf8();
+            at_branch_start = false;
+            i = next_i;
         }
         out
     }
@@ -189,7 +252,8 @@ mod imp {
             if rc != 0 {
                 let mut errbuf = [0 as libc::c_char; 256];
                 // SAFETY: `regerror` formats an error string into `errbuf` even when
-                // `regcomp` failed, and `regfree` releases any partial state.
+                // `regcomp` failed. Per POSIX, `regfree` must NOT be called when
+                // `regcomp` returned non-zero.
                 let msg = unsafe {
                     libc::regerror(
                         rc,
@@ -197,7 +261,6 @@ mod imp {
                         errbuf.as_mut_ptr(),
                         errbuf.len(),
                     );
-                    libc::regfree(raw.as_mut_ptr());
                     std::ffi::CStr::from_ptr(errbuf.as_ptr())
                         .to_string_lossy()
                         .into_owned()

@@ -436,7 +436,7 @@ mod rpc {
         max_depth: Option<usize>,
         spec: &WatcherFilterSpec<'_>,
         out: &mut Vec<u8>,
-    ) -> bool {
+    ) -> Option<bool> {
         fn named(
             list: &[(bool, Vec<u8>)],
         ) -> impl ExactSizeIterator<Item = (bool, &[u8])> {
@@ -446,6 +446,7 @@ mod rpc {
             push_chunk(0xfe, &(d.min(65_534) as u16).to_le_bytes(), out);
         }
         let mut exact = spec.is_exact;
+        let mut truncated = false;
         match spec.pos_dir {
             Some(PosDirSpec::Single(pref)) => {
                 let fits = (1..=2048).contains(&pref.len());
@@ -455,33 +456,45 @@ mod rpc {
                         pref.as_bytes(),
                         out,
                     );
+                } else {
+                    truncated = true;
                 }
                 exact &= fits;
             }
             Some(PosDirSpec::Multi(ref list)) => {
                 let tag = if spec.dir_pref_exact { 9 } else { 10 };
-                exact &= push_list(
+                let fits = push_list(
                     tag,
                     list.iter().map(|p| (false, p.as_slice())),
                     out,
                 );
+                truncated |= !fits;
+                exact &= fits;
             }
             None => {}
         }
         if let Some(ref list) = spec.pos_names {
-            exact &= push_list(
+            let fits = push_list(
                 if spec.pos_names_caseless { 8 } else { 1 },
                 named(list),
                 out,
             );
+            truncated |= !fits;
+            exact &= fits;
         } else if let Some(list) = spec.approx_sufs {
-            push_list(0, list.iter().map(|suf| (false, suf.as_slice())), out);
+            truncated |= !push_list(
+                0,
+                list.iter().map(|suf| (false, suf.as_slice())),
+                out,
+            );
             exact = false;
         }
         if let Some((tag, ref list)) = spec.neg_filter {
-            exact &= push_list(tag, named(list), out);
+            let fits = push_list(tag, named(list), out);
+            truncated |= !fits;
+            exact &= fits;
         }
-        exact
+        (!truncated).then_some(exact)
     }
 
     /// Encodes an `E` or `F` request (laid out at `REQUEST_HEAD`) and tells whether its filter is exact.
@@ -494,16 +507,15 @@ mod rpc {
         sub: &str,
         plan: Option<&TrigramPlan>,
     ) -> Option<(Vec<u8>, bool)> {
-        let scope_flags = if args.hidden() {
-            REQ_HIDDEN
-        } else if !args.globs().is_empty() && args.globs().num_whitelists() > 0
-        {
-            REQ_GLOBS | REQ_TYPES
+        let mut scope_flags = 0u8;
+        if args.hidden() {
+            scope_flags |= REQ_HIDDEN;
+        }
+        if !args.globs().is_empty() && args.globs().num_whitelists() > 0 {
+            scope_flags |= REQ_GLOBS | REQ_TYPES;
         } else if args.types().has_selected() {
-            REQ_TYPES
-        } else {
-            0
-        };
+            scope_flags |= REQ_TYPES;
+        }
         let mut req =
             Vec::with_capacity(1 + REQUEST_HEAD + disp.len() + sub.len() + 96);
         req.extend_from_slice(&[op, flags | scope_flags, term]);
@@ -527,8 +539,11 @@ mod rpc {
                     }
                 }
                 _ => {
-                    is_exact =
-                        encode_watcher_filter(args.max_depth(), spec, &mut req)
+                    is_exact = encode_watcher_filter(
+                        args.max_depth(),
+                        spec,
+                        &mut req,
+                    )?
                 }
             }
             let len = req.len() - start;

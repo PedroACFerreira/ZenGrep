@@ -552,25 +552,26 @@ pub(crate) fn try_files_indexed(
         || verified_steps.iter().all(|st| {
             matches!(st, VerifiedFilesStep::Dir(vr) if !vr.query_scope(args).has_any_whitelisted_skipped_file())
         });
-    if !has_explicit_files && args.max_filesize().is_none() {
+    if !has_explicit_files
+        && args.max_filesize().is_none()
+        && verified_steps.len() == 1
+    {
         if args.sort_mode().is_none() {
             return stream_all_dir_steps(args, verified_steps, |vr| {
                 execute_verified_files_root(args, vr, true, &mut Vec::new())
             });
         }
-        if no_wl_skipped {
+        if no_wl_skipped && verified_steps.len() == 1 {
             if let Some((SortModeKind::Path, reverse)) = args.sort_mode() {
-                if (verified_steps.len() == 1 || !reverse)
-                    && verified_steps.iter().all(|st| {
-                        matches!(
-                            st,
-                            VerifiedFilesStep::Dir(vr)
-                                if vr.changed_dir_indices.is_empty()
-                                    && !vr.scoped.supplement_dot_git
-                                    && verify_scoped_files_meta(&vr.query_scope(args))
-                        )
-                    })
-                {
+                if verified_steps.iter().all(|st| {
+                    matches!(
+                        st,
+                        VerifiedFilesStep::Dir(vr)
+                            if vr.changed_dir_indices.is_empty()
+                                && !vr.scoped.supplement_dot_git
+                                && verify_scoped_files_meta(&vr.query_scope(args))
+                    )
+                }) {
                     return stream_all_dir_steps(args, verified_steps, |vr| {
                         try_stream_sorted_path_root(args, &vr, reverse)
                     });
@@ -918,14 +919,6 @@ fn verify_files_root_plan(
         }
     }
 
-    if args.max_depth().is_some()
-        && (!changed_dir_indices.is_empty() || saw_deleted_entry)
-    {
-        crate::telemetry::record_index_miss(crate::telemetry::MISS_MAX_DEPTH);
-        spawn_opportunistic_index_refresh(&scoped.idx_root);
-        return Ok(None);
-    }
-
     if should_spawn_watcher
         && (args.index_mode() == IndexMode::Force
             || !super::should_skip_auto_scratch(&scoped.idx_root))
@@ -995,18 +988,27 @@ fn execute_verified_files_root(
         ) else {
             return Ok(None);
         };
-        if ((vr.saw_deleted_entry || delta.saw_new_subdir)
+        let struct_muts = usize::from(vr.saw_deleted_entry)
+            + usize::from(delta.saw_new_subdir);
+        if ((struct_muts > 0 && num_files <= 50_000)
             && !index_built_within_secs(&vr.scoped.idx_root, 30))
             || should_trigger_async_refresh(
                 &vr.scoped.idx_root,
                 num_files,
-                delta.delta_files,
-                vr.changed_dir_indices.len(),
+                delta.delta_files + struct_muts,
+                vr.changed_dir_indices.len() + struct_muts,
             )
         {
             spawn_opportunistic_index_refresh(&vr.scoped.idx_root);
         }
     } else if vr.saw_deleted_entry
+        && (num_files <= 50_000
+            || should_trigger_async_refresh(
+                &vr.scoped.idx_root,
+                num_files,
+                1,
+                1,
+            ))
         && !index_built_within_secs(&vr.scoped.idx_root, 30)
     {
         spawn_opportunistic_index_refresh(&vr.scoped.idx_root);

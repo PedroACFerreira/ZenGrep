@@ -112,7 +112,15 @@ pub(crate) enum Rendering {
 }
 
 fn strip_non_ascii_from_bracket(bracket: &str) -> String {
-    bracket.chars().filter(char::is_ascii).collect()
+    let was_negated = bracket.starts_with("[^");
+    let stripped: String = bracket.chars().filter(char::is_ascii).collect();
+    if !was_negated && stripped.starts_with("[^") {
+        let mut fixed = String::with_capacity(stripped.len() + 1);
+        fixed.push_str(r"[\^");
+        fixed.push_str(&stripped[2..]);
+        return fixed;
+    }
+    stripped
 }
 
 fn render_locale_bracket(bracket: &str, how: Rendering, out: &mut String) {
@@ -296,7 +304,7 @@ fn copy_bracket_expr(
             } else {
                 state = State::Single(c);
             }
-            if matches!(c, '[' | '\\' | '&' | '~' | '-') {
+            if matches!(c, '[' | ']' | '\\' | '^' | '&' | '~' | '-') {
                 out.push('\\');
             }
             out.push(c);
@@ -311,7 +319,7 @@ fn copy_bracket_expr(
                 return None;
             }
             let c = elem.as_bytes()[0] as char;
-            if matches!(c, '[' | '\\' | '&' | '~' | '-') {
+            if matches!(c, '[' | ']' | '\\' | '^' | '&' | '~' | '-') {
                 out.push('\\');
             }
             out.push(c);
@@ -2166,5 +2174,16 @@ mod tests {
         ] {
             assert!(posix_pattern_may_match_empty(pat, is_bre), "{pat} (bre={is_bre})");
         }
+    }
+
+    #[test]
+    fn strip_non_ascii_bracket_does_not_negate_caret() {
+        assert_eq!(super::strip_non_ascii_from_bracket("[é^a]"), r"[\^a]");
+        assert_eq!(super::strip_non_ascii_from_bracket("[^éa]"), "[^a]");
+        let col_caret =
+            super::posix_to_rust_regex("[[.^.]a]", false, true, true, false, false, false)
+                .expect("collating caret");
+        let rendered = super::render(&col_caret, super::Rendering::Dfa);
+        assert!(!rendered.contains("[^a]"), "unexpected negation: {rendered}");
     }
 }

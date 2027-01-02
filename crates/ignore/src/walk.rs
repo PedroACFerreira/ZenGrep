@@ -125,24 +125,26 @@ impl DirEntry {
     /// fall back to full recursive directory walking.
     pub fn explicit_non_dir(
         path: PathBuf,
-        cached_meta: Option<fs::Metadata>,
+        cached_meta: Option<(fs::Metadata, bool)>,
         follow_links: bool,
     ) -> Option<Result<DirEntry, Error>> {
         if path == Path::new("-") {
             return Some(Ok(DirEntry::new_stdin()));
         }
-        if let Some(md) = cached_meta {
+        if let Some((md, was_symlink)) = cached_meta {
             if md.is_dir() {
                 return None;
             }
-            let follow = follow_links || md.is_file();
+            let follow = follow_links || was_symlink;
             return Some(Ok(DirEntry::new_raw(
                 DirEntryRaw::from_metadata(0, path, follow, md),
                 None,
             )));
         }
+        let was_symlink = fs::symlink_metadata(&path)
+            .is_ok_and(|m| m.file_type().is_symlink());
         let wd = WalkDir::new(&path)
-            .follow_links(follow_links || path.is_file())
+            .follow_links(follow_links || (was_symlink && path.is_file()))
             .max_depth(0);
         match wd.into_iter().next()? {
             Ok(ent) => {

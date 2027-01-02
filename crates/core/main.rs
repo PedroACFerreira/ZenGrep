@@ -11,8 +11,6 @@ use crate::flags::{HiArgs, SearchMode, SpecialMode};
 #[macro_use]
 mod messages;
 
-// `search` re-exports `dispatch_matcher!` by path only on Unix.
-#[cfg_attr(windows, macro_use)]
 mod search;
 
 mod agent_bench;

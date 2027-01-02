@@ -215,6 +215,7 @@ pub(super) fn inspect_repo_symlinks(
         total_bytes: u64,
         had_err: bool,
         exceeded_cap: bool,
+        skipped_sibling: bool,
     }
     let mut per_parent: HashMap<String, ParentAcc> = HashMap::new();
     let mut roots: Vec<String> = Vec::new();
@@ -305,6 +306,9 @@ pub(super) fn inspect_repo_symlinks(
         let Some(ft) = dent.file_type() else { continue };
         let can_skip_dir = ft.is_dir() || rel_s != top_sym.as_str();
         if acc.had_err || acc.exceeded_cap {
+            if rel_s == top_sym.as_str() {
+                acc.skipped_sibling = true;
+            }
             if can_skip_dir {
                 walk.skip_current_dir();
             }
@@ -352,7 +356,10 @@ pub(super) fn inspect_repo_symlinks(
         if acc.had_err {
             outcome.unsafe_parent_dirs.insert(parent_rel);
         } else if acc.exceeded_cap {
-            if acc.top_sym_dirs.is_empty() {
+            if acc.skipped_sibling
+                || acc.top_sym_dirs.is_empty()
+                || !acc.files.is_empty()
+            {
                 outcome.unsafe_parent_dirs.insert(parent_rel);
             } else {
                 outcome.unsafe_symlink_dirs.extend(acc.top_sym_dirs);

@@ -1113,6 +1113,12 @@ impl<'a> QueryScope<'a> {
             else {
                 continue;
             };
+            if !local_dir_within_max_depth(
+                local_dir_rel,
+                self.args.max_depth(),
+            ) {
+                continue;
+            }
             if !self.args.hidden()
                 && self.has_unwhitelisted_hidden(ch_dir, local_dir_rel, true)
             {
@@ -1167,15 +1173,24 @@ impl<'a> QueryScope<'a> {
                     &mut live_known_fids,
                     &mut stats,
                 )
-                // Inside nested repositories only a full walk decides what a new entry's ignore rules are.
+                // Inside nested repositories only a full walk decides what a new entry's ignore rules are,
+                // and creating or removing a nested `.git` invalidates existing entries even when `!walk`.
                 .filter(|&walk| {
-                    !walk
-                        || !changed_nonroot_dir_has_nested_git_mutation(
+                    if walk {
+                        !changed_nonroot_dir_has_nested_git_mutation(
                             self.idx,
                             self.idx_root,
                             ch_dir,
                             dfd.raw_opt(),
                         )
+                    } else {
+                        !dir_toggled_nested_git(
+                            self.idx,
+                            self.idx_root,
+                            ch_dir,
+                            dfd.raw_opt(),
+                        )
+                    }
                 })
             else {
                 spawn_background_index_build_urgent(self.idx_root);
@@ -1447,6 +1462,17 @@ impl<'a> QueryScope<'a> {
         let mut wb =
             build_repo_ignore_walk(&walk_ch, !self.args.hidden(), follow);
         wb.max_filesize(self.args.max_filesize()).current_dir(self.args.cwd());
+        if let Some(max_d) = self.args.max_depth() {
+            let dir_depth = if local_dir_rel.is_empty() {
+                0
+            } else {
+                1 + memchr::memchr_iter(b'/', local_dir_rel.as_bytes()).count()
+            };
+            if dir_depth >= max_d {
+                return true;
+            }
+            wb.max_depth(Some(max_d - dir_depth));
+        }
         if !self.args.globs().is_empty() {
             wb.overrides(self.args.globs().clone());
         }
@@ -1517,10 +1543,18 @@ impl<'a> QueryScope<'a> {
             {
                 continue;
             }
-            let local_rel: Cow<'_, str> = if local_dir_rel.is_empty() {
-                Cow::Borrowed(inside_s)
+            #[cfg(windows)]
+            let inside_norm = if inside_s.contains('\\') {
+                Cow::Owned(inside_s.replace('\\', "/"))
             } else {
-                Cow::Owned(format!("{local_dir_rel}/{inside_s}"))
+                Cow::Borrowed(inside_s)
+            };
+            #[cfg(not(windows))]
+            let inside_norm = Cow::Borrowed(inside_s);
+            let local_rel: Cow<'_, str> = if local_dir_rel.is_empty() {
+                inside_norm
+            } else {
+                Cow::Owned(format!("{local_dir_rel}/{inside_norm}"))
             };
             if include_surviving {
                 stats.delta_files += 1;
@@ -1716,7 +1750,8 @@ impl<'a> QueryScope<'a> {
             && let Some(entries) = self.try_whitelisted_skipped_dir_entries()
         {
             for (_sf_full, sf, len) in entries {
-                if !matches_any_basename_suffix(&sf, req_suffixes)
+                if !local_file_within_max_depth(&sf, self.args.max_depth())
+                    || !matches_any_basename_suffix(&sf, req_suffixes)
                     || max_fs.is_some_and(|lim| len > lim)
                 {
                     continue;
@@ -1842,14 +1877,50 @@ pub(super) fn ancestor_scope_has_stale_ignore_or_nested_git(
     std::iter::once("")
         .chain(sp.match_indices('/').map(|(i, _)| &sp[..i]))
         .any(|anc| {
-            dir_has_untracked_ignore_or_nested_git(
-                idx,
-                idx_root,
-                anc,
-                None,
-                known_ig_rels,
-            )
+            dir_has_untracked_ignore(idx_root, anc, None, known_ig_rels)
+                || dir_toggled_nested_git(idx, idx_root, anc, None)
         })
+}
+
+fn had_indexed_dot_git(idx: &LoadedIndex, rel: &str) -> bool {
+    if (idx.hdr.flags & HDR_FLAG_HAS_NESTED_GIT) == 0 {
+        return false;
+    }
+    let dot_git = format!("{rel}/.git");
+    if sorted_spans_contain(idx, idx.skipped_dirs(), &dot_git)
+        || sorted_spans_contain(idx, idx.skipped_files(), &dot_git)
+    {
+        return true;
+    }
+    let igs = idx.ignore_files();
+    let pos = igs.partition_point(|ig| {
+        idx.str_at(ig.rel_off, ig.rel_len).unwrap_or("") < dot_git.as_str()
+    });
+    igs.get(pos).is_some_and(|ig| {
+        idx.str_at(ig.rel_off, ig.rel_len).is_some_and(|s| {
+            s == dot_git
+                || s.strip_prefix(&dot_git).is_some_and(|r| r.starts_with('/'))
+        })
+    })
+}
+
+#[inline]
+pub(super) fn dir_toggled_nested_git(
+    idx: &LoadedIndex,
+    idx_root: &Path,
+    drel: &str,
+    dir_opt: Option<RawDirRef<'_>>,
+) -> bool {
+    if drel.is_empty() {
+        return false;
+    }
+    let live_has_dot_git = match dir_opt {
+        Some(dir) => raw_dir_has_entry(dir, c".git", false),
+        None => {
+            join_rel(idx_root, drel).join(".git").symlink_metadata().is_ok()
+        }
+    };
+    live_has_dot_git != had_indexed_dot_git(idx, drel)
 }
 
 #[inline]
@@ -1868,38 +1939,13 @@ pub(super) fn changed_nonroot_dir_has_nested_git_mutation(
             join_rel(idx_root, drel).join(".git").symlink_metadata().is_ok()
         }
     };
-    if live_has_dot_git {
-        return true;
-    }
-    if (idx.hdr.flags & HDR_FLAG_HAS_NESTED_GIT) == 0 {
-        return false;
-    }
-    let had_indexed_dot_git = |rel: &str| -> bool {
-        let dot_git = format!("{rel}/.git");
-        if sorted_spans_contain(idx, idx.skipped_dirs(), &dot_git)
-            || sorted_spans_contain(idx, idx.skipped_files(), &dot_git)
-        {
-            return true;
-        }
-        let igs = idx.ignore_files();
-        let pos = igs.partition_point(|ig| {
-            idx.str_at(ig.rel_off, ig.rel_len).unwrap_or("") < dot_git.as_str()
-        });
-        igs.get(pos).is_some_and(|ig| {
-            idx.str_at(ig.rel_off, ig.rel_len).is_some_and(|s| {
-                s == dot_git
-                    || s.strip_prefix(&dot_git)
-                        .is_some_and(|r| r.starts_with('/'))
-            })
-        })
-    };
-    if had_indexed_dot_git(drel) {
+    if live_has_dot_git || had_indexed_dot_git(idx, drel) {
         return true;
     }
     drel.match_indices('/').any(|(i, _)| {
         let anc = &drel[..i];
         !anc.is_empty()
-            && (had_indexed_dot_git(anc)
+            && (had_indexed_dot_git(idx, anc)
                 || join_rel(idx_root, anc)
                     .join(".git")
                     .symlink_metadata()

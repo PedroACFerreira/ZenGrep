@@ -228,7 +228,7 @@ impl StatStamp {
 
 #[cfg(unix)]
 #[inline]
-fn stat_mtime_nsec(st: &libc::stat) -> i64 {
+fn stat_mtime_nsec(st: &zidx_vfs::UnixStat) -> i64 {
     #[cfg(target_os = "netbsd")]
     {
         st.st_mtimensec as i64
@@ -241,7 +241,7 @@ fn stat_mtime_nsec(st: &libc::stat) -> i64 {
 
 #[cfg(unix)]
 #[inline]
-fn stat_ctime_nsec(st: &libc::stat) -> i64 {
+fn stat_ctime_nsec(st: &zidx_vfs::UnixStat) -> i64 {
     #[cfg(target_os = "netbsd")]
     {
         st.st_ctimensec as i64
@@ -254,7 +254,7 @@ fn stat_ctime_nsec(st: &libc::stat) -> i64 {
 
 #[cfg(unix)]
 #[inline]
-fn stat_atime_nsec(st: &libc::stat) -> i64 {
+fn stat_atime_nsec(st: &zidx_vfs::UnixStat) -> i64 {
     #[cfg(target_os = "netbsd")]
     {
         st.st_atimensec as i64
@@ -268,7 +268,7 @@ fn stat_atime_nsec(st: &libc::stat) -> i64 {
 #[cfg(unix)]
 #[inline]
 fn libc_times_ino_match(
-    st: &libc::stat,
+    st: &zidx_vfs::UnixStat,
     mtime_sec: i64,
     mtime_nsec: i64,
     ctime_sec: i64,
@@ -356,7 +356,7 @@ impl DiskDirRec {
 
     #[cfg(unix)]
     #[inline]
-    fn matches_libc_dir(&self, st: &libc::stat) -> bool {
+    fn matches_libc_dir(&self, st: &zidx_vfs::UnixStat) -> bool {
         libc_times_ino_match(
             st,
             self.mtime_sec,
@@ -532,7 +532,7 @@ use self::zidx_vfs::{
     CachedIndexedDirFd, OwnedDirFd, RawRootDir, RootDirHandle, dir_rel_cstr,
     ensure_private_cache_dir, hash_root, index_file_path, is_valid_basename,
     lock_file_path, open_indexed_dir_owned, open_verified_zidx_file,
-    pread_pod_vec, read_exact_at_file, root_dir_stat_is_rx,
+    pread_u32_vec, read_exact_at_file, root_dir_stat_is_rx,
     run_scoped_workers, should_retry_walk_error_index, stat_root_dir,
 };
 pub(crate) use self::zidx_vfs::{
@@ -647,8 +647,9 @@ fn open_verified_zidx_header(
         hdr.num_meta_blocks,
         hdr.meta_len as usize,
     )?;
-    let block_csums = pread_pod_vec::<u32>(
+    let block_csums = pread_u32_vec(
         &f,
+        file_len,
         (HDR_SIZE as u64) + (hdr.meta_block_csums_off as u64),
         hdr.num_meta_blocks as usize,
     )?
@@ -1260,8 +1261,9 @@ pub(super) fn should_trigger_async_refresh(
     dirty_total: usize,
     changed_dirs_count: usize,
 ) -> bool {
+    let min_dirs = 12usize.max(num_files / 4_096);
     if dirty_total < REFRESH_DIRTY_THRESHOLD.max(num_files / 512)
-        && changed_dirs_count < 12
+        && changed_dirs_count < min_dirs
     {
         return false;
     }
@@ -2375,13 +2377,6 @@ fn finalize_root_candidates(
 
     let mut new_files_found = 0usize;
     if !st_out.changed_dir_indices.is_empty() {
-        if qsc.args.max_depth().is_some() {
-            crate::telemetry::record_index_miss(
-                crate::telemetry::MISS_MAX_DEPTH,
-            );
-            spawn_opportunistic_index_refresh(qsc.idx_root);
-            return None;
-        }
         st_out.changed_dir_indices.sort_unstable();
         st_out.changed_dir_indices.dedup();
         let delta = qsc.resolve_dirty_dirs_delta(

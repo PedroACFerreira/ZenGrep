@@ -254,11 +254,8 @@ mod imp {
         (fd >= 0)
             .then(|| unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
             .filter(|owned| {
-                let mut st: libc::stat = unsafe { std::mem::zeroed() };
-                unsafe {
-                    libc::fstat(owned.as_raw_fd(), &mut st) == 0
-                        && st.st_uid == libc::geteuid()
-                }
+                zidx_vfs::unix_fstat(owned.as_raw_fd())
+                    .is_some_and(|st| st.st_uid == unsafe { libc::geteuid() })
             })
     }
 
@@ -286,10 +283,7 @@ mod imp {
         #[cfg(not(target_os = "linux"))]
         {
             let dfd = open_dir_fd_nofollow(dir)?;
-            let mut st: libc::stat = unsafe { std::mem::zeroed() };
-            if unsafe { libc::fstat(dfd.as_raw_fd(), &mut st) } != 0 {
-                return None;
-            }
+            let st = zidx_vfs::unix_fstat(dfd.as_raw_fd())?;
             let (dev, ino, uid) =
                 (st.st_dev as u64, st.st_ino as u64, unsafe {
                     libc::geteuid()
@@ -1229,11 +1223,7 @@ mod imp {
         if hides_remote_changes(root_fd) {
             return Err(false);
         }
-        let mut root_st = std::mem::MaybeUninit::<libc::stat>::uninit();
-        if unsafe { libc::fstat(root_fd, root_st.as_mut_ptr()) } != 0 {
-            return Err(true);
-        }
-        let root_st = unsafe { root_st.assume_init() };
+        let root_st = zidx_vfs::unix_fstat(root_fd).ok_or(true)?;
         let root_dev = root_st.st_dev as u64;
         let root_dev_ino = (root_dev, root_st.st_ino as u64);
         let known_ig_rels = ignore_stamps_match(idx, root_fd).ok_or(true)?;
@@ -1254,11 +1244,7 @@ mod imp {
             }
             let dfd = zidx_vfs::open_indexed_dir_guard(idx, root_fd, drec)
                 .ok_or(true)?;
-            let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
-            if unsafe { libc::fstat(dfd.raw(), st.as_mut_ptr()) } != 0 {
-                return Err(true);
-            }
-            let st = unsafe { st.assume_init_ref() };
+            let st = zidx_vfs::unix_fstat(dfd.raw()).ok_or(true)?;
             if (st.st_ino as u64) != drec.ino {
                 return Err(true);
             }
@@ -1267,7 +1253,7 @@ mod imp {
             {
                 return Err(false);
             }
-            let mut is_dirty = !drec.matches_libc_dir(st);
+            let mut is_dirty = !drec.matches_libc_dir(&st);
             if is_dirty {
                 if dir_gained_ignore_or_git(
                     canon_root,

@@ -1560,13 +1560,12 @@ fn prepare_repo_scan(
                     scan.mut_dirs.insert(par.to_owned());
                 }
                 Ok(_) => {
-                    if let Ok(m) = fs::metadata(&full)
-                        && !scan.mut_dirs.contains(par)
-                    {
-                        if m.is_file() {
-                            sym_sf.push(crel);
-                        } else if m.is_dir() {
-                            sym_sd.push(crel);
+                    if !scan.mut_dirs.contains(par) {
+                        match fs::metadata(&full) {
+                            Ok(m) if m.is_file() => sym_sf.push(crel),
+                            Ok(m) if m.is_dir() => sym_sd.push(crel),
+                            Err(_) => sym_sd.push(crel),
+                            _ => {}
                         }
                     }
                 }

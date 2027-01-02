@@ -42,7 +42,6 @@ use crate::{
     search::{Printer, SearchResult, SearchWorker},
 };
 
-#[cfg(unix)]
 use crate::search::dispatch_matcher;
 use crate::trigram_index::read_at_full as pread_full;
 
@@ -1017,12 +1016,32 @@ where
 {
     let chunk_size =
         chunk_size_for(file_len, crate::hw_topo::l2_cache_bytes());
+    const MAX_CHUNK_BYTES: usize = 8 * 1024 * 1024;
+    if chunk_size > MAX_CHUNK_BYTES {
+        return Ok(ScanOutcome::FallbackSeq);
+    }
     let slot_len = chunk_size + OVERLAP;
     let Ok(num_chunks) = usize::try_from(file_len.div_ceil(chunk_size as u64))
     else {
         return Ok(ScanOutcome::FallbackSeq);
     };
-    crate::telemetry::record_engine_path(crate::telemetry::PATH_PARALLEL_FILE);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::{AsFd, AsRawFd};
+        let mut st = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        if unsafe { libc::fstatfs(file.as_fd().as_raw_fd(), st.as_mut_ptr()) }
+            == 0
+        {
+            let f_type = unsafe { st.assume_init_ref().f_type as u64 };
+            // PROC_SUPER_MAGIC (0x9fa0), SYSFS_MAGIC (0x62656572), DEBUGFS_MAGIC (0x64626720), TRACEFS_MAGIC (0x74726163)
+            if matches!(
+                f_type,
+                0x9fa0 | 0x6265_6572 | 0x6462_6720 | 0x7472_6163
+            ) {
+                return Ok(ScanOutcome::FallbackSeq);
+            }
+        }
+    }
 
     let count_lines_only =
         matches!(mode, SearchMode::Count) && args.stats().is_none();
@@ -1229,6 +1248,11 @@ where
 
     if fallback_to_seq.load(Ordering::Relaxed) {
         return Ok(ScanOutcome::FallbackSeq);
+    }
+    if workers > 1 {
+        crate::telemetry::record_engine_path(
+            crate::telemetry::PATH_PARALLEL_FILE,
+        );
     }
     if let Some(err) = first_io_err.into_inner().unwrap() {
         return Err(err);

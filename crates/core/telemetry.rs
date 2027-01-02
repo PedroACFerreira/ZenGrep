@@ -143,10 +143,7 @@ pub(crate) fn record_engine_path(path: EnginePath) {
     if ENGINE_PATH.load(Ordering::Relaxed) == PATH_UNSET as u8
         || matches!(
             path,
-            PATH_INDEXED_FUSED
-                | PATH_INDEXED_SELECTIVE
-                | PATH_PARALLEL_FILE
-                | PATH_FILES_INDEXED
+            PATH_INDEXED_FUSED | PATH_INDEXED_SELECTIVE | PATH_FILES_INDEXED
         )
     {
         ENGINE_PATH.store(path as u8, Ordering::Relaxed);
@@ -317,7 +314,76 @@ fn self_rusage_us_and_rss_kb() -> (u64, u64) {
     (tv_us(ru.ru_utime).saturating_add(tv_us(ru.ru_stime)), rss_kb)
 }
 
-#[cfg(not(unix))]
+#[cfg(windows)]
+fn self_rusage_us_and_rss_kb() -> (u64, u64) {
+    #[repr(C)]
+    #[derive(Copy, Clone, Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters {
+        cb: u32,
+        page_fault_count: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+    }
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut core::ffi::c_void;
+        fn GetProcessTimes(
+            process: *mut core::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+        fn K32GetProcessMemoryInfo(
+            process: *mut core::ffi::c_void,
+            counters: *mut ProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+    let proc_handle = unsafe { GetCurrentProcess() };
+    let (mut c, mut e, mut k, mut u) = (
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+        FileTime::default(),
+    );
+    let cpu_us = if unsafe {
+        GetProcessTimes(proc_handle, &mut c, &mut e, &mut k, &mut u)
+    } != 0
+    {
+        let to_100ns =
+            |ft: FileTime| ((ft.high as u64) << 32) | (ft.low as u64);
+        to_100ns(k).saturating_add(to_100ns(u)) / 10
+    } else {
+        0
+    };
+    let mut pmc = ProcessMemoryCounters {
+        cb: core::mem::size_of::<ProcessMemoryCounters>() as u32,
+        ..ProcessMemoryCounters::default()
+    };
+    let rss_kb =
+        if unsafe { K32GetProcessMemoryInfo(proc_handle, &mut pmc, pmc.cb) }
+            != 0
+        {
+            (pmc.peak_working_set_size as u64) / 1024
+        } else {
+            0
+        };
+    (cpu_us, rss_kb)
+}
+
+#[cfg(not(any(unix, windows)))]
 fn self_rusage_us_and_rss_kb() -> (u64, u64) {
     (0, 0)
 }
@@ -440,15 +506,21 @@ impl LatencyRssSummary {
     }
 }
 
-fn read_tsv_lines(f: File, mut on_line: impl FnMut(&[u8], &[&str])) {
+fn read_tsv_lines(f: File, mut on_line: impl FnMut(&[u8], &[&str])) -> bool {
     let (mut rdr, mut raw) =
         (BufReader::with_capacity(64 * 1024, f), Vec::with_capacity(256));
-    while rdr.read_until(b'\n', &mut raw).is_ok_and(|n| n > 0) {
-        let text = String::from_utf8_lossy(&raw);
-        let cols: Vec<&str> =
-            text.trim_end_matches(['\r', '\n']).split('\t').collect();
-        on_line(&raw, &cols);
-        raw.clear();
+    loop {
+        match rdr.read_until(b'\n', &mut raw) {
+            Ok(0) => return true,
+            Ok(_) => {
+                let text = String::from_utf8_lossy(&raw);
+                let cols: Vec<&str> =
+                    text.trim_end_matches(['\r', '\n']).split('\t').collect();
+                on_line(&raw, &cols);
+                raw.clear();
+            }
+            Err(_) => return false,
+        }
     }
 }
 
@@ -462,7 +534,7 @@ fn load_event_rows() -> (PathBuf, Vec<EventRow>) {
         else {
             continue;
         };
-        read_tsv_lines(f, |_, cols| {
+        let _ = read_tsv_lines(f, |_, cols| {
             if cols.len() >= 8 {
                 if let Ok(epoch_ms) = cols[0].parse::<u64>() {
                     all_rows.push(EventRow {
@@ -542,8 +614,13 @@ fn scrub_legacy_plaintext_projects_in_place() -> usize {
         else {
             continue;
         };
-        let (mut out_buf, mut changed) = (Vec::new(), false);
-        read_tsv_lines(f, |raw, cols| {
+        let Ok(initial_md) = f.metadata() else {
+            continue;
+        };
+        let initial_len = initial_md.len();
+        let (mut out_buf, mut changed, mut target_scrubbed) =
+            (Vec::new(), false, 0usize);
+        let read_ok = read_tsv_lines(f, |raw, cols| {
             if cols.len() >= 8 && !is_hashed_ws_tag(cols[7]) {
                 let _ = writeln!(
                     &mut out_buf,
@@ -551,19 +628,29 @@ fn scrub_legacy_plaintext_projects_in_place() -> usize {
                     cols[..7].join("\t"),
                     redact_legacy_workspace_tag(cols[7])
                 );
-                scrubbed_rows += 1;
+                target_scrubbed += 1;
                 changed = true;
             } else {
                 out_buf.extend_from_slice(raw);
             }
         });
-        if changed {
-            let _ = write_atomic_private(
+        if changed && read_ok {
+            if crate::proc_shared::open_owned_regular(target, None)
+                .and_then(|cur| cur.metadata().ok())
+                .is_some_and(|m| m.len() != initial_len)
+            {
+                continue;
+            }
+            if write_atomic_private(
                 &target
                     .with_extension(format!("scrub.{}", std::process::id())),
                 target,
                 &out_buf,
-            );
+            )
+            .is_ok()
+            {
+                scrubbed_rows += target_scrubbed;
+            }
         }
     }
     scrubbed_rows
@@ -609,10 +696,14 @@ pub(crate) fn set_telemetry_mode(mode_raw: &str) -> anyhow::Result<String> {
         #[cfg(unix)]
         if turn_on {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(
-                &zrg_cfg_dir,
-                fs::Permissions::from_mode(0o700),
-            );
+            if fs::symlink_metadata(&zrg_cfg_dir)
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+            {
+                let _ = fs::set_permissions(
+                    &zrg_cfg_dir,
+                    fs::Permissions::from_mode(0o700),
+                );
+            }
         }
         write_atomic_private(
             &zrg_cfg_dir.join(format!("telemetry.tmp.{}", std::process::id())),
@@ -674,14 +765,33 @@ pub(crate) fn set_telemetry_mode(mode_raw: &str) -> anyhow::Result<String> {
     }
 }
 
+#[inline]
+fn is_grep_invoked(invoked_as: &str) -> bool {
+    matches!(
+        invoked_as,
+        "grep"
+            | "egrep"
+            | "fgrep"
+            | "grep.exe"
+            | "egrep.exe"
+            | "fgrep.exe"
+            | "zrg-grep-shim"
+            | "zrg-grep-shim.exe"
+    )
+}
+
 fn estimate_baseline_wall_us(r: &EventRow) -> u64 {
-    let mult = match r.engine.as_str() {
-        "indexed_fused" | "indexed_selective" => 6,
-        "files_indexed" => 4,
-        "parallel_file" => 12,
-        _ => 1,
-    };
-    effective_wall_us(r).saturating_mul(mult)
+    let eff = effective_wall_us(r);
+    let base = r.engine.split(':').next().unwrap_or(r.engine.as_str());
+    match base {
+        "indexed_fused" | "indexed_selective" => eff.saturating_mul(6),
+        "files_indexed" => eff.saturating_mul(4),
+        "parallel_file" => eff.saturating_mul(12),
+        "single_or_seq" if is_grep_invoked(&r.invoked_as) && eff < 5_000 => {
+            eff.saturating_add(350)
+        }
+        _ => eff,
+    }
 }
 
 fn format_duration_us(us: u64) -> String {
@@ -689,13 +799,15 @@ fn format_duration_us(us: u64) -> String {
         format!("{us} us")
     } else if us < 1_000_000 {
         format!("{:.1} ms", (us as f64) / 1_000.0)
-    } else if us < 60_000_000 {
+    } else if us < 59_995_000 {
         format!("{:.2} s", (us as f64) / 1_000_000.0)
     } else {
+        let tenths = us.saturating_add(50_000) / 100_000;
         format!(
-            "{}m {:04.1}s",
-            us / 60_000_000,
-            ((us % 60_000_000) as f64) / 1_000_000.0
+            "{}m {:02}.{}s",
+            tenths / 600,
+            (tenths % 600) / 10,
+            tenths % 10
         )
     }
 }
@@ -829,7 +941,7 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
             cnt_7d += 1;
             saved_7d_us = saved_7d_us.saturating_add(saved_us);
         }
-        if r.invoked_as.contains("grep") {
+        if is_grep_invoked(&r.invoked_as) {
             c_grep += 1;
             if r.epoch_ms >= cut_1h {
                 c_grep_1h += 1;
@@ -1078,7 +1190,7 @@ pub(crate) fn render_gain_report(as_json: bool) -> String {
     let _ = write!(
         &mut out,
         "Est. wait saved*:  ~{} all-time (~{} 7d, ~{} 24h)\n\
-         *Upper-bound estimate (6x repo index, 4x file index, 12x >=4MiB log scan).\n\
+         *Upper-bound estimate (6x repo index, 4x file index, 12x >=4MiB log scan, +0.35ms zero-spawn grep).\n\
          Privacy: local TSV only; zero patterns, file paths, or repo names stored.\n",
         format_duration_us(total_saved_us),
         format_duration_us(saved_7d_us),

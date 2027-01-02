@@ -1029,16 +1029,18 @@ pub(in crate::trigram_index) fn open_regular_at_path(
     path: &Path,
     follow_symlink: bool,
 ) -> io::Result<Option<(File, fs::Metadata)>> {
+    let mut non_link_reparse = false;
     if !follow_symlink {
         let st = stat_nofollow(path)?;
         if !st.is_reg() {
             return Ok(None);
         }
+        non_link_reparse = (st.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
     }
     let f = match fs::OpenOptions::new()
         .read(true)
         .share_mode(SHARE_ALL)
-        .custom_flags(if follow_symlink {
+        .custom_flags(if follow_symlink || non_link_reparse {
             0
         } else {
             FILE_FLAG_OPEN_REPARSE_POINT
@@ -1054,12 +1056,16 @@ pub(in crate::trigram_index) fn open_regular_at_path(
         }
         Err(err) => return Err(err),
     };
-    if !follow_symlink
-        && stat_open_file(&f).map_or(true, |fst| {
-            !fst.is_reg() || (fst.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0
-        })
-    {
-        return Ok(None);
+    if !follow_symlink {
+        let ok = stat_open_file(&f).is_ok_and(|fst| {
+            fst.is_reg()
+                && (non_link_reparse
+                    || (fst.attrs & FILE_ATTRIBUTE_REPARSE_POINT) == 0)
+        }) && (!non_link_reparse
+            || stat_nofollow(path).is_ok_and(|s2| s2.is_reg()));
+        if !ok {
+            return Ok(None);
+        }
     }
     let Ok(meta) = f.metadata() else { return Ok(None) };
     if !meta.is_file() {
@@ -1258,14 +1264,30 @@ pub(in crate::trigram_index) fn open_verified_owner_regular_os(
     if !st.is_reg() {
         return None;
     }
+    let non_link_reparse = (st.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    let flags =
+        if non_link_reparse { 0 } else { FILE_FLAG_OPEN_REPARSE_POINT };
+    const FILE_GENERIC_READ_WITH_WRITE_ATTRS: u32 = 0x0012_0089 | 0x0000_0100;
     let f = fs::OpenOptions::new()
-        .read(true)
+        .access_mode(FILE_GENERIC_READ_WITH_WRITE_ATTRS)
         .share_mode(SHARE_READ_DELETE)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .custom_flags(flags)
         .open(path)
+        .or_else(|_| {
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(SHARE_READ_DELETE)
+                .custom_flags(flags)
+                .open(path)
+        })
         .ok()?;
     let fst = stat_open_file(&f).ok()?;
-    if !fst.is_reg() || (fst.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+    if !fst.is_reg()
+        || (!non_link_reparse
+            && (fst.attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0)
+        || (non_link_reparse
+            && !stat_nofollow(path).is_ok_and(|s2| s2.is_reg()))
+    {
         return None;
     }
     let m = f.metadata().ok()?;

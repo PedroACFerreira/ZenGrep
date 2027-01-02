@@ -247,10 +247,7 @@ impl HiArgs {
                 return None;
             }
             let (dir_part, _) = g.rsplit_once('/')?;
-            let lead = dir_part
-                .find(['*', '?', '['])
-                .map_or(dir_part, |p| &dir_part[..p])
-                .trim_end_matches('/');
+            let lead = literal_dir_lead_before_wildcard(dir_part);
             if !expand_clean_rel_dir_prefixes(lead, 64, &mut prefs) {
                 return None;
             }
@@ -1083,4 +1080,35 @@ pub(super) fn extract_required_basename_suffixes<'a>(
         }
     }
     (!out.is_empty()).then_some(out)
+}
+
+#[inline]
+fn literal_dir_lead_before_wildcard(dir_part: &str) -> &str {
+    match dir_part.find(['*', '?', '[']) {
+        Some(p) => dir_part[..p].rsplit_once('/').map_or("", |(par, _)| par),
+        None => dir_part,
+    }
+    .trim_end_matches('/')
+}
+
+#[cfg(test)]
+mod glob_dir_spec_tests {
+    use super::literal_dir_lead_before_wildcard;
+
+    #[test]
+    fn wildcard_segment_prefix_is_not_truncated_into_literal_dir() {
+        assert_eq!(literal_dir_lead_before_wildcard("src*/**"), "");
+        assert_eq!(
+            literal_dir_lead_before_wildcard("crates/src*/**"),
+            "crates"
+        );
+        assert_eq!(
+            literal_dir_lead_before_wildcard("{crates,tests}/src*/**"),
+            "{crates,tests}"
+        );
+        assert_eq!(
+            literal_dir_lead_before_wildcard("crates/core/**"),
+            "crates/core"
+        );
+    }
 }

@@ -741,8 +741,8 @@ pub(super) fn is_valid_git_marker(abs_dir: &Path) -> bool {
         let dot_git = abs_dir.join(".git");
         fs::symlink_metadata(&dot_git)
             .is_ok_and(|m| m.is_file() && m.len() == 0)
-            && read_bounded_owner_regular_string(&dot_git, 1)
-                .is_some_and(|(s, _, _)| s.is_empty())
+            && super::zidx_vfs::open_verified_owner_regular(&dot_git)
+                .is_some_and(|(_, m)| m.len() == 0)
     }
 }
 
@@ -1181,13 +1181,40 @@ mod pcre2_plan {
                             .map_or(0, char::len_utf8);
                     }
                 }
-                b'[' if matches!(b.get(i + 1), Some(b':' | b'.' | b'=')) => {
-                    let end = [b[i + 1], b']'];
-                    i += s[i + 2..]
-                        .as_bytes()
-                        .windows(2)
-                        .position(|w| w == end)
-                        .map_or(1, |rel| 4 + rel);
+                b'[' if b.get(i + 1) == Some(&b':') => {
+                    let rest = &s[i + 2..];
+                    let body = rest.strip_prefix('^').unwrap_or(rest);
+                    let name_len = body
+                        .bytes()
+                        .take_while(u8::is_ascii_alphabetic)
+                        .count();
+                    let name = &body[..name_len];
+                    let is_pcre2_posix = matches!(
+                        name,
+                        "alnum"
+                            | "alpha"
+                            | "ascii"
+                            | "blank"
+                            | "cntrl"
+                            | "digit"
+                            | "graph"
+                            | "lower"
+                            | "print"
+                            | "punct"
+                            | "space"
+                            | "upper"
+                            | "word"
+                            | "xdigit"
+                    ) && body[name_len..]
+                        .starts_with(":]");
+                    if is_pcre2_posix {
+                        i += 2
+                            + usize::from(rest.starts_with('^'))
+                            + name_len
+                            + 2;
+                    } else {
+                        i += 1;
+                    }
                 }
                 b']' => return Some((i + 1, negated)),
                 _ => i += 1,
@@ -1215,8 +1242,14 @@ mod pcre2_plan {
                 }
                 b'[' => i = skip_pcre2_char_class(s, i)?.0,
                 b'(' => {
-                    depth += 1;
-                    i += 1;
+                    if b.get(i + 1..i + 3) == Some(b"?#") {
+                        i = s[i + 3..].find(')').map(|p| i + 3 + p + 1)?;
+                    } else if b.get(i + 1..i + 3) == Some(b"?C") {
+                        return None;
+                    } else {
+                        depth += 1;
+                        i += 1;
+                    }
                 }
                 b')' => {
                     depth -= 1;
@@ -1452,7 +1485,7 @@ mod pcre2_plan {
                         'A' | 'Z' | 'z' | 'G' | 'K' => out.push_str("(?:)"),
                         'b' | 'B' => {
                             if b.get(i) == Some(&b'{') {
-                                i = pat[i..].find('}').map(|p| i + p + 1)?;
+                                return None;
                             }
                             out.push_str("(?:)");
                         }
@@ -1561,8 +1594,23 @@ mod pcre2_plan {
                         }
                         'N' => {
                             if b.get(i) == Some(&b'{') {
-                                i = pat[i..].find('}').map(|p| i + p + 1)?;
-                                out.push_str("(?:(?s-u:.+))");
+                                let inner_start = i + 1;
+                                if pat[inner_start..]
+                                    .trim_start()
+                                    .starts_with("U+")
+                                {
+                                    i = pat[i..]
+                                        .find('}')
+                                        .map(|p| i + p + 1)?;
+                                    out.push_str("(?:(?s-u:.+))");
+                                } else if !matches!(
+                                    parse_pcre2_brace_quant(b, i),
+                                    Pcre2BraceQuant::Literal
+                                ) {
+                                    out.push('.');
+                                } else {
+                                    return None;
+                                }
                             } else {
                                 out.push('.');
                             }
@@ -1684,14 +1732,14 @@ mod pcre2_plan {
                             }
                             i = close + 1;
                         }
-                    } else if rest.starts_with(['!', 'C'])
-                        || rest.starts_with("<!")
-                    {
+                    } else if rest.starts_with('!') || rest.starts_with("<!") {
                         let close = find_group_close(pat, i + 2)?;
                         i = skip_trailing_quant(b, close + 1)
                             .ok()?
                             .unwrap_or(close + 1);
                         out.push_str("(?:)");
+                    } else if rest.starts_with('C') {
+                        return None;
                     } else if rest.starts_with(['(', 'R', '0', '&', '+', '-'])
                         || rest.starts_with("P>")
                         || rest
@@ -2717,5 +2765,32 @@ mod eval_set_tests {
                 "expected rejected: {bad:?}"
             );
         }
+    }
+
+    #[cfg(feature = "pcre2")]
+    #[test]
+    fn pcre2_trigram_rewriter_handles_brace_escapes_and_pseudo_posix() {
+        let plan = |p: &str| {
+            super::extract_pcre2_trigram_plan(
+                &[p.to_owned()],
+                false,
+                false,
+                false,
+                false,
+            )
+        };
+        // Invalid `\b{foo}` must bail (`!is_selective()`, i.e. `TrigramPlan::All`) rather than matching `abcdef`.
+        assert!(!plan(r"abc\b{foo}def").is_selective());
+        // `\N{NAME}` bails, while `\N{U+0041}needle` and quantified `\N{0,3}needle` extract `"needle"` trigrams!
+        assert!(!plan(r"\N{LATIN CAPITAL LETTER A}needle").is_selective());
+        assert!(plan(r"\N{U+0041}needle").is_selective());
+        assert!(plan(r"\N{0,3}needle").is_selective());
+        // `[[:a]ab|:]needle` closes the bracket at `]` after `:a`, so `|` splits `.+ab` (2 bytes, non-selective)
+        // from `:]needle`, whereas valid `[[:alpha:]ab|:]needle` stays a single bracket followed by `needle`!
+        assert!(!plan(r"[[:a]ab|:]needle").is_selective());
+        assert!(plan(r"[[:alpha:]ab|:]needle").is_selective());
+        // `(?#...)` with `)` inside and `(?C...)` callout:
+        assert!(plan(r"(?#comment)needle").is_selective());
+        assert!(!plan(r"(?C1)needle").is_selective());
     }
 }

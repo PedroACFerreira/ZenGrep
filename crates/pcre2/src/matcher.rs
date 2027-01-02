@@ -754,6 +754,9 @@ impl RegexMatcher {
             .unwrap_or(rec.len());
         let sub = &rec[subj_start..];
         let re = self.sub_regex(subj_start > 0);
+        let is_utf_or_offset_err = |code: i32| {
+            (-23..=-3).contains(&code) || matches!(code, -32 | -33)
+        };
         let mut start = local_from.saturating_sub(subj_start);
         let mut primary: Option<Match> = None;
         while start <= sub.len() {
@@ -763,22 +766,44 @@ impl RegexMatcher {
                     break;
                 }
                 Ok(None) => break,
-                Err(_) if start > 0 && start < sub.len() => start += 1,
-                Err(_) if start > 0 => break,
+                Err(ref err)
+                    if is_utf_or_offset_err(err.code())
+                        && start > 0
+                        && start < sub.len() =>
+                {
+                    start += 1;
+                }
+                Err(ref err)
+                    if is_utf_or_offset_err(err.code()) && start > 0 =>
+                {
+                    break;
+                }
                 Err(err) => return Err(Error::regex(err)),
             }
         }
+        let mut fatal_err: Option<Error> = None;
         let won = probe_invalid_utf8_offsets(
             sub,
             start.saturating_add(1),
             &mut primary,
             |idx| {
-                re.find_at(sub, idx)
-                    .ok()
-                    .flatten()
-                    .map(|m2| Match::new(m2.start(), m2.end()))
+                if fatal_err.is_some() {
+                    return None;
+                }
+                match re.find_at(sub, idx) {
+                    Ok(Some(m2)) => Some(Match::new(m2.start(), m2.end())),
+                    Ok(None) => None,
+                    Err(e) if is_utf_or_offset_err(e.code()) => None,
+                    Err(e) => {
+                        fatal_err = Some(Error::regex(e));
+                        None
+                    }
+                }
             },
         );
+        if let Some(err) = fatal_err {
+            return Err(err);
+        }
         Ok(primary.map(|mat| GnuSubHit {
             re,
             sub,

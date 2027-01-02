@@ -1505,8 +1505,8 @@ pub(super) struct Paths {
     pub(super) all_regular_files: bool,
     /// True when every explicit input is `stdin` or a regular file `< 512 KiB`.
     pub(super) all_under_512k: bool,
-    /// Cached `fs::Metadata` for `paths` when `is_explicit_files_only` is true.
-    pub(super) explicit_metas: Vec<Option<std::fs::Metadata>>,
+    /// Cached `(fs::Metadata, was_symlink)` for `paths` when `is_explicit_files_only` is true.
+    pub(super) explicit_metas: Vec<Option<(std::fs::Metadata, bool)>>,
     /// Pre-canonicalized `(resolved, canon)` directory pairs from `safety_guard`.
     pub(super) canon_dirs: Vec<(PathBuf, PathBuf)>,
 }
@@ -1558,13 +1558,22 @@ impl Paths {
         log::debug!("number of paths given to search: {}", paths.len());
         if !paths.is_empty() {
             const SLICE_MIN_BYTES: u64 = 512 * 1024;
-            let stat_path = |p: &Path| -> std::io::Result<std::fs::Metadata> {
-                if state.cwd_matches_process_cwd || p.is_absolute() {
-                    std::fs::metadata(p)
-                } else {
-                    std::fs::metadata(state.cwd.join(p))
-                }
-            };
+            let stat_path =
+                |p: &Path| -> std::io::Result<(std::fs::Metadata, bool)> {
+                    let target =
+                        if state.cwd_matches_process_cwd || p.is_absolute() {
+                            std::borrow::Cow::Borrowed(p)
+                        } else {
+                            std::borrow::Cow::Owned(state.cwd.join(p))
+                        };
+                    let lmd = std::fs::symlink_metadata(&target)?;
+                    if lmd.file_type().is_symlink() {
+                        let md = std::fs::metadata(&target)?;
+                        Ok((md, true))
+                    } else {
+                        Ok((lmd, false))
+                    }
+                };
             let mut explicit_metas = Vec::new();
             let mut first_non_dir = false;
             let mut all_existing_non_dir = paths.len() <= 16;
@@ -1589,14 +1598,14 @@ impl Paths {
                         explicit_metas.push(None);
                     } else {
                         match stat_path(p) {
-                            Ok(md) if md.is_dir() => {
+                            Ok((md, _)) if md.is_dir() => {
                                 all_existing_non_dir = false;
                                 all_regular_files = false;
                                 all_under_512k = false;
                                 explicit_metas.clear();
                                 break;
                             }
-                            Ok(md) => {
+                            Ok((md, was_symlink)) => {
                                 if idx == 0 {
                                     first_non_dir = true;
                                 }
@@ -1604,7 +1613,7 @@ impl Paths {
                                 all_regular_files &= is_reg;
                                 all_under_512k &=
                                     is_reg && md.len() < SLICE_MIN_BYTES;
-                                explicit_metas.push(Some(md));
+                                explicit_metas.push(Some((md, was_symlink)));
                             }
                             Err(_) => {
                                 if idx == 0 {
