@@ -278,6 +278,7 @@ impl RegexMatcherBuilder {
         hoisted: &str,
         prefix: &str,
         bodies: Vec<String>,
+        gnu_compat: bool,
     ) -> String {
         let alt = if bodies.is_empty() {
             r"[^\S\s]".to_string()
@@ -285,7 +286,13 @@ impl RegexMatcherBuilder {
             bodies.join("|")
         };
         if self.whole_line {
-            format!(r"{hoisted}{prefix}(?m:^)(?:{alt})(?m:$)")
+            if gnu_compat && self.gnu_record_term == 0 {
+                format!(
+                    r"{hoisted}{prefix}(?:\A|(?<=\x00)(?!\z))(?:{alt})(?=\x00|\z)"
+                )
+            } else {
+                format!(r"{hoisted}{prefix}(?m:^)(?:{alt})(?m:$)")
+            }
         } else if self.word {
             format!(r"{hoisted}{prefix}(?<!\w)(?:{alt})(?!\w)")
         } else if !hoisted.is_empty() || !prefix.is_empty() {
@@ -360,7 +367,8 @@ impl RegexMatcherBuilder {
                 pats.push(format!("(?:{safe_s})"));
             }
         }
-        let singlepat = self.assemble_alt(&hoisted_verbs, prefix, pats);
+        let singlepat =
+            self.assemble_alt(&hoisted_verbs, prefix, pats, gnu_compat);
         log::trace!("final regex: {:?}", singlepat);
         let regex = builder.build(&singlepat).map_err(Error::regex)?;
         let names: HashMap<String, usize> = regex
@@ -1430,5 +1438,24 @@ mod tests {
                 "{line_safe_pat}"
             );
         }
+
+        let m_nul_x = RegexMatcherBuilder::new()
+            .whole_line(true)
+            .gnu_record_terminator(b'\0')
+            .build_many_with(&["foo"], true)
+            .unwrap();
+        assert!(!m_nul_x.is_match(b"foo\nbar\0").unwrap());
+        assert!(!m_nul_x.is_match(b"bar\nfoo\0").unwrap());
+        assert!(m_nul_x.is_match(b"bar\0foo\0").unwrap());
+        assert!(m_nul_x.is_match(b"bar\0foo").unwrap());
+
+        let m_nul_empty = RegexMatcherBuilder::new()
+            .whole_line(true)
+            .gnu_record_terminator(b'\0')
+            .build_many_with(&[""], true)
+            .unwrap();
+        assert!(!m_nul_empty.is_match(b"foo\0").unwrap());
+        assert!(m_nul_empty.is_match(b"\0").unwrap());
+        assert!(m_nul_empty.is_match(b"").unwrap());
     }
 }

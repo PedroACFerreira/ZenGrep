@@ -685,6 +685,7 @@ fn wire_or_create_bin_link(
 
 /// Refreshes already-wired non-symlink `zrg` agent copies recorded in `backup_manifest.tsv`
 /// (primarily Windows agent copies) without touching unwired agents or escalating shim mode.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub(crate) fn refresh_existing_wired_targets(zrg_exe: &Path) -> usize {
     let Some(roots) = AgentEnvRoots::from_env() else {
         return 0;
@@ -1560,11 +1561,17 @@ fn sync_agent_skill_files(home: &Path, install: bool) -> usize {
             {
                 continue;
             }
+            let is_zrg_skill = |b: &[u8]| {
+                b == EMBEDDED_SKILL_MD.as_bytes()
+                    || b.starts_with(b"---\nname: zengrep\n")
+                    || b.starts_with(b"---\r\nname: zengrep\r\n")
+            };
             if let Ok(cur) = fs::read(&skill_p) {
                 if cur == EMBEDDED_SKILL_MD.as_bytes() {
                     continue;
                 }
-                if fs::symlink_metadata(&bak_p).is_err() {
+                if !is_zrg_skill(&cur) && fs::symlink_metadata(&bak_p).is_err()
+                {
                     let _ = write_file_preserving_mode(&bak_p, &cur, 0o644);
                 }
             } else if fs::create_dir_all(&skill_dir).is_err() {
@@ -1580,19 +1587,30 @@ fn sync_agent_skill_files(home: &Path, install: bool) -> usize {
                 changed += 1;
             }
         } else {
-            if fs::symlink_metadata(&bak_p)
+            let is_zrg_skill = |b: &[u8]| {
+                b == EMBEDDED_SKILL_MD.as_bytes()
+                    || b.starts_with(b"---\nname: zengrep\n")
+                    || b.starts_with(b"---\r\nname: zengrep\r\n")
+            };
+            let has_user_bak = if fs::symlink_metadata(&bak_p)
                 .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
             {
+                if fs::read(&bak_p).is_ok_and(|b| is_zrg_skill(&b)) {
+                    let _ = fs::remove_file(&bak_p);
+                    false
+                } else {
+                    true
+                }
+            } else {
+                false
+            };
+            if has_user_bak {
                 if fs::rename(&bak_p, &skill_p).is_ok() {
                     changed += 1;
                 }
             } else if fs::symlink_metadata(&skill_p)
                 .is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
-                && fs::read(&skill_p).is_ok_and(|b| {
-                    b == EMBEDDED_SKILL_MD.as_bytes()
-                        || b.starts_with(b"---\nname: zengrep\n")
-                        || b.starts_with(b"---\r\nname: zengrep\r\n")
-                })
+                && fs::read(&skill_p).is_ok_and(|b| is_zrg_skill(&b))
                 && fs::remove_file(&skill_p).is_ok()
             {
                 let _ = fs::remove_dir(&skill_dir);
@@ -2546,4 +2564,44 @@ pub(crate) fn render_audit_agents_report(compact_for_doctor: bool) -> String {
     }
     push_paste_footer(&mut out, tty_stdout, &paste_line);
     out
+}
+
+#[cfg(test)]
+mod skill_upgrade_tests {
+    use super::*;
+
+    #[test]
+    fn skill_upgrade_does_not_backup_old_zengrep_skill_and_preserves_custom_skill()
+     {
+        let scratch = PathBuf::from(
+            std::env::var_os("TMPDIR").unwrap_or_else(|| "/var/tmp".into()),
+        )
+        .join(format!("zrg_skill_upg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir_all(scratch.join(".claude/skills/zengrep")).unwrap();
+        fs::create_dir_all(scratch.join(".cursor/skills/zengrep")).unwrap();
+
+        let zrg_old = scratch.join(".claude/skills/zengrep/SKILL.md");
+        let zrg_old_bak =
+            scratch.join(".claude/skills/zengrep/SKILL.md.zrg-bak");
+        fs::write(&zrg_old, b"---\nname: zengrep\n---\nold version\n")
+            .unwrap();
+
+        let custom = scratch.join(".cursor/skills/zengrep/SKILL.md");
+        fs::write(&custom, b"my custom user notes\n").unwrap();
+
+        sync_agent_skill_files(&scratch, true);
+        assert_eq!(fs::read(&zrg_old).unwrap(), EMBEDDED_SKILL_MD.as_bytes());
+        assert!(!zrg_old_bak.exists());
+        assert_eq!(fs::read(&custom).unwrap(), EMBEDDED_SKILL_MD.as_bytes());
+
+        // Even if an earlier release left a stale zengrep backup, unwire removes both cleanly.
+        fs::write(&zrg_old_bak, b"---\nname: zengrep\n---\nlegacy\n").unwrap();
+        sync_agent_skill_files(&scratch, false);
+        assert!(!zrg_old.exists());
+        assert!(!zrg_old_bak.exists());
+        assert_eq!(fs::read(&custom).unwrap(), b"my custom user notes\n");
+
+        let _ = fs::remove_dir_all(&scratch);
+    }
 }

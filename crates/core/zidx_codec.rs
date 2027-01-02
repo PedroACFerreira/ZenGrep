@@ -702,7 +702,10 @@ pub(super) fn global_excludes_follow_cwd(
 pub(super) fn is_clean_zidx_rel(s: &str) -> bool {
     !s.is_empty()
         && !s.starts_with('/')
-        && !s.as_bytes().iter().any(|&b| matches!(b, 0 | b'\\' | b':'))
+        && !s
+            .as_bytes()
+            .iter()
+            .any(|&b| b == 0 || (cfg!(windows) && matches!(b, b'\\' | b':')))
         && !s.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
 }
 
@@ -2750,16 +2753,27 @@ mod eval_set_tests {
         for ok in ["src", "src/lib.rs", "a/b/c.txt"] {
             assert!(super::is_clean_zidx_rel(ok), "expected clean: {ok:?}");
         }
-        for bad in [
-            "",
-            "src\\lib.rs",
-            "\\abs",
-            "C:foo",
-            "C:/foo",
-            "dir/file:stream",
-            "../up",
-            "/abs",
+        #[cfg(not(windows))]
+        for unix_ok in [
+            "logs:2024/.ignore",
+            "2026-01-02T12:00:00Z/a.txt",
+            r"foo\bar/.gitignore",
         ] {
+            assert!(
+                super::is_clean_zidx_rel(unix_ok),
+                "expected clean on Unix: {unix_ok:?}"
+            );
+        }
+        #[cfg(windows)]
+        for win_bad in
+            ["src\\lib.rs", "\\abs", "C:foo", "C:/foo", "dir/file:stream"]
+        {
+            assert!(
+                !super::is_clean_zidx_rel(win_bad),
+                "expected rejected on Windows: {win_bad:?}"
+            );
+        }
+        for bad in ["", "../up", "/abs", "a//b", "a/./b", "a/\0/b"] {
             assert!(
                 !super::is_clean_zidx_rel(bad),
                 "expected rejected: {bad:?}"

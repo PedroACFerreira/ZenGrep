@@ -2285,7 +2285,8 @@ mod tests {
             "................",
             "zz",
         ];
-        let mut tiers = vec![];
+        #[allow(unused_mut)]
+        let mut tiers: Vec<SimdTier> = vec![];
         #[cfg(target_arch = "x86_64")]
         {
             if std::is_x86_feature_detected!("ssse3") {
