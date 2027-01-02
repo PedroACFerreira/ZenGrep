@@ -2236,7 +2236,23 @@ pub(crate) fn unwire_agent_wiring() -> anyhow::Result<usize> {
 
 #[cold]
 #[inline(never)]
-pub(crate) fn run_unwire_agents_cli() -> anyhow::Result<String> {
+pub(crate) fn run_unwire_agents_cli(
+    raw_args: &[OsString],
+) -> anyhow::Result<String> {
+    for arg in raw_args {
+        match arg.to_string_lossy().as_ref() {
+            "-h" | "--help" => {
+                return Ok(
+                    "Usage: zrg --unwire-agents\n\n\
+                     Reverts coding-agent, shell PATH, SKILL.md, and .stock wiring applied by ZenGrep.\n"
+                        .to_owned(),
+                );
+            }
+            other => anyhow::bail!(
+                "unexpected argument '{other}' for --unwire-agents (supported: --help)"
+            ),
+        }
+    }
     let n = unwire_agent_wiring()?;
     Ok(format!(
         "Unwired {n} coding-agent/shell override(s) (.stock backups restored)."

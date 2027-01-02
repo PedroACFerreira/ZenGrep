@@ -140,8 +140,10 @@ fn run_agent_tool_special(
                 });
             agent_bench::run_builtin_bench(pos_dir.as_deref())
         }
-        (SpecialMode::ZrgUnwireAgents, _) => {
-            Ok((agent_tools::run_unwire_agents_cli()?, 0))
+        (SpecialMode::ZrgUnwireAgents, trailing_opt) => {
+            let empty: [OsString; 0] = [];
+            let args = trailing_opt.as_deref().unwrap_or(&empty);
+            Ok((agent_tools::run_unwire_agents_cli(args)?, 0))
         }
         (SpecialMode::ZrgVerify, trailing_opt) => {
             let fwd = trailing_opt.unwrap_or_else(filtered_argv);
@@ -354,8 +356,19 @@ fn run(result: crate::flags::ParseResult<HiArgs>) -> anyhow::Result<u8> {
         r.len() > 1
             && (gnu_non_recursive
                 || args.quit_after_match()
-                || r.iter().any(|p| p == std::path::Path::new("-"))
-                || (1..r.len()).any(|i| r[..i].contains(&r[i])))
+                || r.iter().any(|p| {
+                    p == std::path::Path::new("-")
+                        || p == std::path::Path::new(".")
+                        || p == std::path::Path::new("./")
+                })
+                || (0..r.len()).any(|i| {
+                    (0..r.len()).any(|j| {
+                        i != j
+                            && (r[i] == r[j]
+                                || r[i].starts_with(&r[j])
+                                || r[j].starts_with(&r[i]))
+                    })
+                }))
     };
     let matched = match args.mode() {
         Mode::Search(_) if !args.matches_possible() => {

@@ -140,11 +140,15 @@ pub(crate) fn record_index_miss(reason: MissReason) {
 
 #[inline]
 pub(crate) fn record_engine_path(path: EnginePath) {
-    if ENGINE_PATH.load(Ordering::Relaxed) == PATH_UNSET as u8
+    let cur = ENGINE_PATH.load(Ordering::Relaxed);
+    if cur == PATH_UNSET as u8
         || matches!(
             path,
             PATH_INDEXED_FUSED | PATH_INDEXED_SELECTIVE | PATH_FILES_INDEXED
         )
+        || (matches!(path, PATH_PARALLEL_FILE)
+            && (cur == PATH_SINGLE_OR_SEQ as u8
+                || cur == PATH_WALK_PARALLEL as u8))
     {
         ENGINE_PATH.store(path as u8, Ordering::Relaxed);
     }

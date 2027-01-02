@@ -845,7 +845,7 @@ pub(crate) fn open_safe_file(
 
 #[doc(hidden)]
 pub fn open_safe_ignore_file(path: &Path) -> io::Result<File> {
-    open_safe_file(path, true, false, Some(16 << 20))
+    open_safe_file(path, true, false, Some(MAX_IGNORE_FILE_BYTES))
 }
 
 pub(crate) fn read_bounded_git_meta(path: &Path) -> io::Result<String> {
@@ -1033,10 +1033,14 @@ fn gitconfig_excludes_and_includes_inner(
         saw_include_if |= has_if;
         excl
     };
-    let excl = gitconfig_global_env_path()
-        .and_then(&mut parse_top)
-        .or_else(|| gitconfig_home_path().and_then(&mut parse_top))
-        .or_else(|| gitconfig_xdg_path().and_then(&mut parse_top))
+    let global_excl = if let Some(glob_env) = gitconfig_global_env_path() {
+        parse_top(glob_env)
+    } else {
+        gitconfig_home_path()
+            .and_then(&mut parse_top)
+            .or_else(|| gitconfig_xdg_path().and_then(&mut parse_top))
+    };
+    let excl = global_excl
         .or_else(|| gitconfig_system_path().and_then(&mut parse_top))
         .or_else(excludes_file_default);
     (excl, included, saw_include_if)
@@ -1441,8 +1445,27 @@ fn escape_wildmatch_literal(s: &str) -> String {
 }
 
 #[inline]
+fn strip_windows_verbatim_slash(s: &str) -> String {
+    if let Some(unc) =
+        s.strip_prefix("//?/UNC/").or_else(|| s.strip_prefix("//?/unc/"))
+    {
+        return format!("//{unc}");
+    }
+    if let Some(rest) = s.strip_prefix("//?/")
+        && rest.as_bytes().get(1) == Some(&b':')
+    {
+        return rest.to_owned();
+    }
+    s.to_owned()
+}
+
+#[inline]
 fn normalize_git_cond_path(raw: &str) -> String {
-    if cfg!(windows) { raw.replace('\\', "/") } else { raw.to_owned() }
+    if cfg!(windows) {
+        strip_windows_verbatim_slash(&raw.replace('\\', "/"))
+    } else {
+        raw.to_owned()
+    }
 }
 
 fn match_git_path_glob(
@@ -2584,5 +2607,15 @@ mod tests {
         assert!(!super::is_windows_device_or_pipe_path(Path::new(
             "dir/config"
         )));
+        assert_eq!(
+            super::strip_windows_verbatim_slash(
+                "//?/C:/Users/me/work/repo/.git"
+            ),
+            "C:/Users/me/work/repo/.git"
+        );
+        assert_eq!(
+            super::strip_windows_verbatim_slash("//?/UNC/srv/share/repo/.git"),
+            "//srv/share/repo/.git"
+        );
     }
 }

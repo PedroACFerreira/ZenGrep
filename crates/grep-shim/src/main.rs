@@ -1382,6 +1382,10 @@ fn translate_to_zrg_with(
             if opts.dir_skip {
                 continue;
             }
+            bail_if!(
+                !opts.exclude_dirs.is_empty() || !opts.file_globs.is_empty(),
+                Some("non_recursive_dir_filter")
+            );
             #[cfg(target_os = "linux")]
             {
                 saw_non_recursive_read_dir = true;
