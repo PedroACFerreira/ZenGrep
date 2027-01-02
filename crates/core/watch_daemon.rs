@@ -2060,6 +2060,9 @@ mod imp {
                     zidx_vfs::record_index_use(&active.idx.idx_file);
                 }
                 while let Ok((mut stream, _)) = listener.accept() {
+                    if stream.set_nonblocking(false).is_err() {
+                        continue;
+                    }
                     if handle_client_conn(
                         canon_root,
                         &idx_path,

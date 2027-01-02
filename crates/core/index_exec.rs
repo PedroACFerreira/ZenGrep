@@ -167,6 +167,8 @@ pub(super) fn inspect_repo_symlinks(
     let sym_parents_flt = Arc::clone(&sym_parents_arc);
     let saw_git = Arc::new(AtomicBool::new(false));
     let saw_git_flt = Arc::clone(&saw_git);
+    let saw_non_utf8 = Arc::new(AtomicBool::new(false));
+    let saw_non_utf8_flt = Arc::clone(&saw_non_utf8);
     let has_aborted = Arc::new(AtomicBool::new(false));
     let has_aborted_flt = Arc::clone(&has_aborted);
     let aborted_syms: Arc<Mutex<HashSet<String>>> =
@@ -182,6 +184,19 @@ pub(super) fn inspect_repo_symlinks(
             return true;
         }
         let Some(rel_s) = rel_utf8(&root_buf, dent.path()) else {
+            let par_utf8 =
+                dent.path().parent().and_then(|p| rel_utf8(&root_buf, p));
+            let under_sym = match par_utf8 {
+                Some(ref p) => {
+                    !ancestor_dirs.contains(p.as_ref())
+                        || (dent.path_is_symlink()
+                            && sym_parents_flt.contains(p.as_ref()))
+                }
+                None => true,
+            };
+            if under_sym {
+                saw_non_utf8_flt.store(true, Ordering::Relaxed);
+            }
             return false;
         };
         let par = rel_s.rsplit_once('/').map_or("", |(p, _)| p);
@@ -352,6 +367,10 @@ pub(super) fn inspect_repo_symlinks(
     }
 
     outcome.saw_nested_git = saw_git.load(Ordering::Relaxed);
+    if saw_non_utf8.load(Ordering::Relaxed) {
+        outcome.unsafe_parent_dirs.extend(symlink_parents.iter().cloned());
+        return outcome;
+    }
     for (parent_rel, acc) in per_parent {
         if acc.had_err {
             outcome.unsafe_parent_dirs.insert(parent_rel);
@@ -985,6 +1004,7 @@ fn search_candidate_entry<W: termcolor::WriteColor + Send + 'static>(
     path: &Path,
     nofollow_target: &Option<(Arc<RootDirHandle>, String)>,
     is_explicit: bool,
+    take_write_err: impl FnOnce(&mut W) -> bool,
     on_stats: impl FnOnce(&grep::printer::Stats),
 ) -> Option<bool> {
     let res = if is_explicit {
@@ -1013,10 +1033,17 @@ fn search_candidate_entry<W: termcolor::WriteColor + Send + 'static>(
             crate::note_broken_pipe();
             None
         }
-        Err(err) if !is_explicit && is_transient_implicit_err(&err) => {
-            Some(false)
-        }
         Err(err) => {
+            if take_write_err(worker.printer().get_mut()) {
+                crate::handle_stdout_error(err, Some(path));
+                if messages::is_gnu_grep_compat() {
+                    return None;
+                }
+                return Some(false);
+            }
+            if !is_explicit && is_transient_implicit_err(&err) {
+                return Some(false);
+            }
             err_message!("{}: {}", messages::stderr_path(path).display(), err);
             Some(false)
         }
@@ -1075,6 +1102,7 @@ pub(super) fn execute_candidate_search(
                 path,
                 nofollow_target,
                 is_explicit,
+                |w| w.take_write_error_flag(),
                 |s| {
                     if let Some(ref mut st) = stats {
                         *st += s;
@@ -1170,6 +1198,7 @@ pub(super) fn execute_candidate_search(
                         path,
                         nofollow_target,
                         is_explicit,
+                        |_| false,
                         |s| {
                             if let Some(ref mut st) = local_stats {
                                 *st += s;

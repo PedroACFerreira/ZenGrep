@@ -2486,6 +2486,7 @@ fn shim_wave2_zero_handoff_ere_null_data_stdin_pat_and_inproc() {
     }
 
     // 2. `--null-data` (`-z`) with `-c`, `-l`, `-L`, `-Z`, and `-P` runs natively (`ZRG_FORCE_SHIM_ZRG=1`).
+    #[cfg_attr(not(feature = "pcre2"), allow(unused_mut))]
     let mut z_cases: Vec<&[&str]> = vec![
         &["-zc", "alpha", "zhit.bin", "zmiss.bin"],
         &["-zZc", "alpha", "zhit.bin", "zmiss.bin"],

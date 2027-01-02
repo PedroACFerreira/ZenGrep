@@ -1055,20 +1055,33 @@ fn skip_posix_bracket(b: &[u8], start: usize) -> Option<(usize, bool)> {
 }
 
 fn parse_brace_min_pcre2(b: &[u8], brace_idx: usize) -> Option<(usize, usize)> {
-    let mut j = brace_idx + 1;
+    let skip_ws = |mut idx: usize| {
+        while matches!(b.get(idx), Some(b' ' | b'\t')) {
+            idx += 1;
+        }
+        idx
+    };
+    let mut j = skip_ws(brace_idx + 1);
     let d_start = j;
     while b.get(j).is_some_and(u8::is_ascii_digit) {
         j += 1;
     }
-    if j == d_start {
-        return None;
-    }
-    let min_rep: usize = std::str::from_utf8(&b[d_start..j]).ok()?.parse().ok()?;
+    let d_end = j;
+    j = skip_ws(j);
+    let min_rep: usize = if d_end == d_start {
+        if b.get(j) != Some(&b',') {
+            return None;
+        }
+        0
+    } else {
+        std::str::from_utf8(&b[d_start..d_end]).ok()?.parse().ok()?
+    };
     if b.get(j) == Some(&b',') {
-        j += 1;
+        j = skip_ws(j + 1);
         while b.get(j).is_some_and(u8::is_ascii_digit) {
             j += 1;
         }
+        j = skip_ws(j);
     }
     if b.get(j) != Some(&b'}') {
         return None;
@@ -1661,6 +1674,7 @@ fn take_translated_bracket(s: &str) -> Option<(&str, &str)> {
 }
 
 #[cfg(any(all(unix, not(target_os = "illumos"), not(target_os = "solaris")), test))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn ere_escape_fixed(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for c in s.chars() {
@@ -1678,6 +1692,7 @@ pub(crate) fn ere_escape_fixed(s: &str) -> String {
 /// GNU `grep -E` sets `RE_CONTEXT_INVALID_DUP` so a trailing unescaped `{` after an atom is a
 /// literal `{`, whereas glibc `regcomp(..., REG_EXTENDED)` rejects trailing `{` unless escaped.
 #[cfg(any(all(unix, not(target_os = "illumos"), not(target_os = "solaris")), test))]
+#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn normalize_gnu_ere_trailing_brace(pat: &str) -> String {
     if !pat.ends_with('{') {
         return pat.to_owned();
@@ -2144,6 +2159,8 @@ mod tests {
             r"(?x) a ",
             r"(foo)\1*",
             r"(*ACCEPT)a",
+            "a{,3}",
+            "a{ 0 , 3 }",
         ] {
             assert!(pcre2_pattern_may_match_empty(nullable_pcre), "{nullable_pcre}");
         }

@@ -1290,12 +1290,24 @@ fn repair_claude_settings(
                 .collect()
         })
         .unwrap_or_default();
+    let had_prior_path = st
+        .get("had_prior_path")
+        .and_then(|v| v.as_bool())
+        .unwrap_or_else(|| claude_path.is_some());
+    let prior_path: Option<String> = if st_exists {
+        st.get("prior_path").and_then(|v| v.as_str()).map(str::to_owned)
+    } else {
+        claude_path.clone()
+    };
     let mut added_pfx =
         st.get("added_prefix").and_then(|v| v.as_bool()).unwrap_or(false);
     let mut created_path =
         st.get("created_path").and_then(|v| v.as_bool()).unwrap_or(false);
     let new_path = match (lead, claude_path.as_deref()) {
         (Some(dir), Some(p)) => {
+            let user_already_had_dir = prior_path
+                .as_deref()
+                .is_some_and(|orig| orig.split(sep).any(|x| x == dir));
             let mut parts: Vec<&str> = p
                 .split(sep)
                 .filter(|x| {
@@ -1309,9 +1321,11 @@ fn repair_claude_settings(
             if joined == p {
                 None
             } else {
-                added_pfx = true;
-                if !prev_pfxs.iter().any(|x| x == dir) {
-                    prev_pfxs.push(dir.to_owned());
+                if !user_already_had_dir {
+                    added_pfx = true;
+                    if !prev_pfxs.iter().any(|x| x == dir) {
+                        prev_pfxs.push(dir.to_owned());
+                    }
                 }
                 Some(joined)
             }
@@ -1382,6 +1396,8 @@ fn repair_claude_settings(
             serde_json::Value::String(p),
         );
     }
+    let written_path =
+        env_map.get("PATH").and_then(|v| v.as_str()).map(str::to_owned);
     let serialized = serde_json::to_string_pretty(&root)? + "\n";
     write_file_preserving_mode(&settings_p, serialized.as_bytes(), 0o600)?;
 
@@ -1392,6 +1408,9 @@ fn repair_claude_settings(
         "created_file": st.get("created_file").and_then(|v| v.as_bool()).unwrap_or(!had_existing),
         "created_dir": st.get("created_dir").and_then(|v| v.as_bool()).unwrap_or(false),
         "created_path": created_path,
+        "had_prior_path": had_prior_path,
+        "prior_path": prior_path,
+        "written_path": written_path,
         "added_prefix": added_pfx,
         "added_prefixes": prev_pfxs,
         "had_prior_telemetry": priors[0].0,
@@ -1967,21 +1986,35 @@ fn unwire_claude_settings(
             {
                 rem.push(d.to_owned());
             }
-            let parts: Vec<&str> = cur_p
-                .split(sep)
-                .filter(|x| !x.is_empty() && !rem.iter().any(|r| r == x))
-                .collect();
-            if parts.is_empty() {
-                env_map.remove("PATH");
-                changed = true;
-            } else {
-                let joined = parts.join(&sep.to_string());
-                if joined != cur_p {
+            let written_p = st.get("written_path").and_then(|v| v.as_str());
+            let prior_p = st.get("prior_path").and_then(|v| v.as_str());
+            if let (Some(wp), Some(orig)) = (written_p, prior_p)
+                && cur_p == wp
+            {
+                if orig != cur_p {
                     env_map.insert(
                         "PATH".to_owned(),
-                        serde_json::Value::String(joined),
+                        serde_json::Value::String(orig.to_owned()),
                     );
                     changed = true;
+                }
+            } else {
+                let parts: Vec<&str> = cur_p
+                    .split(sep)
+                    .filter(|x| !x.is_empty() && !rem.iter().any(|r| r == x))
+                    .collect();
+                if parts.is_empty() {
+                    env_map.remove("PATH");
+                    changed = true;
+                } else {
+                    let joined = parts.join(&sep.to_string());
+                    if joined != cur_p {
+                        env_map.insert(
+                            "PATH".to_owned(),
+                            serde_json::Value::String(joined),
+                        );
+                        changed = true;
+                    }
                 }
             }
         }

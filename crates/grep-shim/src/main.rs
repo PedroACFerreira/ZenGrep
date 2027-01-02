@@ -2341,9 +2341,8 @@ fn build_inproc_plan(
             && (opts.quiet
                 || opts.files_with_matches
                 || ((!is_tty_out || opts.count_only)
-                    && (opts.binary_handling == BinaryHandling::Text
-                        || (max_count.is_none()
-                            && opts.binary_handling != BinaryHandling::WithoutMatch))))
+                    && max_count.is_none()
+                    && opts.binary_handling != BinaryHandling::WithoutMatch))
         {
             StdinMode::Piped
         } else {
@@ -2692,6 +2691,7 @@ fn try_run_inproc(prog: &str, argv0: &OsStr, plan: &InprocPlan) -> InprocOutcome
             loop {
                 let n = match read_raw_stdin_excluding_pipe_wait(&mut chunk, &mut t0) {
                     Ok(n) => n,
+                    Err(_) if buf.is_empty() => return InprocOutcome::Fallback,
                     Err(_) => return InprocOutcome::ForwardStdin(buf),
                 };
                 if n > 0 {

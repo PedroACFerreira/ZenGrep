@@ -1986,6 +1986,23 @@ fn clear_fresh_rdonly_nonblock(fd: libc::c_int) {
     }
 }
 
+#[cfg(all(
+    target_os = "linux",
+    target_env = "gnu",
+    target_pointer_width = "32"
+))]
+const OPEN_LARGEFILE: libc::c_int = libc::O_LARGEFILE;
+
+#[cfg(all(
+    unix,
+    not(all(
+        target_os = "linux",
+        target_env = "gnu",
+        target_pointer_width = "32"
+    ))
+))]
+const OPEN_LARGEFILE: libc::c_int = 0;
+
 /// WHY: Opens with `O_NONBLOCK` so replaced FIFOs/devices never hang workers, verifies `is_file()`
 /// via `fstat` on the open descriptor, then clears `O_NONBLOCK` where regular reads honor it.
 #[cfg(unix)]
@@ -1995,7 +2012,8 @@ pub(super) fn openat_regular_file(
     name_cptr: *const libc::c_char,
     follow_symlink: bool,
 ) -> Result<Option<(File, fs::Metadata)>, io::Error> {
-    let base = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    let base =
+        libc::O_RDONLY | libc::O_NONBLOCK | libc::O_CLOEXEC | OPEN_LARGEFILE;
     let flags = if follow_symlink { base } else { base | libc::O_NOFOLLOW };
     let fd = unsafe { libc::openat(dir_fd, name_cptr, flags) };
     if fd < 0 {
@@ -2020,7 +2038,11 @@ pub(super) fn open_root_regular_rel_nosym(
     let fd = openat_no_symlinks_str(
         root_fd,
         rel,
-        libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        libc::O_RDONLY
+            | libc::O_NOFOLLOW
+            | libc::O_NONBLOCK
+            | libc::O_CLOEXEC
+            | OPEN_LARGEFILE,
     );
     if fd < 0 {
         return Err(io::Error::last_os_error());

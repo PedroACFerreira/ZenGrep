@@ -1456,7 +1456,10 @@ impl<'a> QueryScope<'a> {
             self.has_implicit,
             local_dir_rel,
         );
-        if follow && walk_ch.canonicalize().ok().as_deref() != Some(abs_ch) {
+        if follow
+            && super::zidx_vfs::canonicalize_clean(&walk_ch).ok().as_deref()
+                != Some(&*super::zidx_vfs::clean_verbatim_path(abs_ch))
+        {
             return false;
         }
         let mut wb =
